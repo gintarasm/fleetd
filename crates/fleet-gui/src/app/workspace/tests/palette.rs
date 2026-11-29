@@ -205,9 +205,10 @@ fn presets_config() -> GuiConfig {
     }
 }
 
-/// A preset's button fills the command and labels; the prompt is the
-/// last argument and names the agent; the command becomes recent once
-/// the pane shows the agent.
+/// An old daemon (no `ListRoles`): the sheet's buttons are the GUI's own
+/// presets, which fill the command and labels; the prompt is the last
+/// argument and names the agent; the command becomes recent once the pane
+/// shows the agent.
 #[gpui::test]
 fn sheet_presets_prompt_and_recent_commands(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -215,7 +216,7 @@ fn sheet_presets_prompt_and_recent_commands(cx: &mut TestAppContext) {
     let mut s = setup_with(cx, &fake, dir.path(), presets_config());
     s.cx.simulate_keystrokes("cmd-n");
     set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/fleetd");
-    click(&mut s, "preset-1");
+    click(&mut s, "role-1");
     assert_eq!(
         sheet_text(&mut s, |sh| sh.command.clone()),
         "claude --model opus"
@@ -289,8 +290,8 @@ fn duplicate_prefills_the_sheet_from_a_running_agent(cx: &mut TestAppContext) {
     );
 }
 
-/// Presets in the palette open the sheet prefilled; in the split
-/// chooser they start at once in its folder.
+/// An old daemon: presets in the palette open the sheet prefilled; in the
+/// split chooser they start at once in its folder, as plain spawns.
 #[gpui::test]
 fn presets_in_the_palette_and_the_split_chooser(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

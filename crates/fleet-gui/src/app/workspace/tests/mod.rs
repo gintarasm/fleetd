@@ -15,7 +15,7 @@ use crate::core::feedback;
 use crate::core::layout::Layout;
 use crate::core::menus::{MenuEntry, PaneMenuItem, RowMenuItem};
 use crate::core::pane::PaneModel;
-use crate::core::presets::Preset;
+use crate::core::roles::Preset;
 use crate::core::session::{AgentRow, ConnState, PaneId, UiEvent};
 use crate::core::settings::{Change, MotionChoice};
 use crate::core::shortcuts::{EmptyPane, key_glyphs};
@@ -47,6 +47,7 @@ mod panes;
 mod peek;
 mod remove_exited;
 mod restart;
+mod roles;
 mod send;
 mod sheets;
 mod shortcuts;
@@ -82,6 +83,14 @@ enum Call {
         size: (u16, u16),
         pane: PaneId,
     },
+    /// A role spawn (ADR 0135).
+    SpawnRole {
+        req: fleet_proto::SpawnRole,
+        pane: PaneId,
+    },
+    /// `ListRoles` from this folder.
+    ListRoles(String),
+    SaveRole(fleet_proto::SaveRole),
 }
 #[derive(Default)]
 struct Fake {
@@ -104,6 +113,16 @@ struct Fake {
     search_hits: Mutex<Vec<fleet_proto::SearchHit>>,
     searches: Mutex<Vec<(String, bool)>>,
     pending: Mutex<Vec<fleet_proto::PendingSpawn>>,
+    /// What `ListRoles` answers; unset: an old daemon ("empty request").
+    roles: Mutex<Option<fleet_proto::RoleList>>,
+    /// What `ListRoles` answers from these folders, over `roles`.
+    roles_by_dir: Mutex<HashMap<String, fleet_proto::RoleList>>,
+    /// `ListRoles` fails with this.
+    roles_error: Mutex<Option<String>>,
+    /// What `ShowRole { agent_id }` answers.
+    snapshot: Mutex<Option<fleet_proto::RoleSnapshot>>,
+    /// What the next `SaveRole`s answer (empty: Ok).
+    save_results: Mutex<Vec<Result<(), String>>>,
 }
 impl Fake {
     fn calls(&self) -> Vec<Call> {
@@ -162,6 +181,52 @@ impl SessionApi for Fake {
             pane,
         });
         Ok(())
+    }
+
+    fn spawn_role(
+        &self,
+        req: fleet_proto::SpawnRole,
+        _cols: u16,
+        _rows: u16,
+        pane: PaneId,
+    ) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::SpawnRole { req, pane });
+        Ok(())
+    }
+
+    fn list_roles(&self, from_dir: String) -> crate::app::app_state::RolesJob {
+        let by_dir = self.roles_by_dir.lock().unwrap().get(&from_dir).cloned();
+        self.calls.lock().unwrap().push(Call::ListRoles(from_dir));
+        let roles = by_dir.or_else(|| self.roles.lock().unwrap().clone());
+        let error = self.roles_error.lock().unwrap().clone();
+        Box::new(move || {
+            if let Some(e) = error {
+                return Err(e);
+            }
+            Ok(match roles {
+                Some(l) => crate::core::session::RolesReply::Listed(l),
+                None => crate::core::session::RolesReply::Unsupported,
+            })
+        })
+    }
+
+    fn agent_role(&self, _agent_id: u64) -> crate::app::app_state::AgentRoleJob {
+        let snap = self.snapshot.lock().unwrap().clone();
+        Box::new(move || Ok(snap))
+    }
+
+    fn save_role(&self, req: fleet_proto::SaveRole) -> crate::app::app_state::SaveRoleJob {
+        self.calls.lock().unwrap().push(Call::SaveRole(req));
+        let mut results = self.save_results.lock().unwrap();
+        let result = if results.is_empty() {
+            Ok(())
+        } else {
+            results.remove(0)
+        };
+        Box::new(move || result)
     }
 
     fn kill(&self, agent_id: u64) {
@@ -569,4 +634,24 @@ fn exited(id: u64, code: i32) -> AgentRow {
 fn listed(s: &mut Setup<'_>, fake: &Fake, rows: Vec<AgentRow>) {
     fake.listed.store(true, std::sync::atomic::Ordering::SeqCst);
     agents(s, fake, rows);
+}
+
+fn role_spawns(fake: &Fake) -> Vec<fleet_proto::SpawnRole> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::SpawnRole { req, .. } => Some(req),
+            _ => None,
+        })
+        .collect()
+}
+
+fn role_lists(fake: &Fake) -> Vec<String> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::ListRoles(dir) => Some(dir),
+            _ => None,
+        })
+        .collect()
 }

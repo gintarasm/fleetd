@@ -14,12 +14,13 @@ use crate::app::kill_sheet::{self, KillEvent, KillSheet};
 use crate::app::labels_sheet::{LabelsEvent, LabelsSheet};
 use crate::app::new_agent::{NewAgentSheet, SheetEvent, SheetSetup};
 use crate::app::rename::{RenameEvent, RenameSheet};
+use crate::app::save_role_sheet::{SaveRoleEvent, SaveRoleSheet};
 use crate::app::send_sheet::{SendEvent, SendSheet};
 use crate::core::broadcast::sendable;
 use crate::core::config::{save_confirm_kill, save_connection};
 use crate::core::kill::{KillFlow, kill_flow};
-use crate::core::presets::Prefill;
 use crate::core::question::open_question;
+use crate::core::roles::{Prefill, SaveDraft, role_of};
 use crate::core::sidebar::program_and_id;
 use crate::core::status::Subject;
 use crate::core::target::Target;
@@ -28,6 +29,14 @@ impl Workspace {
     pub fn sheet(&self) -> Option<&Entity<NewAgentSheet>> {
         match &self.modal {
             Some(Modal::NewAgent(s, _)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The Save as role sheet, while it is open.
+    pub fn save_role_sheet(&self) -> Option<&Entity<SaveRoleSheet>> {
+        match &self.modal {
+            Some(Modal::SaveRole(s, _)) => Some(s),
             _ => None,
         }
     }
@@ -183,8 +192,10 @@ impl Workspace {
         self.open_new_agent_with(Prefill::default(), window, cx);
     }
 
-    /// The New agent sheet, its fields prefilled from a preset or an agent
-    /// being duplicated (ADR 0084). An open sheet is only focused.
+    /// The New agent sheet, its fields prefilled from a role or an agent
+    /// being duplicated (ADR 0084, 0135). An open sheet is only focused.
+    /// The roles are listed again from its folder; the list that comes
+    /// back reaches the sheet through [`Workspace::follow_roles`].
     pub fn open_new_agent_with(
         &mut self,
         mut prefill: Prefill,
@@ -200,17 +211,26 @@ impl Workspace {
             // It opens over any other (which closes).
             _ => self.drop_modal(cx),
         }
-        let presets = self.app.update(cx, |a, _| a.presets());
         let app = self.app.read(cx);
-        // Settings › Agents: a default folder beats the recent one.
-        if prefill.dir.is_none() && !app.config.default_dir.is_empty() {
-            prefill.dir = Some(app.config.default_dir.clone());
+        // Settings › Agents: a default folder beats the recent one (a
+        // default: a role's own folder still replaces it).
+        if prefill.dir.is_none()
+            && prefill.lookup_dir.is_none()
+            && !app.config.default_dir.is_empty()
+        {
+            prefill.lookup_dir = Some(app.config.default_dir.clone());
         }
+        let dirs = app.dir_choices();
+        let folder = prefill
+            .dir
+            .clone()
+            .or_else(|| prefill.lookup_dir.clone())
+            .unwrap_or_else(|| dirs.first().cloned().unwrap_or_default());
         let setup = SheetSetup {
             default_command: app.config.default_command.clone(),
-            dirs: app.dir_choices(),
+            dirs,
             recent_commands: app.recent_commands(),
-            presets,
+            roles_seq: app.roles_seq(),
             prefill,
             worktree: self.worktree_setup(cx),
         };
@@ -218,9 +238,146 @@ impl Workspace {
         let taken = app.live_names();
         let sheet = cx.new(|cx| NewAgentSheet::new(setup, &target, taken, cx));
         let sub = cx.subscribe_in(&sheet, window, Self::sheet_event);
+        // The folder's roles as last listed show at once (a waiting role
+        // is picked from them only if they have it); the fresh list
+        // follows through `follow_roles`.
+        let (roles, seq) = self.app.read(cx).roles_in(&folder);
+        if seq > 0 {
+            sheet.update(cx, |s, cx| s.set_roles(roles, seq, window, cx));
+        }
         sheet.read(cx).focus(window, cx);
         self.modal = Some(Modal::NewAgent(sheet, sub));
+        self.app.update(cx, |a, cx| a.fetch_roles(&folder, cx));
         cx.notify();
+    }
+
+    /// Save as Role… for an agent (row and pane menus, palette): its
+    /// command, folder and labels, or, for an agent with a role, its
+    /// snapshot under `<role>-copy`.
+    pub fn save_as_role(&mut self, agent_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal() {
+            return;
+        }
+        let Some(info) = self
+            .app
+            .read(cx)
+            .agents
+            .iter()
+            .find(|r| r.info.id == agent_id)
+            .map(|r| r.info.clone())
+        else {
+            return;
+        };
+        if role_of(&info).is_none() {
+            self.open_save_role(SaveDraft::from_agent(&info), window, cx);
+            return;
+        }
+        let job = self.app.read(cx).agent_role_job(agent_id);
+        let epoch = self.epoch;
+        cx.spawn_in(window, async move |this, cx| {
+            let snap = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.epoch != epoch || this.has_modal() {
+                    return;
+                }
+                let draft = match snap {
+                    Ok(Some(snap)) => SaveDraft::from_snapshot(&snap, &info.cwd),
+                    // No snapshot (an old daemon, or none stored): its argv.
+                    Ok(None) | Err(_) => SaveDraft::from_agent(&info),
+                };
+                this.open_save_role(draft, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Save as Role… (palette): the focused pane's agent.
+    pub(super) fn save_as_role_pane(
+        &mut self,
+        _: &crate::app::keymap::SaveAsRole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let app = self.app.read(cx);
+        if let Some(agent_id) = app.layout().agent(app.focused()) {
+            self.save_as_role(agent_id, window, cx);
+        }
+    }
+
+    /// Opens the Save as role sheet with `draft`.
+    pub(super) fn open_save_role(
+        &mut self,
+        draft: SaveDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal() {
+            return;
+        }
+        let sheet = cx.new(|cx| SaveRoleSheet::new(draft, cx));
+        let sub = cx.subscribe_in(&sheet, window, Self::save_role_event);
+        sheet.read(cx).focus(window, cx);
+        self.modal = Some(Modal::SaveRole(sheet, sub));
+        cx.notify();
+    }
+
+    fn save_role_event(
+        &mut self,
+        sheet: &Entity<SaveRoleSheet>,
+        event: &SaveRoleEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let SaveRoleEvent::Save(req) = event else {
+            self.close_modal(window, cx);
+            return;
+        };
+        let name = req
+            .spec
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let job = self.app.read(cx).save_role_job((**req).clone());
+        let sheet = sheet.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let open = this.save_role_sheet() == Some(&sheet);
+                match saved {
+                    Ok(()) => {
+                        if open {
+                            this.close_modal(window, cx);
+                        }
+                        this.app.update(cx, |a, cx| {
+                            a.show_roles_notice(format!("Saved role {name:?}"), cx);
+                        });
+                    }
+                    Err(e) if open => sheet.update(cx, |s, cx| s.failed(e, cx)),
+                    Err(e) => this.app.update(cx, |a, cx| a.show_error(e, cx)),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A newer list of roles reached [`AppState`]: the open New agent
+    /// sheet, the split choosers and the palette show it.
+    pub(super) fn follow_roles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.app.read(cx).roles_generation();
+        if generation == self.roles_seen {
+            return;
+        }
+        self.roles_seen = generation;
+        // Each view gets the list of its own folder.
+        if let Some(sheet) = self.sheet().cloned() {
+            let dir = sheet.read(cx).roles_dir().to_owned();
+            let (roles, seq) = self.app.read(cx).roles_in(&dir);
+            if seq > 0 {
+                sheet.update(cx, |s, cx| s.set_roles(roles, seq, window, cx));
+            }
+        }
+        self.refresh_choosers(cx);
+        self.refresh_palette_roles(window, cx);
     }
 
     /// Opens the Rename sheet for an agent (a double-click on its name, or
@@ -450,9 +607,41 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match event {
+            SheetEvent::FolderChanged(dir) => {
+                let dir = dir.clone();
+                self.app.update(cx, |a, cx| a.fetch_roles(&dir, cx));
+                return;
+            }
+            SheetEvent::ShowRoleSettings => {
+                self.close_modal(window, cx);
+                crate::app::settings_window::open_settings_at(
+                    crate::core::settings::Section::Roles,
+                    cx,
+                );
+                return;
+            }
+            SheetEvent::SaveAsRole(draft) => {
+                let draft = draft.clone();
+                self.close_modal(window, cx);
+                self.open_save_role(draft, window, cx);
+                return;
+            }
+            _ => {}
+        }
         self.remember_worktree(sheet, cx);
         match event {
             SheetEvent::Cancel => {}
+            SheetEvent::FolderChanged(_)
+            | SheetEvent::ShowRoleSettings
+            | SheetEvent::SaveAsRole(_) => return,
+            SheetEvent::SpawnRole(req) => {
+                let result = self.app.update(cx, |a, cx| a.spawn_role(req.clone(), cx));
+                if let Err(e) = result {
+                    sheet.update(cx, |s, cx| s.set_error(e, cx));
+                    return;
+                }
+            }
             SheetEvent::SpawnInWorktree {
                 req,
                 command,

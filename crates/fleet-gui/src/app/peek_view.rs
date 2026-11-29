@@ -93,6 +93,9 @@ pub(super) fn chrome_of(app: &AppState, id: u64) -> PaneChrome {
         agent_ended: row.is_some_and(ended),
         program: row.map(|r| program_name(&r.info.program)),
         name: row.and_then(|r| name_of(&r.info)).map(str::to_owned),
+        role: row
+            .and_then(|r| crate::core::roles::role_of(&r.info))
+            .map(str::to_owned),
         link_dir: row
             .filter(|_| app.target == Target::Local)
             .map(|r| r.info.cwd.clone()),

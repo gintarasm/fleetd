@@ -271,6 +271,14 @@ impl Workspace {
         self.app.read(cx).decide_spawn(id, approve);
     }
 
+    /// A click on a row's role chip (ADR 0135): `role:<name>` in the
+    /// filter, or out of it on a second click.
+    pub(crate) fn filter_by_role(&mut self, role: &str, cx: &mut Context<Self>) {
+        let query = crate::core::labels::role_chip_filter(self.filter_field.read(cx).text(), role);
+        self.filter_field.update(cx, |f, cx| f.set_text(query, cx));
+        cx.notify();
+    }
+
     pub(crate) fn filter_by_label(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
         let query = chip_filter(self.filter_field.read(cx).text(), key, value);
         self.filter_field.update(cx, |f, cx| f.set_text(query, cx));

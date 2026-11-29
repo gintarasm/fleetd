@@ -39,6 +39,7 @@ use super::pane_drag::PaneDrag;
 use super::peek_view::PeekView;
 use super::picker_view::PickerView;
 use super::rename::RenameSheet;
+use super::save_role_sheet::SaveRoleSheet;
 use super::search_all_view::SearchAllView;
 use super::send_sheet::SendSheet;
 use super::split_chooser::SplitChooserView;
@@ -152,6 +153,8 @@ enum Modal {
     NewAgent(Entity<NewAgentSheet>, Subscription),
     /// The Rename sheet (ADR 0052).
     Rename(Entity<RenameSheet>, Subscription),
+    /// Save as role (ADR 0135).
+    SaveRole(Entity<SaveRoleSheet>, Subscription),
     /// The Answer sheet (ADR 0078).
     Answer(Entity<AnswerSheet>, Subscription),
     /// The Edit Labels sheet (ADR 0087).
@@ -184,6 +187,7 @@ impl Modal {
             Modal::Shortcuts(..) | Modal::Connect(..) | Modal::SearchAll(..) => true,
             Modal::NewAgent(..)
             | Modal::Rename(..)
+            | Modal::SaveRole(..)
             | Modal::Answer(..)
             | Modal::Labels(..)
             | Modal::Kill(..)
@@ -211,6 +215,7 @@ impl Modal {
             }
             Modal::Kill(s, _) => s.read(cx).agent_ids.iter().any(|&id| info(id).is_none()),
             Modal::NewAgent(..)
+            | Modal::SaveRole(..)
             | Modal::Send(..)
             | Modal::SearchAll(..)
             | Modal::Palette(..)
@@ -257,6 +262,10 @@ pub struct Workspace {
     /// The split chooser of each pane a split opened that is still empty,
     /// with the folder its choices start in.
     choosers: HashMap<PaneId, (Entity<SplitChooserView>, String, Subscription)>,
+    /// [`AppState::roles_generation`] the open views last got.
+    roles_seen: u64,
+    /// The folder the open palette's "New <role>…" rows were listed from.
+    palette_dir: String,
     /// Some pane view may still hold a chooser (the per-frame sync is
     /// skipped otherwise).
     choosers_drawn: bool,
@@ -335,6 +344,8 @@ impl Workspace {
                     this.close_modal(window, cx);
                 }
             }
+            // Roles listed since: the views that show them follow.
+            this.follow_roles(window, cx);
             // A sheet for an agent that went (or a question that closed).
             if this
                 .modal
@@ -411,6 +422,8 @@ impl Workspace {
             palette_recents: Recents::default(),
             choosers: HashMap::new(),
             choosers_drawn: false,
+            roles_seen: 0,
+            palette_dir: String::new(),
             agent_mru: AgentMru::default(),
             epoch,
             pane_focus: HashMap::new(),

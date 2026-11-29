@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use super::cursor_blink::BlinkChoice;
 use super::glass::GlassChoice;
-use super::presets::Preset;
+use super::roles::Preset;
 use super::settings::{DEFAULT_BLUR, DEFAULT_OPACITY, MotionChoice, OptionAsMeta, ThemeChoice};
 use super::state::write_atomic;
 use super::target::Target;

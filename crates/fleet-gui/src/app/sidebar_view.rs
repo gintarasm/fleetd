@@ -132,6 +132,8 @@ pub struct SidebarData<'a> {
     pub pending: &'a [PendingSpawn],
     /// New children's highlight strength, 0 to 1 (ADR 0079).
     pub fresh: &'a HashMap<u64, f32>,
+    /// Each agent's role chip text (ADR 0135).
+    pub role_chips: &'a HashMap<u64, SharedString>,
 }
 
 /// A tab's title: the agent's name (ADR 0052), else its OSC title if a
@@ -620,13 +622,15 @@ fn render_tab(
                 .child(head_text(preview)),
         );
     let chips = label_chips(&row.info);
-    let line3 = (!chips.is_empty()).then(|| {
+    let role = data.role_chips.get(&id).cloned();
+    let line3 = (!chips.is_empty() || role.is_some()).then(|| {
         div()
             .flex()
             .flex_row()
             .flex_wrap()
             .gap(px(space::XXS))
             .pl(px(ROW_INDENT))
+            .children(role.map(|r| role_chip(id, r, theme, cx)))
             .children(chips.into_iter().map(|(k, v)| chip(id, k, v, theme, cx)))
     });
     // The agent's open question, with its choices as buttons (ADR 0078).
@@ -761,6 +765,46 @@ fn chip(
         .tooltip(move |_, cx| {
             cx.new(|_| Tooltip {
                 text: tip.clone(),
+                theme: tip_theme,
+            })
+            .into()
+        })
+}
+
+/// An agent's role (its `fleet.role`, ADR 0135) as a chip, in the accent
+/// and apart from the user's label chips; a click filters by it. The text
+/// is made when the list changes ([`AppState::role_chips`]); the tooltip
+/// only on hover.
+fn role_chip(
+    id: u64,
+    role: SharedString,
+    theme: &Theme,
+    cx: &Context<Workspace>,
+) -> impl IntoElement + use<> {
+    let tip_theme = *theme;
+    let tip_role = role.clone();
+    div()
+        .id(("tab-role", id))
+        .debug_selector(move || format!("tab-{id}-role"))
+        .px(px(space::XS))
+        .rounded(px(radius::SM))
+        .border_1()
+        .border_color(theme.accent.opacity(0.5))
+        .bg(theme.accent_tint)
+        .type_style(text::CAPTION)
+        .text_color(theme.accent)
+        .max_w(px(chrome::SIDEBAR_WIDTH / 2.0))
+        .truncate()
+        .cursor_pointer()
+        .child(role.clone())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.filter_by_role(&role, cx);
+            cx.stop_propagation();
+        }))
+        .tooltip(move |_, cx| {
+            let text = SharedString::from(format!("role {tip_role}"));
+            cx.new(|_| Tooltip {
+                text,
                 theme: tip_theme,
             })
             .into()

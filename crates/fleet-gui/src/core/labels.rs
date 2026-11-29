@@ -108,7 +108,17 @@ pub fn label_edit<S: AsRef<str>>(
 /// word is added to the filter's words, or taken out if it is there
 /// already (a second click undoes the first).
 pub fn chip_filter(query: &str, key: &str, value: &str) -> String {
-    let token = format!("{key}={value}");
+    toggle_word(query, &format!("{key}={value}"))
+}
+
+/// The sidebar filter after a click on a role chip (ADR 0135):
+/// `role:<name>` added, or taken out on a second click.
+pub fn role_chip_filter(query: &str, role: &str) -> String {
+    toggle_word(query, &format!("role:{role}"))
+}
+
+/// `token` added to `query`'s words, or taken out if there (any case).
+fn toggle_word(query: &str, token: &str) -> String {
     let words: Vec<&str> = query.split_whitespace().collect();
     let lower = token.to_lowercase();
     let kept: Vec<&str> = words
@@ -118,7 +128,7 @@ pub fn chip_filter(query: &str, key: &str, value: &str) -> String {
         .collect();
     if kept.len() == words.len() {
         let mut out = kept;
-        out.push(&token);
+        out.push(token);
         out.join(" ")
     } else {
         kept.join(" ")
@@ -195,6 +205,12 @@ mod tests {
         assert!(label_edit(&old, &["fleet.depth=2"]).is_err());
         let twice = label_edit(&old, &["a=1", " a = 2"]).unwrap_err();
         assert!(twice.contains("twice"), "{twice}");
+    }
+
+    #[test]
+    fn a_role_chip_toggles_role_in_the_filter() {
+        assert_eq!(role_chip_filter("", "coder"), "role:coder");
+        assert_eq!(role_chip_filter("x role:Coder", "coder"), "x");
     }
 
     #[test]

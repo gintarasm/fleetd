@@ -341,3 +341,54 @@ fn arrows_switch_sections_pick_choices_and_step_steppers(cx: &mut TestAppContext
     assert_eq!(config(cx, &s).font_size, 13.0);
     assert_eq!(load_config(dir.path()).unwrap().font_size, 13.0);
 }
+
+/// Settings › Roles (ADR 0135) lists the roles read-only: grouped, the
+/// overseer badged, a load error in red under its row.
+#[gpui::test]
+fn roles_section_lists_roles_with_their_load_errors(cx: &mut TestAppContext) {
+    use fleet_gui::core::roles::Roles;
+    use fleet_proto::{RoleInfo, RoleList, RoleManages, RoleSource, RoleSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    let role = |name: &str, source: RoleSource| RoleInfo {
+        spec: Some(RoleSpec {
+            name: name.into(),
+            program: vec!["claude".into()],
+            ..Default::default()
+        }),
+        source: source as i32,
+        ..Default::default()
+    };
+    let mut overseer = role("overseer", RoleSource::RoleUser);
+    overseer.spec.as_mut().unwrap().manages = RoleManages::Fleet as i32;
+    let mut broken = role("broken", RoleSource::RoleUser);
+    broken.error = "unknown key \"supervise\"".into();
+    let list = RoleList {
+        roles: vec![overseer, broken, role("claude", RoleSource::RoleBuiltin)],
+        ..Default::default()
+    };
+    show(cx, &s, "settings-tab-Roles");
+    let section = s.settings.read_with(cx, |w, _| w.section()).unwrap();
+    assert_eq!(section, Section::Roles);
+    // No daemon to list them: the GUI's presets, with a note saying why.
+    {
+        let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("settings-roles-note").is_some());
+    }
+    let dir = s
+        .settings
+        .read_with(cx, |w, _| w.roles_dir().to_owned())
+        .unwrap();
+    s.app.update(cx, |a, cx| {
+        a.set_roles_for(&dir, Roles::from_list(list), cx)
+    });
+    let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("settings-roles-note").is_none());
+    assert!(vcx.debug_bounds("settings-roles").is_some());
+    assert!(vcx.debug_bounds("role-fleet-0").is_some());
+    assert!(vcx.debug_bounds("role-error-1").is_some());
+    assert!(vcx.debug_bounds("role-error-0").is_none());
+    assert!(vcx.debug_bounds("role-row-2").is_some());
+}

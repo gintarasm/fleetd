@@ -141,6 +141,20 @@ impl TextField {
         &self.focus
     }
 
+    /// What the empty field shows.
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
+    /// Shows `placeholder` while the field is empty (a selected role's
+    /// folder or name pattern).
+    pub fn set_placeholder(&mut self, placeholder: &str, cx: &mut Context<Self>) {
+        if self.placeholder.as_ref() != placeholder {
+            self.placeholder = SharedString::from(placeholder.to_owned());
+            cx.notify();
+        }
+    }
+
     /// Types `text` at the caret (a key typed elsewhere, handed over).
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         self.edit.unmark();

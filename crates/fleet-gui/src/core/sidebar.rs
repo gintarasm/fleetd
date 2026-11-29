@@ -214,9 +214,13 @@ pub fn query_matches(query: &str, row: &AgentRow, name: &str, home: &Path) -> bo
     hay.extend(row.info.labels.iter().map(|(k, v)| format!("{k}={v}")));
     let hay: Vec<String> = hay.iter().map(|h| h.to_lowercase()).collect();
     let id = row.info.id.to_string();
-    words
-        .iter()
-        .all(|w| *w == id || hay.iter().any(|h| h.contains(w.as_str())))
+    // `role:<name>` (a role chip, or typed) is the agent's role exactly
+    // (ADR 0135): `role:coder` is not `coder-copy`.
+    let role = super::roles::role_of(&row.info).map(str::to_lowercase);
+    words.iter().all(|w| match w.strip_prefix("role:") {
+        Some(name) => role.as_deref() == Some(name),
+        None => *w == id || hay.iter().any(|h| h.contains(w.as_str())),
+    })
 }
 
 /// A sidebar section: its agents that pass the filter, or none drawn
@@ -443,6 +447,32 @@ mod tests {
         assert!(m("bell reviewer"));
         assert!(!m("bell coder"));
         assert!(!m("zzz"));
+    }
+
+    #[test]
+    fn role_filter_matches_the_agents_role() {
+        let home = Path::new("/Users/me");
+        let r = labelled(
+            row(7, "/w", None, AgentState::Running, 1),
+            "fleet.role",
+            "coder",
+        );
+        assert!(query_matches("role:coder", &r, "x", home));
+        assert!(query_matches("ROLE:Coder", &r, "x", home));
+        assert!(!query_matches("role:cod", &r, "x", home));
+        assert!(!query_matches("role:overseer", &r, "x", home));
+        // A chip's filter is exact: `coder` does not pick `coder-copy`.
+        let copy = labelled(
+            row(9, "/w", None, AgentState::Running, 1),
+            "fleet.role",
+            "coder-copy",
+        );
+        assert!(!query_matches("role:coder", &copy, "x", home));
+        assert!(query_matches("role:coder-copy", &copy, "x", home));
+        let plain = labelled(row(8, "/w", None, AgentState::Running, 1), "role", "coder");
+        // A plain `role` label is a user label: `role=coder`, not `role:`.
+        assert!(!query_matches("role:coder", &plain, "x", home));
+        assert!(query_matches("role=coder", &plain, "x", home));
     }
 
     #[test]

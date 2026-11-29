@@ -1,5 +1,5 @@
 //! The Settings window (⌘, and fleet › Settings…, ADR 0044): Appearance,
-//! Behaviour, Agents and Keys. Every control writes its `[gui]` key of
+//! Behaviour, Agents, Roles (read-only, ADR 0135) and Keys. Every control writes its `[gui]` key of
 //! `config.toml` at once and takes effect live ([`AppState::change_settings`]);
 //! text fields apply on Return or when they lose focus. What each control
 //! changes is `core::settings`; this only draws it.
@@ -25,7 +25,7 @@ use super::theme::{Theme, Typography, current as theme};
 use crate::core::cursor_blink::BlinkChoice;
 use crate::core::glass::GlassChoice;
 use crate::core::keyboard_nav::{Axis, arrow_step, step_choice};
-use crate::core::presets::{Preset, presets_note};
+use crate::core::roles::{Group, PRESETS_NOTE, Role, source_name};
 use crate::core::settings::{
     BLUR_MAX, BLUR_MIN, BLUR_STEP, Change, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP,
     MotionChoice, OPACITY_MAX, OPACITY_MIN, OPACITY_STEP, OptionAsMeta, SHORTCUTS, Section,
@@ -89,6 +89,14 @@ pub fn open_settings(cx: &mut App) {
     }
 }
 
+/// Opens Settings (as [`open_settings`]) on `section`.
+pub fn open_settings_at(section: Section, cx: &mut App) {
+    open_settings(cx);
+    if let Some(handle) = settings_window(cx) {
+        let _ = handle.update(cx, |w, _, cx| w.show_section(section, cx));
+    }
+}
+
 /// The open Settings window, if any (for tests).
 pub fn settings_window(cx: &App) -> Option<WindowHandle<SettingsWindow>> {
     cx.try_global::<SettingsGlobal>().map(|g| g.0)
@@ -115,11 +123,12 @@ pub struct SettingsWindow {
     pub(crate) font_family: Entity<TextField>,
     pub(crate) command: Entity<TextField>,
     pub(crate) folder: Entity<TextField>,
-    /// The command presets as of opening (ADR 0084): edited in
-    /// `config.toml`, listed here.
-    pub(crate) presets: Vec<Preset>,
-    /// They were found on `PATH` (no `[gui] presets`).
-    presets_detected: bool,
+    /// Settings › Roles lists the roles from this folder (its project
+    /// roles), one of `roles_dirs`.
+    pub(crate) roles_dir: String,
+    /// The folders Settings › Roles offers: the focused pane's agent's,
+    /// then the recent ones.
+    pub(crate) roles_dirs: Vec<String>,
     /// Why the last change was not applied.
     pub(crate) error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -134,8 +143,19 @@ impl Focusable for SettingsWindow {
 impl SettingsWindow {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let c = app.read(cx).config().clone();
-        let presets = app.update(cx, |a, _| a.presets());
-        let presets_detected = app.read(cx).presets_detected();
+        let roles_dirs = {
+            let a = app.read(cx);
+            let mut dirs = vec![a.start_dir(a.focused())];
+            for d in a.dir_choices() {
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+            dirs.retain(|d| !d.is_empty());
+            dirs.truncate(6);
+            dirs
+        };
+        let roles_dir = roles_dirs.first().cloned().unwrap_or_default();
         let font_family =
             cx.new(|cx| TextField::new(c.font_family.clone(), "SF Mono", cx).tab_stop());
         let command = cx.new(|cx| {
@@ -163,8 +183,8 @@ impl SettingsWindow {
             font_family,
             command,
             folder,
-            presets,
-            presets_detected,
+            roles_dir,
+            roles_dirs,
             error: None,
             _subscriptions: subs,
         }
@@ -202,7 +222,23 @@ impl SettingsWindow {
 
     pub fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
+        // Opening Roles lists them again (a hand edit shows).
+        if section == Section::Roles {
+            let dir = self.roles_dir.clone();
+            self.app.update(cx, |a, cx| a.fetch_roles(&dir, cx));
+        }
         cx.notify();
+    }
+
+    /// The folder Settings › Roles lists the roles from.
+    pub fn roles_dir(&self) -> &str {
+        &self.roles_dir
+    }
+
+    /// Settings › Roles lists the roles of another folder.
+    pub fn pick_roles_dir(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.roles_dir = dir;
+        self.show_section(Section::Roles, cx);
     }
 
     /// Applies one change; a failure (the file cannot be written) is shown.
@@ -660,64 +696,158 @@ impl SettingsWindow {
                 folder,
                 theme,
             ))
-            .child(setting_row(
-                "Presets",
-                Some(presets_note(self.presets_detected)),
-                self.preset_list(theme),
-                theme,
-            ))
     }
 
-    /// The presets, read-only: name, then command and labels.
-    fn preset_list(&self, theme: &Theme) -> Stateful<Div> {
+    /// Settings › Roles (ADR 0135): every role the daemon lists, read-only,
+    /// grouped User, Project (of the picked folder), Built-in and Presets,
+    /// each with its program, vars, `spawnable_by`, `manages` and file; a
+    /// load error in red under its row, a shadowed role dimmed.
+    fn roles(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let app = self.app.read(cx);
+        // The picked folder's list, shared (an `Arc`), not copied.
+        let (roles, seq) = app.roles_in(&self.roles_dir);
+        let listed = seq > 0;
+        let local = *app.target() == Target::Local;
+        let roles_folder = app.state_dir().join("roles");
+        let home = app.home.clone();
+        let mut dirs = div().flex().flex_row().flex_wrap().gap(px(space::XS));
+        for (i, d) in self.roles_dirs.iter().enumerate() {
+            let kind = if *d == self.roles_dir {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            };
+            let dir = d.clone();
+            dirs = dirs.child(
+                tab_stop(
+                    button(
+                        ("roles-dir", i),
+                        crate::core::sidebar::tilde(d, &home),
+                        theme,
+                        kind,
+                        true,
+                    ),
+                    theme,
+                )
+                .debug_selector(move || format!("roles-dir-{i}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_roles_dir(dir.clone(), cx);
+                })),
+            );
+        }
         let mut list = div()
-            .id("presets")
-            .debug_selector(|| "settings-presets".to_owned())
-            .w(px(300.))
+            .id("roles")
+            .debug_selector(|| "settings-roles".to_owned())
             .flex()
             .flex_col()
+            .gap(px(space::XS))
             .p(px(space::XS))
             .rounded(px(radius::MD))
             .border_1()
             .border_color(theme.separator)
             .bg(theme.field)
-            .max_h(px(180.))
+            .max_h(px(HEIGHT - 210.0))
             .overflow_y_scroll();
-        if self.presets.is_empty() {
+        if !listed {
+            list = list.child(dim_line("Listing…", theme));
+        } else if roles.fallback {
+            list = list.child(dim_line(
+                "This fleetd is too old for roles: the New agent sheet offers the GUI's own presets",
+                theme,
+            ));
+        }
+        if let Some(n) = &roles.note {
+            list = list.child(
+                div()
+                    .debug_selector(|| "settings-roles-note".to_owned())
+                    .px(px(space::SM))
+                    .type_style(text::CALLOUT)
+                    .text_color(theme.secondary)
+                    .child(SharedString::from(n.clone())),
+            );
+        }
+        for e in &roles.errors {
             list = list.child(
                 div()
                     .px(px(space::SM))
-                    .py(px(space::XS))
                     .type_style(text::CALLOUT)
-                    .text_color(theme.tertiary)
-                    .child("None"),
+                    .text_color(theme.danger)
+                    .child(SharedString::from(e.clone())),
             );
         }
-        for (i, p) in self.presets.iter().enumerate() {
-            let labels = p.labels_text();
-            let detail = if labels.is_empty() {
-                p.command_line()
-            } else {
-                format!("{} · {labels}", p.command_line())
+        let mut n = 0usize;
+        for (group, rows) in roles.groups() {
+            let title = match group {
+                Group::Project if !roles.checkout.is_empty() => format!(
+                    "Project ({})",
+                    crate::core::sidebar::tilde(&roles.checkout, &home)
+                ),
+                g => g.title().to_owned(),
             };
             list = list.child(
                 div()
-                    .id(("preset", i))
-                    .flex()
-                    .flex_col()
                     .px(px(space::SM))
-                    .py(px(space::XS))
-                    .type_style(text::CALLOUT)
-                    .child(SharedString::from(p.name.clone()))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(theme.secondary)
-                            .child(SharedString::from(detail)),
-                    ),
+                    .pt(px(space::XS))
+                    .type_style(text::SUBHEADLINE)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.secondary)
+                    .child(SharedString::from(title)),
+            );
+            if group == Group::Preset {
+                list = list.child(dim_line(PRESETS_NOTE, theme));
+            }
+            for r in rows {
+                list = list.child(role_row(n, r, theme));
+                n += 1;
+            }
+        }
+        if listed && roles.roles.is_empty() && !roles.fallback {
+            list = list.child(dim_line("No roles", theme));
+        }
+        let mut body = section_body()
+            .child(setting_row(
+                "Folder",
+                Some("Project roles are the folder's checkout's .fleet/roles/"),
+                dirs,
+                theme,
+            ))
+            .child(list);
+        if local {
+            body = body.child(
+                div().flex().flex_row().child(
+                    tab_stop(
+                        button(
+                            "reveal-roles",
+                            "Reveal in Finder",
+                            theme,
+                            ButtonKind::Secondary,
+                            true,
+                        ),
+                        theme,
+                    )
+                    .debug_selector(|| "reveal-roles".to_owned())
+                    .on_click(move |_, _, _| {
+                        let target = if roles_folder.is_dir() {
+                            roles_folder.clone()
+                        } else {
+                            roles_folder
+                                .parent()
+                                .map(|p| p.to_path_buf())
+                                .unwrap_or_default()
+                        };
+                        if let Err(e) = std::process::Command::new("open").arg(target).spawn() {
+                            eprintln!("fleet-gui: cannot reveal the roles folder: {e}");
+                        }
+                    }),
+                ),
             );
         }
-        list
+        body.child(
+            div()
+                .type_style(text::SUBHEADLINE)
+                .text_color(theme.tertiary)
+                .child("Edit role files in ~/.fleet/roles/ (user) or .fleet/roles/ (project)."),
+        )
     }
 
     fn keys(&self, theme: &Theme) -> Div {
@@ -766,6 +896,7 @@ impl Render for SettingsWindow {
             Section::Appearance => self.appearance(&theme, cx),
             Section::Behaviour => self.behaviour(&theme, cx),
             Section::Agents => self.agents(&theme, cx),
+            Section::Roles => self.roles(&theme, cx),
             Section::Keys => self.keys(&theme),
         };
         let tabs = self.tabs(&theme, cx);
@@ -907,6 +1038,90 @@ fn switch(id: &'static str, on: bool, theme: &Theme) -> Stateful<Div> {
                 .bg(gpui::white())
                 .shadow_sm(),
         )
+}
+
+/// A dimmed line in a list.
+fn dim_line(text_: &'static str, theme: &Theme) -> Div {
+    div()
+        .px(px(space::SM))
+        .py(px(space::XXS))
+        .type_style(text::CALLOUT)
+        .text_color(theme.tertiary)
+        .child(text_)
+}
+
+/// One role in Settings › Roles: title and badges, then program, vars,
+/// `spawnable_by` and file; its load error under it in red; dimmed when
+/// shadowed.
+fn role_row(i: usize, r: &Role, theme: &Theme) -> Stateful<Div> {
+    let mut head = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(space::SM))
+        .child(SharedString::from(r.title().to_owned()));
+    if r.manages_fleet() {
+        head = head.child(
+            div()
+                .debug_selector(move || format!("role-fleet-{i}"))
+                .px(px(space::XS))
+                .rounded(px(radius::SM))
+                .bg(theme.accent_tint)
+                .text_color(theme.accent)
+                .type_style(text::CAPTION)
+                .child("manages the fleet"),
+        );
+    }
+    if let Some(by) = r.shadowed_by {
+        head = head.child(
+            div()
+                .text_color(theme.tertiary)
+                .type_style(text::CAPTION)
+                .child(SharedString::from(format!(
+                    "shadowed by {}",
+                    source_name(by)
+                ))),
+        );
+    }
+    let mut detail = vec![if r.spec.program.is_empty() {
+        "no program".to_owned()
+    } else {
+        r.command_line()
+    }];
+    if !r.spec.vars.is_empty() {
+        detail.push(format!("vars: {}", r.spec.vars.join(", ")));
+    }
+    detail.push(format!("spawnable by {}", r.spawnable_text()));
+    if !r.path.is_empty() {
+        detail.push(r.path.clone());
+    }
+    let mut row = div()
+        .id(("role-row", i))
+        .debug_selector(move || format!("role-row-{i}"))
+        .flex()
+        .flex_col()
+        .px(px(space::SM))
+        .py(px(space::XS))
+        .type_style(text::CALLOUT)
+        .child(head)
+        .child(
+            div()
+                .truncate()
+                .text_color(theme.secondary)
+                .child(SharedString::from(detail.join(" · "))),
+        );
+    if let Some(e) = &r.error {
+        row = row.child(
+            div()
+                .debug_selector(move || format!("role-error-{i}"))
+                .text_color(theme.danger)
+                .child(SharedString::from(e.clone())),
+        );
+    }
+    if r.shadowed_by.is_some() {
+        row = row.opacity(0.55);
+    }
+    row
 }
 
 #[cfg(test)]

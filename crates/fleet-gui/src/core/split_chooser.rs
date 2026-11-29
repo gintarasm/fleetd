@@ -1,7 +1,8 @@
 //! The split chooser (issue #30): a pane opened by a split asks what to
 //! start in it. 1 a new agent (the default command), 2 an agent not on
 //! screen (from a fuzzy picker), 3 a plain terminal, then 4 to 9 the
-//! command presets (ADR 0084). Esc closes the pane; in the agent list it
+//! first six usable roles (ADR 0130 §2; a role with vars opens the New
+//! agent sheet, ADR 0135). Esc closes the pane; in the agent list it
 //! goes back to the choices.
 
 use std::collections::HashSet;
@@ -9,7 +10,7 @@ use std::path::Path;
 
 use super::palette::agent_item;
 use super::picker::PickerItem;
-use super::presets::{CHOOSER_PRESETS, Preset};
+use super::roles::{CHOOSER_ROLES, Role};
 use super::session::AgentRow;
 use super::sidebar::{program_name, tilde};
 
@@ -19,12 +20,12 @@ pub enum Choice {
     NewAgent,
     Agent,
     Terminal,
-    /// The preset at this index of the list the rows were made from.
-    Preset(usize),
+    /// The role at this index of the list the rows were made from.
+    Role(usize),
 }
 
 impl Choice {
-    /// The fixed choices, in their keys' order (1, 2, 3); the presets
+    /// The fixed choices, in their keys' order (1, 2, 3); the roles
     /// follow.
     pub const ALL: [Choice; 3] = [Choice::NewAgent, Choice::Agent, Choice::Terminal];
 
@@ -34,17 +35,17 @@ impl Choice {
             Choice::NewAgent => 1,
             Choice::Agent => 2,
             Choice::Terminal => 3,
-            Choice::Preset(i) => 4 + i,
+            Choice::Role(i) => 4 + i,
         }
     }
 
-    /// A fixed choice's title (a preset's is its name).
+    /// A fixed choice's title (a role's is its own).
     pub fn title(self) -> &'static str {
         match self {
             Choice::NewAgent => "New agent",
             Choice::Agent => "Existing agent…",
             Choice::Terminal => "Terminal",
-            Choice::Preset(_) => "",
+            Choice::Role(_) => "",
         }
     }
 }
@@ -60,7 +61,8 @@ pub struct ChoiceRow {
     pub enabled: bool,
 }
 
-/// The three rows, then a row per preset (at most [`CHOOSER_PRESETS`]).
+/// The three rows, then a row per usable role (at most [`CHOOSER_ROLES`]):
+/// `Coder…` when it has vars (the sheet asks for them).
 /// `command` is `[gui] default_command` (empty: the New agent sheet
 /// asks); `dir` the folder they start in (`""`: the daemon's own);
 /// `off_screen` how many agents the list would offer.
@@ -69,7 +71,7 @@ pub fn choice_rows(
     dir: &str,
     home: &Path,
     off_screen: usize,
-    presets: &[Preset],
+    roles: &[&Role],
 ) -> Vec<ChoiceRow> {
     let place = if dir.is_empty() {
         String::new()
@@ -90,7 +92,7 @@ pub fn choice_rows(
                     n => (format!("{n} not on screen"), true),
                 },
                 Choice::Terminal => (format!("shell{place}"), true),
-                Choice::Preset(_) => unreachable!("not in Choice::ALL"),
+                Choice::Role(_) => unreachable!("not in Choice::ALL"),
             };
             ChoiceRow {
                 choice,
@@ -100,14 +102,14 @@ pub fn choice_rows(
             }
         })
         .chain(
-            presets
+            roles
                 .iter()
-                .take(CHOOSER_PRESETS)
+                .take(CHOOSER_ROLES)
                 .enumerate()
-                .map(|(i, p)| ChoiceRow {
-                    choice: Choice::Preset(i),
-                    title: p.name.clone(),
-                    detail: format!("{}{place}", p.command_line()),
+                .map(|(i, r)| ChoiceRow {
+                    choice: Choice::Role(i),
+                    title: r.chooser_title(),
+                    detail: format!("{}{place}", r.command_line()),
                     enabled: true,
                 }),
         )
@@ -177,6 +179,16 @@ impl SplitChooser {
         &self.rows
     }
 
+    /// New rows (the roles were listed after the chooser opened): the
+    /// same row stays selected while it is there.
+    pub fn set_rows(&mut self, rows: Vec<ChoiceRow>) {
+        let selected = self.rows.get(self.selected).map(|r| r.choice);
+        self.rows = rows;
+        self.selected = selected
+            .and_then(|c| self.rows.iter().position(|r| r.choice == c))
+            .unwrap_or(0);
+    }
+
     pub fn stage(&self) -> Stage {
         self.stage
     }
@@ -216,7 +228,7 @@ impl SplitChooser {
     }
 
     /// A key in the choices (a key name as the keymap writes it, without
-    /// modifiers): 1/2/3 and a preset's 4 to 9 pick, ↑/↓ select (wrapping, skipping a disabled
+    /// modifiers): 1/2/3 and a role's 4 to 9 pick, ↑/↓ select (wrapping, skipping a disabled
     /// row), Enter picks the selected, Esc cancels. `None`: not the chooser's key.
     pub fn key(&mut self, key: &str) -> Option<Outcome> {
         if self.stage != Stage::Choices {
@@ -356,36 +368,68 @@ mod tests {
         assert_eq!(c.selected(), 1);
     }
 
-    fn preset(name: &str, command: &[&str]) -> Preset {
-        Preset {
-            name: name.into(),
-            command: command.iter().map(|w| (*w).to_owned()).collect(),
-            labels: Default::default(),
+    fn role(name: &str, command: &[&str], vars: &[&str]) -> Role {
+        Role {
+            spec: fleet_proto::RoleSpec {
+                name: name.into(),
+                program: command.iter().map(|w| (*w).to_owned()).collect(),
+                vars: vars.iter().map(|v| (*v).to_owned()).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
     #[test]
-    fn presets_follow_the_fixed_choices_with_keys_four_to_nine() {
-        let presets: Vec<Preset> = (0..8)
-            .map(|i| preset(&format!("P{i}"), &["omp", "--x"]))
+    fn roles_follow_the_fixed_choices_with_keys_four_to_nine() {
+        let roles: Vec<Role> = (0..8)
+            .map(|i| role(&format!("r{i}"), &["omp", "--x"], &[]))
             .collect();
-        let rows = choice_rows(&["claude".into()], "/Users/me/src", home(), 0, &presets);
-        // Three fixed rows, then six presets.
-        assert_eq!(rows.len(), 3 + CHOOSER_PRESETS);
-        assert_eq!(rows[3].choice, Choice::Preset(0));
-        assert_eq!(rows[3].title, "P0");
+        let refs: Vec<&Role> = roles.iter().collect();
+        let rows = choice_rows(&["claude".into()], "/Users/me/src", home(), 0, &refs);
+        // Three fixed rows, then six roles.
+        assert_eq!(rows.len(), 3 + CHOOSER_ROLES);
+        assert_eq!(rows[3].choice, Choice::Role(0));
+        assert_eq!(rows[3].title, "r0");
         assert_eq!(rows[3].detail, "omp --x in ~/src");
         assert_eq!(rows.last().unwrap().choice.number(), 9);
         let mut c = SplitChooser::new(rows);
-        assert_eq!(c.key("5"), Some(Outcome::Start(Choice::Preset(1))));
+        assert_eq!(c.key("5"), Some(Outcome::Start(Choice::Role(1))));
         // Arrows reach them; Enter starts one.
         let mut c2 = c.clone();
         c2.select(0);
         c2.key("up");
-        assert_eq!(c2.key("enter"), Some(Outcome::Start(Choice::Preset(5))));
-        // Without presets, 4 is not the chooser's.
+        assert_eq!(c2.key("enter"), Some(Outcome::Start(Choice::Role(5))));
+        // Without roles, 4 is not the chooser's.
         let mut plain = chooser(1);
         assert_eq!(plain.key("4"), None);
+    }
+
+    #[test]
+    fn a_role_with_vars_is_titled_with_an_ellipsis() {
+        let coder = role("coder", &["claude"], &["issue"]);
+        let rows = choice_rows(&[], "", home(), 0, &[&coder]);
+        assert_eq!(rows[3].title, "coder…");
+        assert_eq!(rows[3].detail, "claude");
+    }
+
+    #[test]
+    fn rows_listed_late_keep_the_selection() {
+        let mut c = chooser(1);
+        c.key("down");
+        c.key("down");
+        assert_eq!(c.selected(), 2);
+        let r = role("claude", &["claude"], &[]);
+        c.set_rows(choice_rows(
+            &["claude".into()],
+            "/Users/me/src",
+            home(),
+            1,
+            &[&r],
+        ));
+        assert_eq!(c.rows().len(), 4);
+        assert_eq!(c.selected(), 2);
+        assert_eq!(c.key("4"), Some(Outcome::Start(Choice::Role(0))));
     }
 
     #[test]

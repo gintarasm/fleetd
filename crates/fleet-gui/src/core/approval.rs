@@ -19,9 +19,15 @@ pub struct PendingText {
 /// The card text of `p`, asked by the agent named `asker` (`None` when the
 /// parent is not listed).
 pub fn pending_text(p: &PendingSpawn, asker: Option<&str>) -> PendingText {
+    // "wants to start a coder" when it is a role (M4b, ADR 0135).
+    let what = if p.role.is_empty() {
+        "an agent".to_owned()
+    } else {
+        format!("a {}", p.role)
+    };
     let title = match asker {
-        Some(name) => format!("{name} ({}) wants to start an agent", p.parent),
-        None => format!("Agent {} wants to start an agent", p.parent),
+        Some(name) => format!("{name} ({}) wants to start {what}", p.parent),
+        None => format!("Agent {} wants to start {what}", p.parent),
     };
     let command = std::iter::once(p.program.as_str())
         .chain(p.args.iter().map(String::as_str))
@@ -54,6 +60,24 @@ fn quote(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_card_names_the_role_being_started() {
+        let p = PendingSpawn {
+            parent: 7,
+            program: "claude".into(),
+            role: "coder".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            pending_text(&p, Some("overseer")).title,
+            "overseer (7) wants to start a coder"
+        );
+        assert_eq!(
+            pending_text(&p, None).title,
+            "Agent 7 wants to start a coder"
+        );
+    }
 
     #[test]
     fn the_card_names_the_asker_the_command_and_the_labels() {

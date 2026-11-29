@@ -15,7 +15,7 @@ use fleet_proto::AgentState;
 use super::git;
 use super::layout::MAX_PANES;
 use super::picker::PickerItem;
-use super::presets::Preset;
+use super::roles::Role;
 use super::session::AgentRow;
 use super::sidebar::{program_name, tilde};
 use super::tabs::MAX_TABS;
@@ -36,6 +36,8 @@ pub enum Command {
     RenamePane,
     EditLabelsPane,
     DuplicatePane,
+    /// Save as Role… on the focused pane's agent (ADR 0135).
+    SaveAsRole,
     RemovePane,
     Find,
     FindNext,
@@ -143,6 +145,7 @@ impl Command {
         Command::RenamePane,
         Command::EditLabelsPane,
         Command::DuplicatePane,
+        Command::SaveAsRole,
         Command::RemovePane,
         Command::Find,
         Command::FindNext,
@@ -218,6 +221,7 @@ impl Command {
             Command::RenamePane => "Rename Agent…",
             Command::EditLabelsPane => "Edit Labels…",
             Command::DuplicatePane => "Duplicate Agent…",
+            Command::SaveAsRole => "Save as Role…",
             Command::RemovePane => "Remove Exited Agent in Pane",
             Command::Find => "Find in Scrollback…",
             Command::FindNext => "Find Next",
@@ -285,6 +289,7 @@ impl Command {
             Command::RenamePane => "name label",
             Command::EditLabelsPane => "label role project tag",
             Command::DuplicatePane => "copy clone again spawn",
+            Command::SaveAsRole => "role template preset save",
             Command::RemovePane => "forget rm ended lost",
             Command::Find | Command::FindNext | Command::FindPrevious => "search scrollback",
             Command::SearchAllAgents => "find grep every output history scrollback",
@@ -342,6 +347,7 @@ impl Command {
             Command::RenamePane
             | Command::EditLabelsPane
             | Command::DuplicatePane
+            | Command::SaveAsRole
             | Command::CopyLastOutput
             | Command::SaveOutput
             | Command::OpenOutput
@@ -378,9 +384,9 @@ pub enum Entry {
     Agent(u64),
     /// Spawn the default command here.
     Folder(String),
-    /// "New <preset>…": the New agent sheet with the preset at this index
-    /// (ADR 0084).
-    Preset(usize),
+    /// "New <role>…": the New agent sheet with the role of this name
+    /// selected (ADR 0135). Recents remember it by name.
+    Role(String),
     /// "Show Changes: <agent>" (ADR 0094).
     Changes(u64),
 }
@@ -392,7 +398,7 @@ impl Entry {
             Entry::Command(c) => format!("command:{c:?}"),
             Entry::Agent(id) => format!("agent:{id}"),
             Entry::Folder(dir) => format!("folder:{dir}"),
-            Entry::Preset(i) => format!("preset:{i}"),
+            Entry::Role(name) => format!("role:{name}"),
             Entry::Changes(id) => format!("changes:{id}"),
         }
     }
@@ -445,12 +451,12 @@ pub fn agent_item(row: &AgentRow, home: &Path) -> PickerItem {
 }
 
 /// The palette's rows: the commands shown in `state` (each with the
-/// shortcut `shortcut` gives it), "New <preset>…" for each preset, the
+/// shortcut `shortcut` gives it), "New <role>…" for each usable role, the
 /// agents, newest first, then the recent folders.
 pub fn palette_items(
     shortcut: impl Fn(Command) -> Option<String>,
     state: &PaletteState,
-    presets: &[Preset],
+    roles: &[&Role],
     agents: &[AgentRow],
     folders: &[String],
     home: &Path,
@@ -470,15 +476,15 @@ pub fn palette_items(
             },
         ));
     }
-    for (i, p) in presets.iter().enumerate() {
-        let entry = Entry::Preset(i);
+    for r in roles {
+        let entry = Entry::Role(r.name().to_owned());
         out.push((
             entry.clone(),
             PickerItem {
                 key: entry.key(),
-                title: format!("New {}…", p.name),
-                detail: p.command_line(),
-                keywords: "preset new agent spawn".to_owned(),
+                title: format!("New {}…", r.title()),
+                detail: r.command_line(),
+                keywords: format!("role new agent spawn {}", r.name()),
                 shortcut: None,
                 preview: String::new(),
             },
@@ -1013,26 +1019,34 @@ mod tests {
     }
 
     #[test]
-    fn presets_are_new_commands_before_the_agents() {
-        let presets = [Preset {
-            name: "Claude (continue)".into(),
-            command: vec!["claude".into(), "--continue".into()],
-            labels: Default::default(),
-        }];
+    fn roles_are_new_commands_before_the_agents() {
+        let role = Role {
+            spec: fleet_proto::RoleSpec {
+                name: "claude-continue".into(),
+                title: "Claude (continue)".into(),
+                program: vec!["claude".into(), "--continue".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let agents = [row(1, "sh", "/Users/me/a", 1, AgentState::Running)];
-        let items = palette_items(|_| None, &everything(), &presets, &agents, &[], home());
+        let items = palette_items(|_| None, &everything(), &[&role], &agents, &[], home());
         let n = shown(&everything()).len();
-        assert_eq!(items[n].0, Entry::Preset(0));
+        assert_eq!(items[n].0, Entry::Role("claude-continue".into()));
         assert_eq!(items[n].1.title, "New Claude (continue)…");
         assert_eq!(items[n].1.detail, "claude --continue");
-        assert_eq!(items[n].1.key, "preset:0");
+        // By name, not index: a recent pick survives a new role.
+        assert_eq!(items[n].1.key, "role:claude-continue");
         assert_eq!(items[n + 1].0, Entry::Agent(1));
         let mut p = Picker::new(
             items.into_iter().map(|(_, i)| i).collect(),
             Recents::default(),
         );
         p.set_query("continue");
-        assert_eq!(p.selected_item().map(|i| i.key.as_str()), Some("preset:0"));
+        assert_eq!(
+            p.selected_item().map(|i| i.key.as_str()),
+            Some("role:claude-continue")
+        );
     }
 
     #[test]

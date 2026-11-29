@@ -195,14 +195,17 @@ pub enum Section {
     Appearance,
     Behaviour,
     Agents,
+    /// The roles the daemon lists, read-only (ADR 0135).
+    Roles,
     Keys,
 }
 
 impl Section {
-    pub const ALL: [Section; 4] = [
+    pub const ALL: [Section; 5] = [
         Section::Appearance,
         Section::Behaviour,
         Section::Agents,
+        Section::Roles,
         Section::Keys,
     ];
 
@@ -211,6 +214,7 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Behaviour => "Behaviour",
             Section::Agents => "Agents",
+            Section::Roles => "Roles",
             Section::Keys => "Keys",
         }
     }
