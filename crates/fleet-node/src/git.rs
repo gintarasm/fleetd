@@ -62,7 +62,7 @@ pub fn read_git(cwd: &Path) -> Option<GitInfo> {
             root_name,
             main_checkout(common),
         ),
-        None => (root_name, String::new(), normalize(root)),
+        None => (root_name, String::new(), real(&normalize(root))),
     };
     let (branch, detached) = parse_head(&read_small(&git_dir.join("HEAD"))?)?;
     Some(GitInfo {
@@ -101,11 +101,49 @@ fn repo_name(common: &Path) -> Option<String> {
 
 /// The main checkout of a shared git directory: the folder holding
 /// `.git`; empty for a bare repository (`name.git`).
+///
+/// As git finds a repository's main worktree: the shared git directory's
+/// `core.worktree` when set (a submodule's, under the superproject's
+/// `.git/modules/`), else the folder holding it when it is named `.git`,
+/// else none (a bare repository, or one made with `--separate-git-dir`,
+/// whose main checkout only its own `.git` file names). A real path
+/// (symlinks resolved), so clients can compare it with project folders.
 fn main_checkout(common: &Path) -> PathBuf {
+    if let Some(wt) = read_small(&common.join("config")).and_then(|c| core_worktree(&c)) {
+        return real(&normalize(&common.join(wt)));
+    }
     match (file_name(common).as_deref(), common.parent()) {
-        (Some(".git"), Some(top)) => top.to_path_buf(),
+        (Some(".git"), Some(top)) => real(top),
         _ => PathBuf::new(),
     }
+}
+
+/// `p` with symlinks resolved, when it exists.
+fn real(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// `[core] worktree = <path>` of a git config file's text.
+fn core_worktree(config: &str) -> Option<String> {
+    let mut in_core = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            let section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            in_core = section.eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("worktree")
+        {
+            let v = v.trim().trim_matches('"');
+            return (!v.is_empty()).then(|| v.to_owned());
+        }
+    }
+    None
 }
 
 fn file_name(p: &Path) -> Option<String> {
@@ -241,6 +279,38 @@ mod tests {
     }
 
     #[test]
+    fn core_worktree_is_read_from_the_core_section() {
+        assert_eq!(
+            core_worktree("[core]\n\tbare = false\n\tworktree = ../../../lib\n"),
+            Some("../../../lib".into())
+        );
+        assert_eq!(
+            core_worktree("[remote \"o\"]\n\tworktree = x\n[core]\n\tbare = false\n"),
+            None
+        );
+        assert_eq!(
+            core_worktree("[Core]\nWorkTree = \"/a b\"\n"),
+            Some("/a b".into())
+        );
+    }
+
+    #[test]
+    fn main_checkout_is_a_real_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // Through a symlink, not canonicalised by the test.
+        let real_dir = dir.path().join("real");
+        let repo = real_dir.join("r");
+        write(&repo.join(".git/HEAD"), "ref: refs/heads/main\n");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+        let want = fs::canonicalize(&repo).unwrap();
+        assert_eq!(
+            main_of(&link.join("r")),
+            Some(want.to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
     fn git_info_main_checkout_of_a_real_worktree() {
         let run = |dir: &Path, args: &[&str]| {
             let ok = std::process::Command::new("git")
@@ -284,6 +354,65 @@ mod tests {
         assert_eq!(main_of(&repo).as_deref(), Some(top.as_str()));
         assert_eq!(main_of(&base.join("r-wt")).as_deref(), Some(top.as_str()));
         assert_eq!(read_git(&base.join("r-wt")).unwrap().worktree, "r-wt");
+
+        // A submodule, and a linked worktree of it: the submodule's checkout.
+        let outer = base.join("outer");
+        fs::create_dir_all(&outer).unwrap();
+        run(&outer, &["init", "-q", "-b", "main"]);
+        run(
+            &outer,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                repo.to_str().unwrap(),
+                "lib",
+            ],
+        );
+        let lib = outer.join("lib");
+        let lib_s = lib.to_string_lossy().into_owned();
+        assert_eq!(main_of(&lib).as_deref(), Some(lib_s.as_str()));
+        run(&lib, &["worktree", "add", "-q", "../../lib-wt", "-b", "lw"]);
+        assert_eq!(
+            main_of(&base.join("lib-wt")).as_deref(),
+            Some(lib_s.as_str())
+        );
+
+        // `--separate-git-dir`: the main checkout is itself; its linked
+        // worktrees have none (git cannot find it from them either).
+        let sep = base.join("sep");
+        run(
+            &base,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                "sep.git",
+                "sep",
+            ],
+        );
+        let sep_s = sep.to_string_lossy().into_owned();
+        assert_eq!(main_of(&sep).as_deref(), Some(sep_s.as_str()));
+        run(
+            &sep,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        );
+        run(&sep, &["worktree", "add", "-q", "../sep-wt", "-b", "s"]);
+        assert_eq!(main_of(&base.join("sep-wt")).as_deref(), Some(""));
     }
 
     #[test]
@@ -356,7 +485,8 @@ mod tests {
         write(&sub.join(".git"), "gitdir: ../.git/modules/lib");
         assert_eq!(read(&sub), Some(info("lib", "", "dev", false)));
         // Its own main checkout (it has no shared git directory).
-        assert_eq!(main_of(&sub), Some(sub.to_string_lossy().into_owned()));
+        let real = fs::canonicalize(&sub).unwrap();
+        assert_eq!(main_of(&sub), Some(real.to_string_lossy().into_owned()));
     }
 
     #[test]

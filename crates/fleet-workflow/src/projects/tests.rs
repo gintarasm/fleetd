@@ -14,8 +14,24 @@ use crate::registry::Registry;
 
 const HOME: &str = "/home/u";
 
+/// A fake filesystem: `/link` is a symlink to `/real`; `/Mixed` exists
+/// with that case; nothing else exists.
+fn canon(p: &str) -> Option<String> {
+    if p == "/link" || p.starts_with("/link/") {
+        return Some(p.replacen("/link", "/real", 1));
+    }
+    if p.eq_ignore_ascii_case("/mixed") && cfg!(target_os = "macos") {
+        return Some("/Mixed".into());
+    }
+    None
+}
+
+fn projects() -> Projects {
+    Projects::new(Arc::new(|| HOME.to_owned()), Arc::new(canon))
+}
+
 fn flow() -> Arc<dyn Workflow> {
-    Arc::new(Projects::new(Arc::new(|| HOME.to_owned())))
+    Arc::new(projects())
 }
 
 fn s(v: &str) -> Value {
@@ -33,7 +49,16 @@ async fn run(
     action: &str,
     params: Vec<(&str, Value)>,
 ) -> Result<ActionOutcome, ActionError> {
-    let registry = Registry::new(vec![flow()]).unwrap();
+    run_on(flow(), host, action, params).await
+}
+
+async fn run_on(
+    flow: Arc<dyn Workflow>,
+    host: &FakeHost,
+    action: &str,
+    params: Vec<(&str, Value)>,
+) -> Result<ActionOutcome, ActionError> {
+    let registry = Registry::new(vec![flow]).unwrap();
     let req = RunAction {
         name: format!("{ID}.{action}"),
         params: params
@@ -393,4 +418,150 @@ fn only_ls_is_open_to_agents() {
         .collect();
     assert_eq!(names, vec!["projects.ls"]);
     assert_eq!(r.list(Caller::User).len(), 4);
+}
+
+#[tokio::test]
+async fn symlinked_folders_are_stored_real_and_overlap_by_their_real_path() {
+    let h = user();
+    new(&h, "a", &["/link/x"]).await.unwrap();
+    assert_eq!(ls(&h).await[0].folders, vec!["/real/x"]);
+    // The same folder by its real path, and a folder inside it via the link.
+    assert!(invalid(new(&h, "b", &["/real/x/sub"]).await).contains("\"a\""));
+    assert!(invalid(new(&h, "c", &["/link"]).await).contains("\"a\""));
+    // Given by the link and by the real path: one folder, twice.
+    assert!(invalid(new(&h, "d", &["/link/y", "/real/y"]).await).contains("twice"));
+    // default_folder by the link matches the stored real folder.
+    run(
+        &h,
+        "new",
+        vec![
+            ("name", s("e")),
+            ("folders", list(&["/real/z"])),
+            ("default_folder", s("/link/z")),
+        ],
+    )
+    .await
+    .unwrap();
+    let e = ls(&h).await.into_iter().find(|p| p.name == "e").unwrap();
+    assert_eq!(e.default_folder.as_deref(), Some("/real/z"));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn case_only_differences_are_one_folder_on_macos() {
+    let h = user();
+    new(&h, "a", &["/dev/Rent"]).await.unwrap();
+    assert!(invalid(new(&h, "b", &["/dev/rent"]).await).contains("\"a\""));
+    assert!(invalid(new(&h, "c", &["/DEV/rent/sub"]).await).contains("\"a\""));
+    assert!(invalid(new(&h, "d", &["/q/x", "/Q/X"]).await).contains("twice"));
+    // An existing folder is stored with its case on disk.
+    new(&h, "m", &["/mixed"]).await.unwrap();
+    let m = ls(&h).await.into_iter().find(|p| p.name == "m").unwrap();
+    assert_eq!(m.folders, vec!["/Mixed"]);
+}
+
+#[tokio::test]
+async fn real_symlinks_on_this_host() {
+    let dir = tempfile::tempdir().unwrap();
+    // Not canonicalised: on macOS the temp dir is itself behind /var.
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let h = user();
+    let flow: Arc<dyn Workflow> = Arc::new(Projects::on_this_host());
+    let link_s = link.to_str().unwrap();
+    run_on(
+        flow.clone(),
+        &h,
+        "new",
+        vec![("name", s("a")), ("folders", list(&[link_s]))],
+    )
+    .await
+    .unwrap();
+    let want = std::fs::canonicalize(&real).unwrap();
+    assert_eq!(ls(&h).await[0].folders, vec![want.to_str().unwrap()]);
+    let m = invalid(
+        run_on(
+            flow,
+            &h,
+            "new",
+            vec![
+                ("name", s("b")),
+                ("folders", list(&[real.to_str().unwrap()])),
+            ],
+        )
+        .await,
+    );
+    assert!(m.contains("\"a\""), "{m}");
+}
+
+#[tokio::test]
+async fn limits_keep_ls_small() {
+    let h = user();
+    let long = format!("/{}", "x".repeat(store::MAX_PATH));
+    assert!(invalid(new(&h, "a", &[&long]).await).contains("too long"));
+    for i in 0..store::MAX_PROJECTS {
+        new(&h, &format!("p{i}"), &[&format!("/p/{i}")])
+            .await
+            .unwrap();
+    }
+    assert!(invalid(new(&h, "one-more", &["/q"]).await).contains("200"));
+}
+
+#[tokio::test]
+async fn aliases_keep_the_newest_twenty() {
+    let h = user();
+    new(&h, "n0", &["/n"]).await.unwrap();
+    for i in 1..=25 {
+        run(
+            &h,
+            "edit",
+            vec![
+                ("name", s(&format!("n{}", i - 1))),
+                ("rename_to", s(&format!("n{i}"))),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    let p = &ls(&h).await[0];
+    assert_eq!(p.name, "n25");
+    assert_eq!(p.aliases.len(), store::MAX_ALIASES);
+    assert_eq!(p.aliases.first().map(String::as_str), Some("n5"));
+    assert_eq!(p.aliases.last().map(String::as_str), Some("n24"));
+}
+
+#[tokio::test]
+async fn changes_run_one_at_a_time() {
+    let h = user();
+    let concrete = Arc::new(projects());
+    let guard = concrete.lock().unwrap();
+    let r = run_on(
+        concrete.clone() as Arc<dyn Workflow>,
+        &h,
+        "new",
+        vec![("name", s("a")), ("folders", list(&["/a"]))],
+    )
+    .await;
+    assert!(
+        matches!(&r, Err(ActionError::Failed(m)) if m.contains("try again")),
+        "{r:?}"
+    );
+    assert!(
+        matches!(
+            run_on(concrete.clone() as Arc<dyn Workflow>, &h, "ls", vec![]).await,
+            Ok(ActionOutcome::Data(_))
+        ),
+        "ls needs no lock"
+    );
+    drop(guard);
+    run_on(
+        concrete as Arc<dyn Workflow>,
+        &h,
+        "new",
+        vec![("name", s("a")), ("folders", list(&["/a"]))],
+    )
+    .await
+    .unwrap();
 }

@@ -67,19 +67,31 @@ pub fn parse_projects(json: &str) -> Result<Vec<Project>, String> {
         .map_err(|e| format!("projects.ls answered something unreadable: {e}"))
 }
 
-/// Whether `path` is `dir` or inside it, component by component. A
-/// trailing `/` on either does not count; a relative `path` (or one with
-/// `~`) is inside nothing.
-fn inside(path: &str, dir: &str) -> bool {
+/// The components of an absolute path, `.` and empty ones dropped; `None`
+/// for a relative path (or one with `~`) or one with `..` (never guessed:
+/// a client cannot resolve it as the node would).
+fn components(path: &str) -> Option<Vec<&str>> {
     if !path.starts_with('/') {
-        return false;
+        return None;
     }
-    let path = path.trim_end_matches('/');
-    let dir = dir.trim_end_matches('/');
-    if dir.is_empty() {
-        return false;
+    let mut out = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => return None,
+            c => out.push(c),
+        }
     }
-    path == dir || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+    Some(out)
+}
+
+/// Whether `path` is `dir` or inside it, component by component. A
+/// relative path, `..` anywhere, or `/` as `dir` is inside nothing.
+fn inside(path: &str, dir: &str) -> bool {
+    match (components(path), components(dir)) {
+        (Some(p), Some(d)) => !d.is_empty() && p.starts_with(&d),
+        _ => false,
+    }
 }
 
 fn holding<'a>(path: &str, projects: &'a [Project]) -> Option<&'a str> {
@@ -237,6 +249,21 @@ mod tests {
         let tilde = vec![project("t", &["~/dev"])];
         assert_eq!(project_of(&none, "~/dev", "", &tilde), None);
         assert_eq!(project_of(&none, "/x", "", &[project("e", &[""])]), None);
+        assert_eq!(project_of(&none, "/x", "", &[project("e", &["/"])]), None);
+    }
+
+    #[test]
+    fn dot_dot_is_never_resolved() {
+        let ps = projects();
+        let none = Labels::new();
+        // `/dev/rent/../fleetd` is fleetd's folder, not rent's: a string
+        // prefix would say rent.
+        assert_eq!(project_of(&none, "/dev/rent/../fleetd", "", &ps), None);
+        assert_eq!(project_for_dir("/dev/rent/..", "", &ps), None);
+        assert_eq!(
+            project_of(&none, "/dev/./rent//src/", "", &ps),
+            Some("rent")
+        );
     }
 
     #[test]

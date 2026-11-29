@@ -13,6 +13,34 @@ pub const KEY_PREFIX: &str = "project/";
 pub const RESERVED: &str = "all";
 pub const MAX_NAME: usize = 40;
 pub const MAX_FOLDERS: usize = 20;
+/// Most projects (so `projects.ls` stays far below a frame's size).
+pub const MAX_PROJECTS: usize = 200;
+/// Most bytes in a folder's path.
+pub const MAX_PATH: usize = 1024;
+/// Most former names kept; the oldest go first.
+pub const MAX_ALIASES: usize = 20;
+
+/// The real path of an existing folder on the daemon's host (symlinks
+/// resolved, on macOS the name's case as on disk); `None` when it does not
+/// exist (or cannot be read).
+pub type Canon = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+/// What folders are resolved with: the daemon's home (for `~`) and its
+/// filesystem's real paths.
+pub struct Paths<'a> {
+    pub home: &'a str,
+    pub canon: &'a Canon,
+}
+
+/// A path as folders are compared: case-folded where the filesystem
+/// usually ignores case (macOS), so `~/Dev` and `~/dev` are one folder.
+pub fn fold(path: &str) -> String {
+    if cfg!(target_os = "macos") {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
 
 /// One project. `fleet_client::projects::Project` has the same serde shape
 /// (it is what `projects.ls` answers, ADR 0141).
@@ -27,6 +55,21 @@ pub struct Project {
     /// `project=<old>` still belong).
     #[serde(default)]
     pub aliases: Vec<String>,
+}
+
+impl Project {
+    /// Whether `name` is its name or a former one.
+    pub fn answers_to(&self, name: &str) -> bool {
+        self.name == name || self.aliases.iter().any(|a| a == name)
+    }
+
+    /// Keeps `old` as a former name: the newest [`MAX_ALIASES`] stay.
+    pub fn add_alias(&mut self, old: String) {
+        self.aliases.retain(|a| *a != old && *a != self.name);
+        self.aliases.push(old);
+        let extra = self.aliases.len().saturating_sub(MAX_ALIASES);
+        self.aliases.drain(..extra);
+    }
 }
 
 fn key(name: &str) -> String {
@@ -79,44 +122,63 @@ pub fn check_name(what: &str, name: &str) -> Result<(), ActionError> {
 
 /// A folder as given (absolute, `~` or `~/…`) made absolute on this host
 /// (`home` is the daemon's), normalised: no `.`, no empty components, no
-/// trailing `/`. `..`, relative paths, `~user` and `/` itself are refused.
-pub fn normalise_folder(raw: &str, home: &str) -> Result<String, ActionError> {
+/// trailing `/`; then, when it exists, its real path (symlinks resolved),
+/// so it matches the physical folders agents run in. `..`, relative
+/// paths, `~user`, over-long paths and `/` itself are refused.
+pub fn normalise_folder(raw: &str, paths: &Paths<'_>) -> Result<String, ActionError> {
     let bad = |why: &str| ActionError::invalid(format!("folder {raw:?}: {why}"));
+    if raw.len() > MAX_PATH {
+        return Err(bad("too long"));
+    }
     let expanded = if raw == "~" || raw.starts_with("~/") {
-        if !home.starts_with('/') {
+        if !paths.home.starts_with('/') {
             return Err(bad("the daemon has no home folder for ~"));
         }
-        format!("{}{}", home.trim_end_matches('/'), &raw[1..])
+        format!("{}{}", paths.home.trim_end_matches('/'), &raw[1..])
     } else if raw.starts_with('~') {
         return Err(bad("only ~ and ~/… are expanded"));
     } else {
         raw.to_owned()
     };
-    if !expanded.starts_with('/') {
-        return Err(bad("give an absolute path or ~/…"));
+    let plain = lexical(&expanded).map_err(bad)?;
+    let real = match (paths.canon)(&plain) {
+        Some(r) => lexical(&r).map_err(bad)?,
+        None => plain,
+    };
+    if real.len() > MAX_PATH {
+        return Err(bad("too long"));
+    }
+    Ok(real)
+}
+
+/// `path` absolute and normalised by name, not `/`.
+fn lexical(path: &str) -> Result<String, &'static str> {
+    if !path.starts_with('/') {
+        return Err("give an absolute path or ~/…");
     }
     let mut parts = Vec::new();
-    for c in expanded.split('/') {
+    for c in path.split('/') {
         match c {
             "" | "." => {}
-            ".." => return Err(bad("no `..`")),
+            ".." => return Err("no `..`"),
             c => parts.push(c),
         }
     }
     if parts.is_empty() {
-        return Err(bad("a project cannot be the whole disk"));
+        return Err("a project cannot be the whole disk");
     }
     Ok(format!("/{}", parts.join("/")))
 }
 
 /// Whether `path` is `dir` or inside it, component by component (both
-/// normalised).
+/// normalised), compared [`fold`]ed.
 pub fn inside(path: &str, dir: &str) -> bool {
-    path == dir || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+    let (path, dir) = (fold(path), fold(dir));
+    path == dir || path.strip_prefix(&dir).is_some_and(|r| r.starts_with('/'))
 }
 
 /// Normalised folders: 1–20, no repeats.
-pub fn folders(raw: &[String], home: &str) -> Result<Vec<String>, ActionError> {
+pub fn folders(raw: &[String], paths: &Paths<'_>) -> Result<Vec<String>, ActionError> {
     if raw.is_empty() || raw.len() > MAX_FOLDERS {
         return Err(ActionError::invalid(format!(
             "a project has 1–{MAX_FOLDERS} folders ({} given)",
@@ -125,8 +187,8 @@ pub fn folders(raw: &[String], home: &str) -> Result<Vec<String>, ActionError> {
     }
     let mut out: Vec<String> = Vec::new();
     for r in raw {
-        let f = normalise_folder(r, home)?;
-        if out.contains(&f) {
+        let f = normalise_folder(r, paths)?;
+        if out.iter().any(|o| fold(o) == fold(&f)) {
             return Err(ActionError::invalid(format!("folder {f} is given twice")));
         }
         out.push(f);
@@ -156,7 +218,7 @@ pub fn check_overlap(p: &Project, others: &[Project]) -> Result<(), ActionError>
 pub fn check_names_free(p: &Project, others: &[Project]) -> Result<(), ActionError> {
     for o in others {
         for n in std::iter::once(&p.name).chain(&p.aliases) {
-            if &o.name == n || o.aliases.contains(n) {
+            if o.answers_to(n) {
                 return Err(ActionError::invalid(format!(
                     "project {:?} already uses the name {n:?}",
                     o.name
@@ -172,16 +234,16 @@ pub fn check_names_free(p: &Project, others: &[Project]) -> Result<(), ActionErr
 pub fn default_folder(
     raw: Option<&str>,
     folders: &[String],
-    home: &str,
+    paths: &Paths<'_>,
 ) -> Result<Option<String>, ActionError> {
     let Some(raw) = raw.filter(|r| !r.is_empty()) else {
         return Ok(None);
     };
-    let f = normalise_folder(raw, home)?;
-    if !folders.contains(&f) {
+    let f = normalise_folder(raw, paths)?;
+    let Some(f) = folders.iter().find(|g| fold(g) == fold(&f)).cloned() else {
         return Err(ActionError::invalid(format!(
             "default_folder {f} is not one of the project's folders"
         )));
-    }
+    };
     Ok(Some(f))
 }

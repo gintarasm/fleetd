@@ -46,7 +46,6 @@ impl From<Priority> for AgentPriority {
 }
 
 use fleet_client::names::{self, NAME_LABEL};
-use fleet_client::projects::PROJECT_LABEL;
 use fleet_client::{Connection, Error, Restart, Result, TOO_OLD, restart_daemon};
 
 /// Pause between `fleet send`'s text and its `--enter` Return, long enough
@@ -548,26 +547,13 @@ fn run(cli: Cli) -> Result<u8> {
             command,
         } => {
             let (tc, tr) = crossterm::terminal::size().unwrap_or((80, 24));
-            let mut labels = parse_labels(&labels)?;
             let here = std::env::current_dir().unwrap_or_default();
-            let explicit = cwd.as_ref().map_or(String::new(), |p| {
-                here.join(p).to_string_lossy().into_owned()
-            });
-            if let Some(p) = project::stamp_role(
-                &mut client,
-                &role,
-                &explicit,
-                &here.to_string_lossy(),
-                &labels,
-            ) {
-                labels.insert(PROJECT_LABEL.to_owned(), p);
-            }
             let a = role::SpawnArgs {
                 role,
                 vars,
-                cwd,
+                cwd: cwd.map(|p| project::real_dir(&here, &p)),
                 name,
-                labels,
+                labels: parse_labels(&labels)?,
                 prompt: command,
                 cols: cols.unwrap_or(u32::from(tc)),
                 rows: rows.unwrap_or(u32::from(tr)),
@@ -592,17 +578,13 @@ fn run(cli: Cli) -> Result<u8> {
             let program = command.remove(0);
             let mut labels = parse_labels(&labels)?;
             let cwd = match cwd {
-                Some(p) if p.is_absolute() => p,
-                Some(p) => std::env::current_dir()?.join(p),
+                Some(p) => project::real_dir(&std::env::current_dir()?, &p),
                 None => std::env::current_dir().unwrap_or_default(),
             }
             .to_string_lossy()
             .into_owned();
             let name = spawn_name(&mut client, name, &labels, &program, &command, &cwd)?;
             labels.insert(NAME_LABEL.to_owned(), name);
-            if let Some(p) = project::stamp(&mut client, &labels, &cwd) {
-                labels.insert(PROJECT_LABEL.to_owned(), p);
-            }
             let spawn = SpawnAgent {
                 program,
                 args: command,
@@ -614,7 +596,10 @@ fn run(cli: Cli) -> Result<u8> {
                 ..Default::default()
             };
             match client.call(request::Kind::Spawn(Box::new(spawn)))? {
-                response::Kind::Spawned(info) => println!("{}", info.id),
+                response::Kind::Spawned(info) => {
+                    project::stamp_spawned(&mut client, &info);
+                    println!("{}", info.id);
+                }
                 _ => return Err(Error::Protocol("unexpected reply to spawn".into())),
             }
         }

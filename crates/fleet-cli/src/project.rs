@@ -10,14 +10,16 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
+use fleet_client::names::NAME_LABEL;
 use fleet_client::projects::{
     LS_ACTION, PROJECT_LABEL, Project, parse_projects, project_for_dir, project_of_agent,
 };
+use fleet_client::tree::PARENT_LABEL;
 use fleet_client::{Connection, Error, Result};
 use fleet_proto::action_result::Outcome;
 use fleet_proto::param_value::Value;
 use fleet_proto::{
-    AgentInfo, ParamValue, RunAction, ShowRole, StringList, request, response, show_role,
+    AgentInfo, ListAgents, ParamValue, RunAction, SetLabels, StringList, request, response,
 };
 
 use crate::action::absolute;
@@ -147,90 +149,65 @@ pub fn filter(
         .collect())
 }
 
-/// The main checkout of the repository holding `dir` (empty when none),
-/// as the node's `GitInfo.main_checkout`: `git`'s common dir's parent.
-pub fn main_checkout(dir: &str) -> String {
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .strip_suffix("/.git")
-            .unwrap_or_default()
-            .to_owned(),
-        _ => String::new(),
-    }
+/// `path` as the node will run in it: its real path when it exists
+/// (symlinks and `..` resolved by the filesystem, as the process's cwd
+/// will be), else absolute with `.` and `..` resolved by name. `fleet`
+/// talks to the daemon on this host (a unix socket), so this is the node's
+/// filesystem.
+pub fn real_dir(here: &Path, path: &Path) -> PathBuf {
+    let joined = here.join(path);
+    std::fs::canonicalize(&joined)
+        .unwrap_or_else(|_| PathBuf::from(absolute(here, &joined.to_string_lossy())))
 }
 
-/// Whether this `fleet` runs as an agent (its children inherit their
-/// parent's project instead).
-fn is_agent() -> bool {
-    fleet_client::agent_token_from_env().is_some()
-}
-
-/// The project label a user's spawn in `dir` gets: `None` when an agent
-/// spawns, `labels` already has one, or `dir` is in no project. Best
-/// effort: an old daemon, or no projects, stamps nothing.
-pub fn stamp(
-    client: &mut Connection,
-    labels: &HashMap<String, String>,
-    dir: &str,
-) -> Option<String> {
-    if is_agent() || labels.contains_key(PROJECT_LABEL) {
-        return None;
+/// Puts `project=<name>` on an agent the **user** just started (the
+/// daemon's view: no `fleet.parent`, so a root shell's `fleet` counts as
+/// the user, as ADR 0072 has it), when it has no `project` label (none
+/// given, none from its role) and the node places its cwd, or its
+/// repository's main checkout, in a project. An agent's child has a
+/// parent and inherits its project instead.
+///
+/// After the spawn, so the folder is the one the daemon resolved (a
+/// role's own `cwd`, a new worktree) and the main checkout the node's
+/// `GitInfo`. Best effort: an old daemon or no projects labels nothing,
+/// and a failed label is a warning (an unlabelled agent is still placed
+/// by its folder).
+pub fn stamp_spawned(client: &mut Connection, agent: &AgentInfo) {
+    if agent.labels.contains_key(PROJECT_LABEL) || agent.labels.contains_key(PARENT_LABEL) {
+        return;
     }
-    let projects = fetch(client).ok()?;
-    stamp_from(&projects, dir)
-}
-
-/// The project holding `dir` (or its repository's main checkout).
-fn stamp_from(projects: &[Project], dir: &str) -> Option<String> {
-    if projects.is_empty() || !dir.starts_with('/') {
-        return None;
-    }
-    project_for_dir(dir, &main_checkout(dir), projects).map(str::to_owned)
-}
-
-/// [`stamp`] for `fleet spawn --role`: the role's own `project` label wins
-/// (the daemon puts asked labels over the role's), so none is stamped when
-/// it has one; nor when the role sets its own folder and `--cwd` is not
-/// given (the agent may start elsewhere: it is then placed by its folder).
-pub fn stamp_role(
-    client: &mut Connection,
-    role: &str,
-    explicit_cwd: &str,
-    from_dir: &str,
-    labels: &HashMap<String, String>,
-) -> Option<String> {
-    if is_agent() || labels.contains_key(PROJECT_LABEL) {
-        return None;
-    }
-    let dir = if explicit_cwd.is_empty() {
-        from_dir
-    } else {
-        explicit_cwd
+    let Ok(projects) = fetch(client) else {
+        return;
     };
-    // Projects first: with none, no role lookup either.
-    let projects = fetch(client).ok().filter(|p| !p.is_empty())?;
-    let req = ShowRole {
-        target: Some(show_role::Target::Name(role.to_owned())),
-        from_dir: dir.to_owned(),
-    };
-    let Ok(response::Kind::RoleDetail(d)) = client.call(request::Kind::ShowRole(Box::new(req)))
-    else {
-        // The spawn reports what is wrong with the role.
-        return None;
-    };
-    let spec = d.role.and_then(|r| r.spec)?;
-    if spec.labels.contains_key(PROJECT_LABEL) || (explicit_cwd.is_empty() && !spec.cwd.is_empty())
-    {
-        return None;
+    if projects.is_empty() {
+        return;
     }
-    stamp_from(&projects, dir)
+    let selector = agent
+        .labels
+        .get(NAME_LABEL)
+        .map(|n| HashMap::from([(NAME_LABEL.to_owned(), n.clone())]))
+        .unwrap_or_default();
+    let listed = match client.call(request::Kind::List(ListAgents { selector })) {
+        Ok(response::Kind::Agents(l)) => l.agents.into_iter().find(|a| a.id == agent.id),
+        _ => None,
+    };
+    let info = listed.as_ref().unwrap_or(agent);
+    let main = info.git.as_ref().map_or("", |g| g.main_checkout.as_str());
+    let cwd = real_dir(Path::new("/"), Path::new(&info.cwd));
+    let Some(project) = project_for_dir(&cwd.to_string_lossy(), main, &projects) else {
+        return;
+    };
+    let req = SetLabels {
+        agent_id: agent.id,
+        set: HashMap::from([(PROJECT_LABEL.to_owned(), project.to_owned())]),
+        remove: Vec::new(),
+    };
+    if let Err(e) = client.call(request::Kind::SetLabels(req)) {
+        eprintln!(
+            "fleet: could not label agent {} project={project}: {e}",
+            agent.id
+        );
+    }
 }
 
 /// Runs `fleet project`; the exit code.

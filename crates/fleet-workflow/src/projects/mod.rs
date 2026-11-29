@@ -12,6 +12,7 @@ pub mod store;
 mod tests;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fleet_proto::{ActionCallers, ActionData, ActionDone, ActionSpec, ParamKind, ParamSpec};
 
@@ -25,14 +26,56 @@ pub const ID: &str = "projects";
 
 /// The daemon host's home folder (for `~`), read each call.
 pub type HomeSource = Arc<dyn Fn() -> String + Send + Sync>;
+/// The daemon host's real path of an existing folder (`fs::canonicalize`).
+pub type CanonSource = Arc<store::Canon>;
 
 pub struct Projects {
     home: HomeSource,
+    canon: CanonSource,
+    /// Set while a `new`, `edit` or `delete` runs: they read every project,
+    /// check, then write, so two at once could both pass the overlap check.
+    busy: AtomicBool,
+}
+
+/// Holds [`Projects::busy`] until dropped.
+struct Busy<'a>(&'a AtomicBool);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Projects {
-    pub fn new(home: HomeSource) -> Self {
-        Projects { home }
+    pub fn new(home: HomeSource, canon: CanonSource) -> Self {
+        Projects {
+            home,
+            canon,
+            busy: AtomicBool::new(false),
+        }
+    }
+
+    /// The real filesystem: `~` from `HOME`, real paths by
+    /// `fs::canonicalize`.
+    pub fn on_this_host() -> Self {
+        Projects::new(
+            Arc::new(|| std::env::var("HOME").unwrap_or_default()),
+            Arc::new(|p| {
+                std::fs::canonicalize(p)
+                    .ok()
+                    .filter(|r| r.is_dir())
+                    .and_then(|r| r.to_str().map(str::to_owned))
+            }),
+        )
+    }
+
+    /// One change at a time (a second is refused, not queued: the user
+    /// retries).
+    fn lock(&self) -> Result<Busy<'_>, ActionError> {
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| ActionError::failed("another project change is running: try again"))?;
+        Ok(Busy(&self.busy))
     }
 }
 
@@ -170,17 +213,28 @@ impl Projects {
         call: &ActionCall,
     ) -> Result<ActionOutcome, ActionError> {
         let home = (self.home)();
+        let paths = store::Paths {
+            home: &home,
+            canon: &*self.canon,
+        };
         let name = name_param(call)?;
         store::check_name("name", name)?;
+        let _busy = self.lock()?;
         let all = store::all(host).await?;
         if all.iter().any(|p| p.name == name) {
             return Err(ActionError::invalid(format!(
                 "project {name:?} exists: edit it instead"
             )));
         }
-        let folders = store::folders(call.params.list("folders").unwrap_or_default(), &home)?;
+        if all.len() >= store::MAX_PROJECTS {
+            return Err(ActionError::invalid(format!(
+                "there are {} projects already, the most there may be",
+                store::MAX_PROJECTS
+            )));
+        }
+        let folders = store::folders(call.params.list("folders").unwrap_or_default(), &paths)?;
         let default_folder =
-            store::default_folder(call.params.string("default_folder"), &folders, &home)?;
+            store::default_folder(call.params.string("default_folder"), &folders, &paths)?;
         let p = Project {
             name: name.to_owned(),
             folders,
@@ -199,14 +253,19 @@ impl Projects {
 
     async fn edit(&self, host: &dyn Host, call: &ActionCall) -> Result<ActionOutcome, ActionError> {
         let home = (self.home)();
+        let paths = store::Paths {
+            home: &home,
+            canon: &*self.canon,
+        };
         let name = name_param(call)?;
+        let _busy = self.lock()?;
         let all = store::all(host).await?;
         let mut p = find(&all, name)?.clone();
         if let Some(raw) = call.params.list("folders") {
-            p.folders = store::folders(raw, &home)?;
+            p.folders = store::folders(raw, &paths)?;
         }
         if let Some(raw) = call.params.string("default_folder") {
-            p.default_folder = store::default_folder(Some(raw), &p.folders, &home)?;
+            p.default_folder = store::default_folder(Some(raw), &p.folders, &paths)?;
         } else if let Some(d) = &p.default_folder
             && !p.folders.contains(d)
         {
@@ -218,8 +277,7 @@ impl Projects {
             Some(to) if to != p.name => {
                 store::check_name("rename_to", to)?;
                 let old = std::mem::replace(&mut p.name, to.to_owned());
-                p.aliases.retain(|a| a != to);
-                p.aliases.push(old.clone());
+                p.add_alias(old.clone());
                 Some(old)
             }
             _ => None,
@@ -244,6 +302,7 @@ impl Projects {
         call: &ActionCall,
     ) -> Result<ActionOutcome, ActionError> {
         let name = name_param(call)?;
+        let _busy = self.lock()?;
         if !store::delete(host, name).await? {
             return Err(ActionError::invalid(format!("no project {name:?}")));
         }

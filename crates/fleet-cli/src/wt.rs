@@ -409,6 +409,11 @@ pub fn run(client: &mut Connection, args: Args) -> Result<u8> {
         }
         Err(e) => return Err(e),
     };
+    if let Outcome::Spawned(s) = &outcome
+        && let Some(agent) = &s.agent
+    {
+        crate::project::stamp_spawned(client, agent);
+    }
     let json = match &args.cmd {
         Cmd::New { json, .. } | Cmd::Ls { json, .. } | Cmd::Diff { json, .. } => *json,
         Cmd::Archive { .. } | Cmd::Prune { .. } => false,
