@@ -144,6 +144,15 @@ pub fn may_spawn(
     ))
 }
 
+/// The file name of a program path.
+fn base_name(program: &str) -> &str {
+    program
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+}
+
 /// How a program takes instructions (0130 §3's built-in table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instructions {
@@ -157,12 +166,7 @@ pub enum Instructions {
 
 /// The style for a program, by the base name of `program`.
 pub fn instructions_style(program: &str) -> Instructions {
-    let base = program
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
-    match base {
+    match base_name(program) {
         "claude" | "omp" => Instructions::AppendSystemPrompt,
         "codex" => Instructions::CodexDeveloper,
         _ => Instructions::FirstPrompt,
@@ -183,7 +187,15 @@ pub fn build_argv(program: &[String], instructions: Option<&str>, prompt: &str) 
     match (instructions, style) {
         (Some(text), Instructions::AppendSystemPrompt) => {
             argv.push("--append-system-prompt".into());
-            argv.push(text.to_owned());
+            // omp (19.3.0) reads a one-line value that names an existing
+            // file as that file's text; a value with a newline is always
+            // the text itself (ADR 0133).
+            let omp = argv.first().is_some_and(|p| base_name(p) == "omp");
+            if omp && !text.contains('\n') {
+                argv.push(format!("{text}\n"));
+            } else {
+                argv.push(text.to_owned());
+            }
         }
         (Some(text), Instructions::CodexDeveloper) => {
             argv.push("-c".into());

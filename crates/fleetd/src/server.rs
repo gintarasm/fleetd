@@ -28,11 +28,11 @@ use fleet_node::node::{
 use fleet_node::scope::{Caller, Reach};
 use fleet_node::term::Needle;
 use fleet_proto::{
-    Ack, AgentList, AgentRemoved, AgentResized, AttachOk, AttachRole, Event, ForgetAgents,
-    Forgotten, Frame, FrameCodec, HandshakeReject, HelloOk, HistoryPage, Lagged, LogLine, LogLines,
-    MAX_FRAME, PROTOCOL_VERSION, ReadHistory, ReadLogs, Request, Response, RestartAgent, Restarted,
-    RestartingDaemon, RestoreSummary, SearchHit, SearchHits, SearchOutput, SpawnAgent,
-    SpawnedAttached, event, request, response,
+    Ack, AgentInfo, AgentList, AgentRemoved, AgentResized, AttachOk, AttachRole, Event,
+    ForgetAgents, Forgotten, Frame, FrameCodec, HandshakeReject, HelloOk, HistoryPage, Lagged,
+    LogLine, LogLines, MAX_FRAME, PROTOCOL_VERSION, ReadHistory, ReadLogs, Request, Response,
+    RestartAgent, Restarted, RestartingDaemon, RestoreSummary, SearchHit, SearchHits, SearchOutput,
+    SpawnAgent, SpawnedAttached, event, request, response,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::UnixStream;
@@ -407,6 +407,7 @@ async fn connection(
     // this connection's state for them.
     let (removed_tx, mut removed_rx) = mpsc::unbounded_channel();
     let (approved_tx, mut approved_rx) = mpsc::unbounded_channel();
+    let (spawned_tx, mut spawned_rx) = mpsc::unbounded_channel();
     let mut conn = Connection {
         node,
         shared,
@@ -424,6 +425,8 @@ async fn connection(
         approvals: Vec::new(),
         approved_tx,
         approved: HashSet::new(),
+        role_expected: HashMap::new(),
+        spawned_tx,
         actions: action::ConnActions::new(),
     };
     // Boxed: kept out of every connection's future.
@@ -481,9 +484,18 @@ async fn connection(
                 Some(Err(e)) => break format!("read error: {e}"),
             },
             Some(agent_id) = removed_rx.recv() => conn.removed_elsewhere(agent_id).await,
-            Some(req) = approved_rx.recv() => {
+            Some(approval::Approved { req, expected }) = approved_rx.recv() => {
                 conn.approved.insert(req.id);
+                if let Some(expected) = expected {
+                    conn.role_expected.insert(req.id, expected);
+                }
                 if !conn.handle(req).await {
+                    break "write failed".to_string();
+                }
+            }
+            Some((id, agent)) = spawned_rx.recv() => {
+                // Boxed: kept out of every connection's future.
+                if !Box::pin(conn.attach_spawned(id, *agent)).await {
                     break "write failed".to_string();
                 }
             }
@@ -554,9 +566,15 @@ struct Connection {
     /// withdrawn) with the connection.
     approvals: Vec<JoinHandle<()>>,
     /// Where those hand an approved spawn back to the request loop.
-    approved_tx: mpsc::UnboundedSender<Request>,
+    approved_tx: mpsc::UnboundedSender<approval::Approved>,
     /// Approved spawn requests being handled: they skip the approval.
     approved: HashSet<u64>,
+    /// Approved role spawns: what each was built as when it was asked
+    /// (ADR 0133), taken by the request as it runs again.
+    role_expected: HashMap<u64, Box<SpawnAgent>>,
+    /// Where a role spawned into a worktree, asked attached, comes back to
+    /// be attached and answered (ADR 0133).
+    spawned_tx: mpsc::UnboundedSender<(u64, Box<AgentInfo>)>,
     /// Running `RunAction`s' limit; cancels them when dropped (ADR 0092).
     actions: action::ConnActions,
 }
@@ -672,6 +690,12 @@ impl Connection {
                 Err(())
             }
             Some(request::Kind::RunAction(_)) => Ok(None),
+            // A role spawn admits itself: into a worktree it runs as an
+            // action does (ADR 0133).
+            Some(request::Kind::SpawnRole(_)) if self.shared.stopped.load(Ordering::SeqCst) => {
+                Err(())
+            }
+            Some(request::Kind::SpawnRole(_)) => Ok(None),
             _ => self.shared.admit().map(Some).ok_or(()),
         };
         let kind = match req.kind {
@@ -810,8 +834,10 @@ impl Connection {
             Some(request::Kind::SaveRole(r)) => {
                 Box::pin(role::save(&self.shared.state_dir, *r)).await
             }
-            // Workstream B (the M4b spec §3).
-            Some(request::Kind::SpawnRole(_)) => error("this fleetd cannot spawn roles yet".into()),
+            // Boxed: kept out of every request's future.
+            Some(request::Kind::SpawnRole(r)) => {
+                return Box::pin(self.spawn_role(req.id, *r)).await;
+            }
         };
         self.respond(req.id, kind).await
     }
@@ -1114,6 +1140,7 @@ impl Connection {
             }
         };
         let replaced = info.replaced;
+        let note = info.note.unwrap_or_default();
         let info = info.info;
         let new_id = info.id;
         info!(agent = new_id, old = old_id, conn = self.id.0, "restarted");
@@ -1128,7 +1155,7 @@ impl Connection {
             old_id,
             agent: Some(info),
             attached: ok,
-            note: String::new(),
+            note,
         }));
         if !self.respond(id, reply).await {
             return false;
@@ -1804,7 +1831,7 @@ mod tests {
             wait_until(|| !node.approvals().list().is_empty()).await;
             let pending = node.approvals().list().remove(0);
             node.approvals().decide(pending.id, true).unwrap();
-            let req = approved_rx.recv().await.unwrap();
+            let approval::Approved { req, .. } = approved_rx.recv().await.unwrap();
             conn.approved.insert(req.id);
             assert!(conn.handle(req).await);
             next_response(&mut rx).await.kind.unwrap()
@@ -1845,12 +1872,21 @@ mod tests {
 
     /// A server and one connection of it.
     pub(super) fn test_server_conn(node: Arc<Node>) -> (Server, Connection, mpsc::Receiver<Frame>) {
+        test_server_conn_in(node, std::path::Path::new("/nonexistent"))
+    }
+
+    /// [`test_server_conn`] with its state folder (roles, `config.toml`)
+    /// at `state_dir`.
+    pub(super) fn test_server_conn_in(
+        node: Arc<Node>,
+        state_dir: &std::path::Path,
+    ) -> (Server, Connection, mpsc::Receiver<Frame>) {
         let (outbox, rx) = mpsc::channel(OUTBOX_CAPACITY);
         let server = Server::new(
             Arc::clone(&node),
             Identity::current(),
             RestoreSummary::default(),
-            PathBuf::from("/nonexistent/config.toml"),
+            state_dir.join("config.toml"),
         );
         let conn = Connection {
             node,
@@ -1869,6 +1905,8 @@ mod tests {
             approvals: Vec::new(),
             approved_tx: mpsc::unbounded_channel().0,
             approved: HashSet::new(),
+            role_expected: HashMap::new(),
+            spawned_tx: mpsc::unbounded_channel().0,
             actions: action::ConnActions::new(),
         };
         (server, conn, rx)

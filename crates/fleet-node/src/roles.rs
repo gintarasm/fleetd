@@ -15,6 +15,7 @@
 //! [`RoleFs`], which the daemon calls on a blocking thread when a request
 //! needs it.
 
+mod build;
 mod check;
 mod fs;
 mod save;
@@ -28,6 +29,9 @@ use std::path::{Path, PathBuf};
 use fleet_proto::{RoleInfo, RoleList, RoleManages, RoleSource, RoleSpec};
 use toml::Table;
 
+pub use build::{
+    Ask, Built, Rebuilt, RoleStamp, build, changed_since, rebuild, spawnable_from_list,
+};
 pub use check::{check_role_name, slug};
 pub use fs::{FakeFs, RealFs, RoleFs};
 pub use save::save_user_role;

@@ -1,22 +1,31 @@
-//! Roles over the wire (ADR 0131, 0132; the M4b spec §2, §6): `ListRoles`,
-//! `ShowRole` by name and `SaveRole`. Role files are read on the blocking
-//! pool when a request needs them, never in the background. Agents may
-//! list and show roles; only the user saves them (`scope::refusal`).
+//! Roles over the wire (ADR 0131, 0132, 0133; the M4b spec §2, §3, §6):
+//! `ListRoles`, `ShowRole`, `SaveRole` and `SpawnRole`. Role files are read
+//! on the blocking pool when a request needs them, never in the
+//! background. Agents may list, show and spawn roles (`spawnable_by`
+//! permitting); only the user saves them (`scope::refusal`).
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
+use fleet_client::names;
+use fleet_node::lease::now_ms;
 use fleet_node::node::Node;
-use fleet_node::roles::{self, Context, Listing, RealFs};
-use fleet_proto::{Ack, ListRoles, RoleDetail, SaveRole, ShowRole, response, show_role};
+use fleet_node::roles::{self, Ask, Context, Listing, RealFs, RoleStamp};
+use fleet_node::scope::Caller;
+use fleet_proto::{
+    Ack, AgentInfo, ListRoles, Request, RoleDetail, SaveRole, ShowRole, SpawnAgent, SpawnRole,
+    SpawnedAttached, request, response, show_role,
+};
+use tracing::info;
 
-use super::error;
+use super::{Connection, action, blocking, error, lock, restarting};
+use crate::approval;
 
 /// The roles seen from `from_dir`: the daemon's own user roles, presets
 /// and built-ins, and the project roles of `from_dir`'s checkout.
 fn listing(node: &Node, state_dir: &Path, from_dir: &str) -> Listing {
-    let dirs = program_dirs(node);
+    let dirs = node.role_program_dirs();
     let lookup = Some(Path::new(from_dir)).filter(|d| d.is_absolute());
     let ctx = Context {
         state_dir,
@@ -24,21 +33,6 @@ fn listing(node: &Node, state_dir: &Path, from_dir: &str) -> Listing {
         program_dirs: &dirs,
     };
     roles::list(&RealFs, &ctx)
-}
-
-/// Where built-in programs are looked for: the login shell's `PATH` and
-/// `HOME` (what agents start with, ADR 0024), else the daemon's own.
-fn program_dirs(node: &Node) -> Vec<PathBuf> {
-    let login = node.login_env().wait();
-    let get = |key: &str| -> Option<OsString> {
-        login
-            .as_ref()
-            .and_then(|vars| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
-            .or_else(|| std::env::var_os(key))
-    };
-    let path = get("PATH").unwrap_or_default();
-    let home = get("HOME").map(PathBuf::from).unwrap_or_default();
-    roles::program_dirs(&path, &home)
 }
 
 async fn on_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -56,11 +50,8 @@ pub(super) async fn list(node: &Arc<Node>, state_dir: &Path, r: ListRoles) -> re
 pub(super) async fn show(node: &Arc<Node>, state_dir: &Path, r: ShowRole) -> response::Kind {
     let name = match r.target {
         Some(show_role::Target::Name(name)) => name,
-        // Snapshots come with role spawns (workstream B); until then no
-        // agent has a role. `scope::refusal` already kept the id in reach.
-        Some(show_role::Target::AgentId(id)) => {
-            return error(format!("agent {id} has no role"));
-        }
+        // `scope::refusal` already kept the id in the caller's reach.
+        Some(show_role::Target::AgentId(id)) => return show_agent(node, state_dir, id).await,
         None => return error("ShowRole names no role".into()),
     };
     let (node, state_dir) = (Arc::clone(node), state_dir.to_path_buf());
@@ -77,6 +68,40 @@ pub(super) async fn show(node: &Arc<Node>, state_dir: &Path, r: ShowRole) -> res
             changed_since: false,
         })),
         Some(Err(name)) => error(unknown_role(&name)),
+        None => error("reading the role failed".into()),
+    }
+}
+
+/// `ShowRole { agent_id }`: the snapshot agent `id` was spawned with, and
+/// whether its role, resolved now from the agent's cwd (as a restart
+/// would), differs from it.
+async fn show_agent(node: &Arc<Node>, state_dir: &Path, id: u64) -> response::Kind {
+    let (node, state_dir) = (Arc::clone(node), state_dir.to_path_buf());
+    let shown = on_blocking(move || -> Result<RoleDetail, String> {
+        let snapshot = node
+            .role_snapshot(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("agent {id} has no role"))?;
+        let cwd = node
+            .list()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == id)
+            .map(|a| a.cwd)
+            .unwrap_or_default();
+        let name = RoleStamp::from_snapshot(snapshot.clone()).map(|s| s.role);
+        let current = name.and_then(|n| listing(&node, &state_dir, &cwd).resolve(&n).cloned());
+        Ok(RoleDetail {
+            changed_since: roles::changed_since(current.as_ref(), &snapshot),
+            role: current.as_ref().map(roles::Role::to_proto),
+            instructions: current.and_then(|r| r.instructions).unwrap_or_default(),
+            snapshot: Some(snapshot),
+        })
+    })
+    .await;
+    match shown {
+        Some(Ok(d)) => response::Kind::RoleDetail(Box::new(d)),
+        Some(Err(e)) => error(e),
         None => error("reading the role failed".into()),
     }
 }
@@ -98,6 +123,265 @@ pub(super) async fn save(state_dir: &Path, r: SaveRole) -> response::Kind {
         Some(Ok(_)) => response::Kind::Ack(Ack {}),
         Some(Err(e)) => error(e),
         None => error("saving the role failed".into()),
+    }
+}
+
+/// A role spawn, resolved and built (the M4b spec §3, steps 1 to 6).
+pub(super) struct Prepared {
+    pub(super) spawn: SpawnAgent,
+    pub(super) stamp: RoleStamp,
+    /// Into a new worktree (the role's `worktree`, or the request's).
+    pub(super) worktree: bool,
+}
+
+/// Resolves `r.role` from its lookup dir (the explicit cwd, else the
+/// client's folder), checks `spawnable_by` against `caller`, and builds
+/// the spawn: vars, cwd, name, argv, env and labels.
+fn prepare(
+    node: &Node,
+    state_dir: &Path,
+    caller: Caller,
+    r: &SpawnRole,
+) -> Result<Prepared, String> {
+    let lookup = if r.cwd.is_empty() {
+        &r.from_dir
+    } else {
+        &r.cwd
+    };
+    let listing = listing(node, state_dir, lookup);
+    let role = listing
+        .resolve(&r.role)
+        .ok_or_else(|| unknown_role(&r.role))?;
+    if let Some(e) = &role.error {
+        return Err(format!("role {}: {e}", role.name));
+    }
+    node.may_spawn_role(caller, &role.name, role.source, &role.spec.spawnable_by)
+        .map_err(|e| e.to_string())?;
+    let agents = node.list().map_err(|e| e.to_string())?;
+    let live: Vec<&str> = names::live_names(&agents);
+    let ask = Ask {
+        vars: r.vars.clone().into_iter().collect::<BTreeMap<_, _>>(),
+        cwd: r.cwd.clone(),
+        from_dir: r.from_dir.clone(),
+        name: r.name.clone(),
+        labels: r.labels.clone().into_iter().collect(),
+        prompt: r.prompt.clone(),
+    };
+    let b = roles::build(role, &ask, &node.role_home(), &live, now_ms())?;
+    Ok(Prepared {
+        spawn: SpawnAgent {
+            program: b.program,
+            args: b.args,
+            cwd: b.cwd,
+            env: b.env.into_iter().collect(),
+            cols: r.cols,
+            rows: r.rows,
+            attach: r.attach,
+            labels: b.labels.into_iter().collect(),
+            priority: r.priority,
+        },
+        stamp: b.stamp,
+        worktree: b.worktree || r.new_worktree,
+    })
+}
+
+/// Whether two builds of a role spawn start the same thing: all but the
+/// name, whose `{n}` may have moved on while the spawn waited.
+fn same_spawn(a: &SpawnAgent, b: &SpawnAgent) -> bool {
+    let without_name = |s: &SpawnAgent| {
+        let mut l = s.labels.clone();
+        l.remove("name");
+        l
+    };
+    a.program == b.program
+        && a.args == b.args
+        && a.cwd == b.cwd
+        && a.env == b.env
+        && without_name(a) == without_name(b)
+}
+
+impl Connection {
+    /// `SpawnRole` (the M4b spec §3): resolved and built on the blocking
+    /// pool; an agent's spawn waits for approval as a `Spawn` does, and is
+    /// resolved again once approved; a worktree role runs through
+    /// git-worktree (which asks for approval itself).
+    pub(super) async fn spawn_role(&mut self, id: u64, r: SpawnRole) -> bool {
+        let approved = self.approved.remove(&id);
+        let expected = self.role_expected.remove(&id);
+        let caller = self.caller;
+        let state_dir = self.shared.state_dir.clone();
+        let req = r.clone();
+        let prepared = blocking(&self.node, move |n| {
+            Ok(prepare(n, &state_dir, caller, &req))
+        })
+        .await;
+        let p = match prepared {
+            Ok(Ok(p)) => p,
+            Ok(Err(message)) => return self.respond(id, error(message)).await,
+            Err(e) => return self.respond(id, error(e.to_string())).await,
+        };
+        if p.worktree {
+            self.spawn_role_in_worktree(id, &r, p);
+            return true;
+        }
+        if let (Caller::Agent(_), Some(timeout)) = (caller, self.node.spawn_approval())
+            && !approved
+        {
+            return Box::pin(self.ask_role_approval(id, r, p, timeout)).await;
+        }
+        if let Some(expected) = expected
+            && !same_spawn(&expected, &p.spawn)
+        {
+            let message = "the role changed while waiting for approval".to_string();
+            return self.respond(id, error(message)).await;
+        }
+        let Some(_admitted) = self.shared.admit() else {
+            return self.respond(id, restarting()).await;
+        };
+        info!(conn = self.id.0, role = ?p.stamp.role, "role spawn");
+        if p.spawn.attach {
+            return self.spawn_role_attached(id, p).await;
+        }
+        let Prepared { spawn, stamp, .. } = p;
+        let kind = match blocking(&self.node, move |n| n.spawn_role_by(caller, spawn, &stamp)).await
+        {
+            Ok(info) => response::Kind::Spawned(Box::new(info)),
+            Err(e) => error(e.to_string()),
+        };
+        self.respond(id, kind).await
+    }
+
+    /// Asks the user to approve an agent's role spawn: the card names the
+    /// role. Once approved, the request comes back with what it was built
+    /// as, to be compared with a fresh build.
+    async fn ask_role_approval(
+        &mut self,
+        id: u64,
+        r: SpawnRole,
+        p: Prepared,
+        timeout_secs: u32,
+    ) -> bool {
+        let caller = self.caller;
+        let (spawn, stamp) = (p.spawn.clone(), p.stamp);
+        let pending = blocking(&self.node, move |n| {
+            n.precheck_role_spawn(caller, &spawn, &stamp)
+        })
+        .await;
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(e) => return self.respond(id, error(e.to_string())).await,
+        };
+        let asked = approval::Approved {
+            req: Request {
+                id,
+                kind: Some(request::Kind::SpawnRole(Box::new(r))),
+            },
+            expected: Some(Box::new(p.spawn)),
+        };
+        let started = approval::ask_pending(
+            &self.node,
+            caller,
+            asked,
+            pending,
+            timeout_secs,
+            self.outbox.clone(),
+            self.approved_tx.clone(),
+        );
+        match started {
+            Ok(task) => {
+                self.approvals.retain(|t| !t.is_finished());
+                self.approvals.push(task);
+                true
+            }
+            Err(message) => self.respond(id, error(message)).await,
+        }
+    }
+
+    /// A role spawn attached: as [`Connection::spawn_attached`].
+    async fn spawn_role_attached(&mut self, id: u64, p: Prepared) -> bool {
+        let attached = Arc::clone(&self.attached);
+        let conn = self.id;
+        let caller = self.caller;
+        let Prepared { spawn, stamp, .. } = p;
+        let spawned = blocking(&self.node, move |n| {
+            let mut started = None;
+            let r = n.spawn_role_attached_by(caller, spawn, &stamp, conn, |agent_id| {
+                started = Some(agent_id);
+                lock(&attached).insert(agent_id);
+            });
+            Ok((r, started))
+        })
+        .await;
+        let (info, ok, sub) = match spawned {
+            Ok((Ok(spawned), _)) => spawned,
+            Ok((Err(e), started)) => {
+                if let Some(agent_id) = started {
+                    lock(&self.attached).remove(&agent_id);
+                }
+                return self.respond(id, error(e.to_string())).await;
+            }
+            Err(e) => return self.respond(id, error(e.to_string())).await,
+        };
+        let agent_id = info.id;
+        let reply = response::Kind::SpawnedAttached(Box::new(SpawnedAttached {
+            agent: Some(info),
+            attached: Some(ok),
+        }));
+        if !self.respond(id, reply).await {
+            return false;
+        }
+        self.forward(agent_id, sub);
+        true
+    }
+
+    /// Runs a worktree role's spawn through `git-worktree.new-agent` on a
+    /// task of its own, as `RunAction` does: `slug` is the agent's name,
+    /// `repo` the resolved cwd. It answers `spawned`, or for an attached
+    /// spawn hands the agent back to the loop to attach it.
+    fn spawn_role_in_worktree(&mut self, id: u64, r: &SpawnRole, p: Prepared) {
+        let start = action::Start {
+            node: Arc::clone(&self.node),
+            shared: Arc::clone(&self.shared),
+            caller: self.caller,
+            outbox: self.outbox.clone(),
+            conn: self.id.0,
+        };
+        let role = action::RoleSpawn {
+            stamp: p.stamp,
+            env: p.spawn.env.clone(),
+        };
+        let attach = p.spawn.attach.then(|| self.spawned_tx.clone());
+        let run = action::new_agent_request(&p.spawn, &r.worktree_base, &r.worktree_branch);
+        action::start_role(start, &self.actions, id, run, role, attach);
+    }
+
+    /// Attaches to an agent a worktree role spawn started and answers its
+    /// request with `SpawnedAttached`.
+    pub(super) async fn attach_spawned(&mut self, id: u64, agent: AgentInfo) -> bool {
+        let agent_id = agent.id;
+        lock(&self.attached).insert(agent_id);
+        let conn = self.id;
+        match blocking(&self.node, move |n| n.attach(agent_id, conn)).await {
+            Ok((ok, sub)) => {
+                let reply = response::Kind::SpawnedAttached(Box::new(SpawnedAttached {
+                    agent: Some(agent),
+                    attached: Some(ok),
+                }));
+                if !self.respond(id, reply).await {
+                    return false;
+                }
+                self.forward(agent_id, sub);
+                true
+            }
+            Err(e) => {
+                lock(&self.attached).remove(&agent_id);
+                // Spawned all the same (it may have exited already): the
+                // client attaches itself if it still wants to.
+                info!(agent = agent_id, error = %e, "attaching a worktree role agent failed");
+                let reply = response::Kind::Spawned(Box::new(agent));
+                self.respond(id, reply).await
+            }
+        }
     }
 }
 
@@ -213,5 +497,549 @@ mod tests {
                 if e.message == "unknown role \"coder\" (fleet role list shows the roles)"),
             "{unknown:?}"
         );
+    }
+
+    // ---- SpawnRole (ADR 0133) ----
+
+    use std::time::Duration;
+
+    use fleet_node::roles::Source;
+    use fleet_node::scope::Quotas;
+    use fleet_proto::{PendingSpawn, RestartAgent};
+    use tokio::sync::mpsc;
+
+    use crate::server::tests::{next_response, test_server_conn_in};
+    use crate::server::{Connection, Server};
+
+    const SLEEP: &str = r#"program = ["/bin/sh", "-c", "exec sleep 600"]"#;
+
+    struct Fx {
+        state: tempfile::TempDir,
+        node: Arc<Node>,
+        conn: Connection,
+        rx: mpsc::Receiver<fleet_proto::Frame>,
+        _server: Server,
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            self.node.shutdown();
+        }
+    }
+
+    fn fx(quotas: Quotas) -> Fx {
+        let state = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::open(state.path()).unwrap().with_quotas(quotas));
+        let (server, conn, rx) = test_server_conn_in(Arc::clone(&node), state.path());
+        Fx {
+            state,
+            node,
+            conn,
+            rx,
+            _server: server,
+        }
+    }
+
+    impl Fx {
+        fn role(&self, name: &str, body: &str) {
+            let dir = self.state.path().join("roles");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.toml")), body).unwrap();
+        }
+
+        fn from(&self) -> String {
+            self.state.path().to_string_lossy().into_owned()
+        }
+
+        async fn call(&mut self, id: u64, kind: request::Kind) -> response::Kind {
+            assert!(
+                self.conn
+                    .handle(Request {
+                        id,
+                        kind: Some(kind)
+                    })
+                    .await
+            );
+            let r = next_response(&mut self.rx).await;
+            assert_eq!(r.id, id);
+            r.kind.unwrap()
+        }
+
+        fn spawn_role(&self, role: &str, vars: &[(&str, &str)]) -> SpawnRole {
+            SpawnRole {
+                role: role.into(),
+                vars: vars
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                from_dir: self.from(),
+                ..Default::default()
+            }
+        }
+
+        /// Spawns user role `name` as the user, directly on the node.
+        fn user_spawned(&self, name: &str) -> u64 {
+            let r = self.spawn_role(name, &[]);
+            let p = prepare(&self.node, self.state.path(), Caller::User, &r).unwrap();
+            self.node
+                .spawn_role_by(Caller::User, p.spawn, &p.stamp)
+                .unwrap()
+                .id
+        }
+    }
+
+    fn spawned(kind: response::Kind) -> AgentInfo {
+        match kind {
+            response::Kind::Spawned(a) => *a,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn error_text(kind: response::Kind) -> String {
+        match kind {
+            response::Kind::Error(e) => e.message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn show_agent_req(id: u64) -> request::Kind {
+        request::Kind::ShowRole(Box::new(ShowRole {
+            target: Some(show_role::Target::AgentId(id)),
+            from_dir: String::new(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn the_user_spawns_a_role_with_vars_and_its_snapshot_shows() {
+        let mut f = fx(Quotas::default());
+        f.role(
+            "coder",
+            &format!(
+                "{SLEEP}\ninstructions_text = \"fix #{{issue}}\"\nvars = [\"issue\"]\n\
+                 name = \"coder-{{issue}}-{{n}}\"\nlabels = {{ project = \"fleetd\" }}\n\
+                 env = {{ STAGE = \"one\" }}\n"
+            ),
+        );
+        let mut r = f.spawn_role("coder", &[("issue", "12")]);
+        r.prompt = "start".into();
+        r.labels = [("extra".to_string(), "x".to_string())].into();
+        let a = spawned(f.call(1, request::Kind::SpawnRole(Box::new(r))).await);
+        assert_eq!(
+            a.labels.get("fleet.role").map(String::as_str),
+            Some("coder")
+        );
+        assert_eq!(a.labels.get("name").map(String::as_str), Some("coder-12-1"));
+        assert_eq!(a.labels.get("project").map(String::as_str), Some("fleetd"));
+        assert_eq!(a.labels.get("extra").map(String::as_str), Some("x"));
+        assert_eq!(a.program, "/bin/sh");
+        assert_eq!(a.args, ["-c", "exec sleep 600", "fix #12\n\nstart"]);
+        assert_eq!(a.cwd, f.from());
+        // The next one numbers on.
+        let b = spawned(
+            f.call(
+                2,
+                request::Kind::SpawnRole(Box::new(f.spawn_role("coder", &[("issue", "12")]))),
+            )
+            .await,
+        );
+        assert_eq!(b.labels.get("name").map(String::as_str), Some("coder-12-2"));
+
+        let response::Kind::RoleDetail(d) = f.call(3, show_agent_req(a.id)).await else {
+            panic!("not a detail");
+        };
+        let snap = d.snapshot.unwrap();
+        assert_eq!(snap.instructions, "fix #12");
+        assert_eq!(snap.prompt, "start");
+        assert_eq!(snap.vars.get("issue").map(String::as_str), Some("12"));
+        assert_eq!(
+            snap.extra_labels.get("extra").map(String::as_str),
+            Some("x")
+        );
+        assert!(!d.changed_since);
+        f.role("coder", &format!("{SLEEP}\nvars = [\"issue\"]\n"));
+        let response::Kind::RoleDetail(d) = f.call(4, show_agent_req(a.id)).await else {
+            panic!("not a detail");
+        };
+        assert!(d.changed_since);
+        // A plain agent has no role.
+        let plain = f
+            .node
+            .spawn(SpawnAgent {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "exec sleep 600".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        let e = error_text(f.call(5, show_agent_req(plain)).await);
+        assert_eq!(e, format!("agent {plain} has no role"));
+    }
+
+    #[tokio::test]
+    async fn a_preset_spawns_as_a_role_too() {
+        let mut f = fx(Quotas::default());
+        std::fs::write(
+            f.state.path().join("config.toml"),
+            "[[gui.presets]]\nname = \"Sleepy (long)\"\ncommand = [\"/bin/sh\", \"-c\", \"exec sleep 600\"]\n",
+        )
+        .unwrap();
+        let a = spawned(
+            f.call(
+                1,
+                request::Kind::SpawnRole(Box::new(f.spawn_role("sleepy-long", &[]))),
+            )
+            .await,
+        );
+        assert_eq!(
+            a.labels.get("fleet.role").map(String::as_str),
+            Some("sleepy-long")
+        );
+        assert_eq!(
+            f.node.role_of(a.id).unwrap(),
+            Some(("sleepy-long".into(), Source::Preset))
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_roles_and_bad_vars_are_refused() {
+        let mut f = fx(Quotas::default());
+        f.role("coder", &format!("{SLEEP}\nvars = [\"issue\"]\n"));
+        f.role("bad", "program = 3\n");
+        let e = error_text(
+            f.call(
+                1,
+                request::Kind::SpawnRole(Box::new(f.spawn_role("nope", &[]))),
+            )
+            .await,
+        );
+        assert_eq!(e, "unknown role \"nope\" (fleet role list shows the roles)");
+        let e = error_text(
+            f.call(
+                2,
+                request::Kind::SpawnRole(Box::new(f.spawn_role("coder", &[]))),
+            )
+            .await,
+        );
+        assert_eq!(e, "role coder needs --var issue=…");
+        let e = error_text(
+            f.call(
+                3,
+                request::Kind::SpawnRole(Box::new(f.spawn_role("bad", &[]))),
+            )
+            .await,
+        );
+        assert!(e.starts_with("role bad: "), "{e}");
+        let mut r = f.spawn_role("coder", &[("issue", "1")]);
+        r.labels = [("fleet.role".to_string(), "x".to_string())].into();
+        let e = error_text(f.call(4, request::Kind::SpawnRole(Box::new(r))).await);
+        assert!(e.contains("reserved"), "{e}");
+        assert!(f.node.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn spawnable_by_is_checked_against_the_calling_agents_role() {
+        let mut f = fx(Quotas::default());
+        f.role(
+            "overseer",
+            &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+        );
+        f.role(
+            "coder",
+            &format!("{SLEEP}\nspawnable_by = [\"user\", \"overseer\"]\n"),
+        );
+        let o = f.user_spawned("overseer");
+        assert_eq!(f.node.reach(o).unwrap(), fleet_node::scope::Reach::Fleet);
+        assert_eq!(
+            f.node.role_of(o).unwrap(),
+            Some(("overseer".into(), Source::User))
+        );
+        f.conn.caller = Caller::Agent(o);
+        let kid = spawned(
+            f.call(
+                1,
+                request::Kind::SpawnRole(Box::new(f.spawn_role("coder", &[]))),
+            )
+            .await,
+        );
+        assert_eq!(
+            kid.labels.get("fleet.parent").map(String::as_str),
+            Some(o.to_string().as_str())
+        );
+        // Not another overseer.
+        let e = error_text(
+            f.call(
+                2,
+                request::Kind::SpawnRole(Box::new(f.spawn_role("overseer", &[]))),
+            )
+            .await,
+        );
+        assert_eq!(e, "forbidden: role overseer is spawnable only by the user");
+        // A coder (a role, not overseer) may not spawn a coder either.
+        f.conn.caller = Caller::Agent(kid.id);
+        let e = error_text(
+            f.call(
+                3,
+                request::Kind::SpawnRole(Box::new(f.spawn_role("coder", &[]))),
+            )
+            .await,
+        );
+        assert!(
+            e.starts_with("forbidden: role coder is spawnable only by"),
+            "{e}"
+        );
+    }
+
+    async fn wait_pending(node: &Node) -> PendingSpawn {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(p) = node.approvals().list().pop() {
+                return p;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing pending");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agents_role_spawn_waits_for_approval_and_is_resolved_again() {
+        let quotas = Quotas {
+            spawn_approval: true,
+            ..Default::default()
+        };
+        let mut f = fx(quotas);
+        f.role(
+            "overseer",
+            &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+        );
+        f.role("coder", SLEEP);
+        let o = f.user_spawned("overseer");
+        f.conn.caller = Caller::Agent(o);
+        let (approved_tx, mut approved_rx) = mpsc::unbounded_channel();
+        f.conn.approved_tx = approved_tx;
+        for (id, edit) in [(1, false), (2, true)] {
+            let r = f.spawn_role("coder", &[]);
+            assert!(
+                f.conn
+                    .handle(Request {
+                        id,
+                        kind: Some(request::Kind::SpawnRole(Box::new(r))),
+                    })
+                    .await
+            );
+            let pending = wait_pending(&f.node).await;
+            assert_eq!(pending.role, "coder");
+            assert_eq!(
+                pending.labels.get("fleet.role").map(String::as_str),
+                Some("coder")
+            );
+            assert_eq!(pending.program, "/bin/sh");
+            if edit {
+                f.role("coder", r#"program = ["/bin/sh", "-c", "exec sleep 601"]"#);
+            }
+            f.node.approvals().decide(pending.id, true).unwrap();
+            let approval::Approved { req, expected } = approved_rx.recv().await.unwrap();
+            assert!(expected.is_some());
+            f.conn.approved.insert(req.id);
+            f.conn.role_expected.insert(req.id, expected.unwrap());
+            assert!(f.conn.handle(req).await);
+            let r = next_response(&mut f.rx).await;
+            assert_eq!(r.id, id);
+            let kind = r.kind.unwrap();
+            if edit {
+                assert_eq!(
+                    error_text(kind),
+                    "the role changed while waiting for approval"
+                );
+            } else {
+                assert_eq!(
+                    spawned(kind).labels.get("fleet.role").map(String::as_str),
+                    Some("coder")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attached_role_spawn_answers_spawned_attached() {
+        let mut f = fx(Quotas::default());
+        f.role("coder", SLEEP);
+        let mut r = f.spawn_role("coder", &[]);
+        r.attach = true;
+        match f.call(1, request::Kind::SpawnRole(Box::new(r))).await {
+            response::Kind::SpawnedAttached(s) => {
+                let a = s.agent.unwrap();
+                assert_eq!(
+                    a.labels.get("fleet.role").map(String::as_str),
+                    Some("coder")
+                );
+                assert!(s.attached.is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_reply_carries_the_snapshot_note() {
+        let mut f = fx(Quotas::default());
+        f.role("coder", SLEEP);
+        let a = f.user_spawned("coder");
+        f.node.kill(a).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while f.node.exit_code(a).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::remove_file(f.state.path().join("roles/coder.toml")).unwrap();
+        let req = request::Kind::Restart(RestartAgent {
+            agent_id: a,
+            ..Default::default()
+        });
+        match f.call(1, req).await {
+            response::Kind::Restarted(r) => assert_eq!(
+                r.note,
+                "role \"coder\" not found; restarted from its snapshot"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A repository with one commit, and the git-worktree workflow putting
+    /// worktrees under `<tmp>/wt`.
+    fn worktree_fx(f: &Fx, tmp: &Path) -> String {
+        git(tmp, &["init", "-q", "-b", "main", "repo"]);
+        let main = tmp.join("repo");
+        std::fs::write(main.join("a.txt"), "a\n").unwrap();
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-qm", "init"]);
+        std::fs::write(
+            f.state.path().join("config.toml"),
+            format!(
+                "[workflows.git-worktree]\nroot = \"{}/wt\"\nfetch_base = false\n",
+                tmp.display()
+            ),
+        )
+        .unwrap();
+        main.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_worktree_role_spawns_through_git_worktree() {
+        let mut f = fx(Quotas::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let main = worktree_fx(&f, &tmp);
+        f.role(
+            "coder",
+            &format!(
+                "{SLEEP}\nworktree = true\nname = \"coder-{{n}}\"\nenv = {{ STAGE = \"wt\" }}\n"
+            ),
+        );
+        let mut r = f.spawn_role("coder", &[]);
+        r.cwd = main.clone();
+        let a = spawned(f.call(1, request::Kind::SpawnRole(Box::new(r))).await);
+        let wt = format!("{}/wt/coder-1", tmp.display());
+        assert_eq!(a.cwd, wt);
+        assert_eq!(a.labels.get("git.worktree"), Some(&wt));
+        assert_eq!(
+            a.labels.get("fleet.role").map(String::as_str),
+            Some("coder")
+        );
+        assert_eq!(a.labels.get("name").map(String::as_str), Some("coder-1"));
+        assert!(f.node.role_snapshot(a.id).unwrap().is_some());
+        // Asked for one (the role does not say so), attached: the action
+        // hands the agent back to the loop, which attaches it.
+        f.role("plain", SLEEP);
+        let mut r = f.spawn_role("plain", &[]);
+        r.cwd = main;
+        r.new_worktree = true;
+        r.name = "pw".into();
+        r.attach = true;
+        let (back_tx, mut back_rx) = mpsc::unbounded_channel();
+        f.conn.spawned_tx = back_tx;
+        assert!(
+            f.conn
+                .handle(Request {
+                    id: 2,
+                    kind: Some(request::Kind::SpawnRole(Box::new(r))),
+                })
+                .await
+        );
+        let (id, agent) = back_rx.recv().await.unwrap();
+        assert_eq!(id, 2);
+        assert!(f.conn.attach_spawned(id, *agent).await);
+        let r = next_response(&mut f.rx).await;
+        assert_eq!(r.id, 2);
+        match r.kind.unwrap() {
+            response::Kind::SpawnedAttached(s) => {
+                let a = s.agent.unwrap();
+                assert_eq!(a.cwd, format!("{}/wt/pw", tmp.display()));
+                assert_eq!(
+                    a.labels.get("fleet.role").map(String::as_str),
+                    Some("plain")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_worktree_role_spawn_takes_the_worktree_back() {
+        let quotas = Quotas {
+            spawn_approval: true,
+            ..Default::default()
+        };
+        let mut f = fx(quotas);
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let main = worktree_fx(&f, &tmp);
+        f.role(
+            "overseer",
+            &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+        );
+        f.role("coder", &format!("{SLEEP}\nworktree = true\n"));
+        let o = f.user_spawned("overseer");
+        f.conn.caller = Caller::Agent(o);
+        let mut r = f.spawn_role("coder", &[]);
+        r.cwd = main;
+        r.name = "denied".into();
+        assert!(
+            f.conn
+                .handle(Request {
+                    id: 1,
+                    kind: Some(request::Kind::SpawnRole(Box::new(r))),
+                })
+                .await
+        );
+        // Approval is asked once, inside the workflow's host, naming the
+        // role; the worktree exists while it waits.
+        let pending = wait_pending(&f.node).await;
+        assert_eq!(pending.role, "coder");
+        let wt = tmp.join("wt/denied");
+        assert!(wt.is_dir());
+        f.node.approvals().decide(pending.id, false).unwrap();
+        let r = next_response(&mut f.rx).await;
+        assert_eq!(r.id, 1);
+        let e = error_text(r.kind.unwrap());
+        assert!(e.starts_with("forbidden: spawn not approved"), "{e}");
+        assert!(!wt.exists());
     }
 }

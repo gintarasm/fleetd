@@ -17,7 +17,8 @@ use fleet_node::lease::now_ms;
 use fleet_node::node::Node;
 use fleet_node::scope::{Caller, forbidden};
 use fleet_proto::{
-    Ack, DecideSpawn, Event, Frame, PendingSpawns, Request, Response, event, request, response,
+    Ack, DecideSpawn, Event, Frame, PendingSpawns, Request, Response, SpawnAgent, event, request,
+    response,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -33,6 +34,14 @@ fn error(message: String) -> response::Kind {
     response::Kind::Error(fleet_proto::Error { message })
 }
 
+/// What the approval task hands back to the connection's loop: the
+/// approved request, and for a role spawn what it was built as when it
+/// was asked, so the role can be resolved again and compared.
+pub(crate) struct Approved {
+    pub(crate) req: Request,
+    pub(crate) expected: Option<Box<SpawnAgent>>,
+}
+
 /// Asks the user to approve `req` (an agent's `Spawn`) and starts the task
 /// that waits for the answer: it hands an approved request to `approved`
 /// and answers a refused one on `outbox`. `Err` answers the request at once
@@ -43,20 +52,45 @@ pub(crate) async fn ask(
     req: Request,
     timeout_secs: u32,
     outbox: mpsc::Sender<Frame>,
-    approved: mpsc::UnboundedSender<Request>,
+    approved: mpsc::UnboundedSender<Approved>,
 ) -> Result<JoinHandle<()>, String> {
     let Some(request::Kind::Spawn(spawn)) = &req.kind else {
         return Err("not a spawn".into());
     };
-    let Caller::Agent(a) = caller else {
-        return Err("only an agent's spawn waits for approval".into());
-    };
     let spawn = (**spawn).clone();
     let n = Arc::clone(node);
-    let mut pending = tokio::task::spawn_blocking(move || n.precheck_spawn(caller, &spawn))
+    let pending = tokio::task::spawn_blocking(move || n.precheck_spawn(caller, &spawn))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+    ask_pending(
+        node,
+        caller,
+        Approved {
+            req,
+            expected: None,
+        },
+        pending,
+        timeout_secs,
+        outbox,
+        approved,
+    )
+}
+
+/// [`ask`] for a spawn already prechecked as `pending` (a role spawn's,
+/// which names its role).
+pub(crate) fn ask_pending(
+    node: &Arc<Node>,
+    caller: Caller,
+    asked: Approved,
+    mut pending: fleet_proto::PendingSpawn,
+    timeout_secs: u32,
+    outbox: mpsc::Sender<Frame>,
+    approved: mpsc::UnboundedSender<Approved>,
+) -> Result<JoinHandle<()>, String> {
+    let Caller::Agent(a) = caller else {
+        return Err("only an agent's spawn waits for approval".into());
+    };
     let approvals = node.approvals();
     if approvals.list().iter().filter(|p| p.parent == a).count() >= MAX_PENDING_PER_AGENT {
         return Err(forbidden(format!(
@@ -68,8 +102,9 @@ pub(crate) async fn ask(
     pending.asked_unix_ms = now;
     pending.expires_unix_ms = now.saturating_add(i64::from(timeout_secs) * 1000);
     let program = pending.program.clone();
+    let role = pending.role.clone();
     let mut ticket = approvals.ask(pending);
-    info!(agent = a, pending = ticket.id(), program = ?program, "spawn waits for approval");
+    info!(agent = a, pending = ticket.id(), program = ?program, role = ?role, "spawn waits for approval");
     Ok(tokio::spawn(async move {
         let wait = Duration::from_secs(u64::from(timeout_secs));
         let decision = match tokio::time::timeout(wait, ticket.decision()).await {
@@ -79,11 +114,11 @@ pub(crate) async fn ask(
         info!(agent = a, decision = ?decision, "spawn approval decided");
         match approval::refusal(decision, timeout_secs) {
             None => {
-                let _ = approved.send(req);
+                let _ = approved.send(asked);
             }
             Some(message) => {
                 let frame = Frame::Response(Response {
-                    id: req.id,
+                    id: asked.req.id,
                     kind: Some(error(message)),
                 });
                 let _ = outbox.send(frame).await;

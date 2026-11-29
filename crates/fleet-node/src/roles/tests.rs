@@ -1008,7 +1008,7 @@ fn argv_per_program() {
     );
     assert_eq!(
         build_argv(&s(&["omp"]), Some("-x looks like a flag"), ""),
-        s(&["omp", "--append-system-prompt", "-x looks like a flag"])
+        s(&["omp", "--append-system-prompt", "-x looks like a flag\n"])
     );
     assert_eq!(
         build_argv(&s(&["/bin/sh"]), Some("do X"), "task"),
