@@ -30,8 +30,8 @@ use fleet_proto::{RoleInfo, RoleList, RoleManages, RoleSource, RoleSpec};
 use toml::Table;
 
 pub use build::{
-    Ask, Built, Rebuilt, RoleStamp, build, changed_since, fallback_stamp, rebuild,
-    spawnable_from_list,
+    Ask, Built, Rebuilt, RoleStamp, build, changed_since, fallback_stamp, narrow_to_descendants,
+    rebuild, spawnable_from_list,
 };
 pub use check::{check_role_name, slug};
 pub use fs::{FakeFs, RealFs, RoleFs};
@@ -136,6 +136,45 @@ pub enum Manages {
     /// Every agent on the daemon: user roles with `spawnable_by = ["user"]`
     /// only.
     Fleet,
+    /// Every agent with the agent's own `project` label value (ADR 0142):
+    /// user roles whose `spawnable_by` is not "any".
+    Project,
+}
+
+impl Manages {
+    /// How far it reaches, to compare: a restart must never widen it.
+    pub fn breadth(self) -> u8 {
+        match self {
+            Manages::Descendants => 0,
+            Manages::Project => 1,
+            Manages::Fleet => 2,
+        }
+    }
+
+    /// Its `manages = "…"` value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Manages::Descendants => "descendants",
+            Manages::Project => "project",
+            Manages::Fleet => "fleet",
+        }
+    }
+
+    pub fn to_proto(self) -> RoleManages {
+        match self {
+            Manages::Descendants => RoleManages::Descendants,
+            Manages::Project => RoleManages::Project,
+            Manages::Fleet => RoleManages::Fleet,
+        }
+    }
+
+    pub fn from_proto(m: RoleManages) -> Manages {
+        match m {
+            RoleManages::Descendants => Manages::Descendants,
+            RoleManages::Project => Manages::Project,
+            RoleManages::Fleet => Manages::Fleet,
+        }
+    }
 }
 
 /// Who may spawn the role (0130 §4).
@@ -224,10 +263,7 @@ impl Role {
                 name_pattern: s.name_pattern.clone().unwrap_or_default(),
                 vars: s.vars.clone(),
                 spawnable_by: s.spawnable_by.to_list(),
-                manages: match s.manages {
-                    Manages::Descendants => RoleManages::Descendants,
-                    Manages::Fleet => RoleManages::Fleet,
-                } as i32,
+                manages: s.manages.to_proto() as i32,
             }),
             source: self.source.to_proto() as i32,
             path: self

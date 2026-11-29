@@ -24,10 +24,7 @@ pub(super) fn row(stamp: &RoleStamp) -> RoleRow {
     RoleRow {
         role: stamp.role.clone(),
         source: stamp.source.to_proto() as i32,
-        manages: match stamp.manages {
-            roles::Manages::Descendants => fleet_proto::RoleManages::Descendants,
-            roles::Manages::Fleet => fleet_proto::RoleManages::Fleet,
-        } as i32,
+        manages: stamp.manages.to_proto() as i32,
         snapshot: stamp.snapshot.encode_to_vec(),
     }
 }
@@ -200,6 +197,32 @@ impl Node {
         id: u64,
         req: &mut SpawnAgent,
     ) -> io::Result<Option<(RoleStamp, Option<String>)>> {
+        let out = self.restart_role_as_is(caller, id, req)?;
+        // Only the user's restart keeps a reach past the descendants: an
+        // agent's would otherwise start a root overseer (ADR 0142).
+        Ok(out.map(|(mut stamp, note)| {
+            if !matches!(caller, Caller::Agent(_)) || stamp.manages == roles::Manages::Descendants {
+                return (stamp, note);
+            }
+            let dropped = roles::narrow_to_descendants(&mut stamp);
+            let n = format!(
+                "without manages = \"{}\": an agent restarted it",
+                dropped.as_str()
+            );
+            let note = Some(match note {
+                Some(old) => format!("{old}; {n}"),
+                None => n,
+            });
+            (stamp, note)
+        }))
+    }
+
+    fn restart_role_as_is(
+        &self,
+        caller: Caller,
+        id: u64,
+        req: &mut SpawnAgent,
+    ) -> io::Result<Option<(RoleStamp, Option<String>)>> {
         let Some(snapshot) = self.role_snapshot(id)? else {
             return Ok(None);
         };
@@ -238,6 +261,12 @@ impl Node {
             }
             Err(why) => {
                 self.may_spawn_role(caller, &old.role, old.source, &old.spawnable_by())?;
+                // The role as it is now must allow the caller too: an edit
+                // that takes a caller off `spawnable_by` holds even when the
+                // restart falls back to the snapshot.
+                if let Some(role) = &current {
+                    self.may_spawn_role(caller, &role.name, role.source, &role.spec.spawnable_by)?;
+                }
                 req.env = env_map(old.env());
                 req.labels.insert(ROLE_LABEL.into(), old.role.clone());
                 let (stamp, narrowed) = roles::fallback_stamp(old, current.as_ref());

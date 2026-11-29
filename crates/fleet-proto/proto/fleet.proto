@@ -827,6 +827,9 @@ enum RoleManages {
   // Every agent on the daemon (an overseer); user roles only, with
   // `spawnable_by = ["user"]`.
   ROLE_MANAGES_FLEET = 1;
+  // Every agent whose `project` label has the agent's own value (ADR
+  // 0142); user roles only, `spawnable_by` not "any".
+  ROLE_MANAGES_PROJECT = 2;
 }
 
 // A role as written (0130 §1), never resolved: no var substituted, `~` not

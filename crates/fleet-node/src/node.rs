@@ -2389,39 +2389,78 @@ impl Node {
         let db = lock(&self.store);
         let (records, _) = db.list_agents_lossy().map_err(store_err)?;
         let replaced = db.replacements().map_err(store_err)?;
+        let wide = db.wide_agents().map_err(store_err)?;
         drop(db);
-        Ok(Tree::new(
+        let mut tree = Tree::new(
             records.iter().map(|r| Member {
                 id: r.id,
                 labels: &r.labels,
                 running: r.state == store::AgentState::Running,
             }),
             &replaced,
-        ))
+        );
+        tree.mark_wide(wide);
+        #[cfg(any(test, feature = "test-hooks"))]
+        tree.mark_wide(
+            lock(&self.reach_for_tests)
+                .iter()
+                .filter(|(_, r)| **r != Reach::Descendants)
+                .map(|(&id, _)| id),
+        );
+        Ok(tree)
     }
 
-    /// How far agent `a`'s scope reaches (ADR 0134): its role's
-    /// `manages` from its snapshot row (ADR 0133), fixed for its life;
-    /// [`Reach::Descendants`] for an agent without a role, and for any
-    /// agent with a parent agent.
-    pub fn reach(&self, a: u64) -> io::Result<Reach> {
+    /// Whether agent `a`'s reach follows labels: a root agent whose role
+    /// manages its project (ADR 0142), so the user's relabel may widen,
+    /// move or narrow it. A connection of such an agent re-reads its reach.
+    pub fn reach_follows_labels(&self, a: u64) -> io::Result<bool> {
         #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(&reach) = lock(&self.reach_for_tests).get(&a) {
-            return Ok(reach);
+        if let Some(reach) = lock(&self.reach_for_tests).get(&a) {
+            return Ok(matches!(reach, Reach::Project(_)));
         }
         let store = lock(&self.store);
         let head = store.role_head(a).map_err(store_err)?;
-        let fleet = matches!(head, Some((_, _, m)) if m == fleet_proto::RoleManages::Fleet as i32);
-        // Only a root agent (the user's) may reach the fleet: one with a
-        // parent agent never does, whatever its row says (ADR 0133).
-        let root = || -> io::Result<bool> {
-            let labels = store.labels(a).map_err(store_err)?.unwrap_or_default();
-            Ok(!labels.contains_key(scope::PARENT_LABEL))
+        if !matches!(head, Some((_, _, m)) if m == fleet_proto::RoleManages::Project as i32) {
+            return Ok(false);
+        }
+        let labels = store.labels(a).map_err(store_err)?.unwrap_or_default();
+        Ok(!labels.contains_key(scope::PARENT_LABEL))
+    }
+
+    /// How far agent `a`'s scope reaches (ADR 0134, 0142): its role's
+    /// `manages` from its snapshot row (ADR 0133), fixed for its life;
+    /// [`Reach::Descendants`] for an agent without a role, and for any
+    /// agent with a parent agent. `manages = "project"` reaches the value
+    /// of the agent's own `project` label as it is now; without one (or
+    /// with an empty one), its descendants.
+    pub fn reach(&self, a: u64) -> io::Result<Reach> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(reach) = lock(&self.reach_for_tests).get(&a) {
+            return Ok(reach.clone());
+        }
+        let store = lock(&self.store);
+        let head = store.role_head(a).map_err(store_err)?;
+        let manages = match head {
+            Some((_, _, m)) if m == fleet_proto::RoleManages::Fleet as i32 => {
+                crate::roles::Manages::Fleet
+            }
+            Some((_, _, m)) if m == fleet_proto::RoleManages::Project as i32 => {
+                crate::roles::Manages::Project
+            }
+            _ => return Ok(Reach::Descendants),
         };
-        Ok(if fleet && root()? {
-            Reach::Fleet
-        } else {
-            Reach::Descendants
+        // Only a root agent (the user's) may reach past its subtree: one
+        // with a parent agent never does, whatever its row says (ADR 0133).
+        let labels = store.labels(a).map_err(store_err)?.unwrap_or_default();
+        if labels.contains_key(scope::PARENT_LABEL) {
+            return Ok(Reach::Descendants);
+        }
+        Ok(match manages {
+            crate::roles::Manages::Fleet => Reach::Fleet,
+            _ => match labels.get(scope::PROJECT_LABEL) {
+                Some(p) if !p.is_empty() => Reach::Project(p.clone()),
+                _ => Reach::Descendants,
+            },
         })
     }
 
@@ -2437,7 +2476,7 @@ impl Node {
         let mut agents = self.list_matching(selector)?;
         if let Caller::Agent(a) = caller {
             let reach = self.reach(a)?;
-            let mine = self.tree()?.reachable(a, reach);
+            let mine = self.tree()?.reachable(a, &reach);
             agents.retain(|info| mine.contains(&info.id));
         }
         Ok(agents)
@@ -3064,7 +3103,7 @@ impl Node {
             return self.forget(ids, true, selector, origin);
         }
         let reach = self.reach(a)?;
-        let mine = self.tree()?.reachable(a, reach);
+        let mine = self.tree()?.reachable(a, &reach);
         let targets: Vec<u64> = self
             .list_matching(selector)?
             .into_iter()

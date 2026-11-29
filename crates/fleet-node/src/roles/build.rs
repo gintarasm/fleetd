@@ -51,10 +51,7 @@ impl RoleStamp {
         let info = snapshot.role.as_ref()?;
         let spec = info.spec.as_ref()?;
         let source = Source::from_proto(RoleSource::try_from(info.source).ok()?)?;
-        let manages = match RoleManages::try_from(spec.manages).ok()? {
-            RoleManages::Descendants => Manages::Descendants,
-            RoleManages::Fleet => Manages::Fleet,
-        };
+        let manages = Manages::from_proto(RoleManages::try_from(spec.manages).ok()?);
         Some(RoleStamp {
             role: spec.name.clone(),
             source,
@@ -258,10 +255,12 @@ pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result
             ));
         }
         // A restart never widens an agent's reach.
-        if old.manages == Manages::Descendants && role.spec.manages == Manages::Fleet {
+        if role.spec.manages.breadth() > old.manages.breadth() {
             return Err(format!(
-                "role {:?} now manages the fleet (it was started with descendants)",
-                role.name
+                "role {:?} now manages {} (it was started with {})",
+                role.name,
+                reach_words(role.spec.manages),
+                reach_words(old.manages)
             ));
         }
     }
@@ -295,6 +294,15 @@ pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result
     })
 }
 
+/// What a `manages` value reaches, for notes.
+fn reach_words(m: Manages) -> &'static str {
+    match m {
+        Manages::Descendants => "descendants",
+        Manages::Project => "its project",
+        Manages::Fleet => "the fleet",
+    }
+}
+
 /// "the user's side" or "a repository", for notes.
 fn side(source: Source) -> &'static str {
     if source.is_user_side() {
@@ -304,22 +312,37 @@ fn side(source: Source) -> &'static str {
     }
 }
 
+/// Narrows `stamp` (and its snapshot) to `manages = "descendants"`;
+/// returns what it managed before.
+pub fn narrow_to_descendants(stamp: &mut RoleStamp) -> Manages {
+    let was = stamp.manages;
+    stamp.manages = Manages::Descendants;
+    if let Some(spec) = stamp.snapshot.role.as_mut().and_then(|i| i.spec.as_mut()) {
+        spec.manages = RoleManages::Descendants as i32;
+    }
+    was
+}
+
 /// The stamp a restart from the snapshot uses, and what to add to its
-/// note. A snapshot that manages the fleet keeps it only if the role,
-/// when it still exists, still grants it from the user's side: an edit
-/// that takes `manages = "fleet"` away (and breaks the file, or adds a
-/// var) must not leave the agent with it.
+/// note. A snapshot that manages the fleet or its project keeps it only if
+/// the role, when it still exists, still grants at least that from the
+/// user's side: an edit that takes `manages` away (and breaks the file, or
+/// adds a var) must not leave the agent with it.
 pub fn fallback_stamp(mut old: RoleStamp, current: Option<&Role>) -> (RoleStamp, Option<String>) {
-    let grants =
-        |r: &Role| r.error.is_none() && r.source.is_user_side() && r.spec.manages == Manages::Fleet;
+    let kept = old.manages;
+    let grants = |r: &Role| {
+        r.error.is_none()
+            && r.source.is_user_side()
+            && (r.spec.manages == kept || r.spec.manages == Manages::Fleet)
+    };
     match current {
-        Some(r) if old.manages == Manages::Fleet && !grants(r) => {
-            old.manages = Manages::Descendants;
-            if let Some(spec) = old.snapshot.role.as_mut().and_then(|i| i.spec.as_mut()) {
-                spec.manages = RoleManages::Descendants as i32;
-            }
-            let note = "without manages = \"fleet\", which the role no longer grants";
-            (old, Some(note.to_owned()))
+        Some(r) if kept != Manages::Descendants && !grants(r) => {
+            narrow_to_descendants(&mut old);
+            let note = format!(
+                "without manages = \"{}\", which the role no longer grants",
+                kept.as_str()
+            );
+            (old, Some(note))
         }
         _ => (old, None),
     }
@@ -681,6 +704,77 @@ mod tests {
             rebuild(&r, &user_snap, 0).unwrap_err(),
             "role \"overseer\" now manages the fleet (it was started with descendants)"
         );
+    }
+
+    #[test]
+    fn a_restart_never_widens_to_or_from_project() {
+        let mut r = role("overseer", &["claude"]);
+        r.spec.spawnable_by = SpawnableBy::Only(s(&["user"]));
+        let plain = built(&r, &ask("/w")).stamp.snapshot;
+        r.spec.manages = Manages::Project;
+        assert_eq!(
+            rebuild(&r, &plain, 0).unwrap_err(),
+            "role \"overseer\" now manages its project (it was started with descendants)"
+        );
+        let project = built(&r, &ask("/w")).stamp.snapshot;
+        assert_eq!(
+            RoleStamp::from_snapshot(project.clone()).unwrap().manages,
+            Manages::Project
+        );
+        r.spec.manages = Manages::Fleet;
+        assert_eq!(
+            rebuild(&r, &project, 0).unwrap_err(),
+            "role \"overseer\" now manages the fleet (it was started with its project)"
+        );
+        // Narrowing is fine.
+        let fleet = built(&r, &ask("/w")).stamp.snapshot;
+        r.spec.manages = Manages::Project;
+        assert_eq!(
+            rebuild(&r, &fleet, 0).unwrap().stamp.manages,
+            Manages::Project
+        );
+        r.spec.manages = Manages::Descendants;
+        assert!(rebuild(&r, &project, 0).is_ok());
+    }
+
+    #[test]
+    fn a_snapshot_fallback_keeps_project_only_if_the_role_still_grants_it() {
+        let mut r = role("overseer", &["claude"]);
+        r.spec.manages = Manages::Project;
+        r.spec.spawnable_by = SpawnableBy::Only(s(&["user"]));
+        let old = built(&r, &ask("/w")).stamp;
+        assert_eq!(fallback_stamp(old.clone(), None), (old.clone(), None));
+        assert_eq!(fallback_stamp(old.clone(), Some(&r)).1, None);
+        // A role that now manages the fleet still grants its project.
+        let mut wider = r.clone();
+        wider.spec.manages = Manages::Fleet;
+        assert_eq!(
+            fallback_stamp(old.clone(), Some(&wider)),
+            (old.clone(), None)
+        );
+        for edit in [
+            |r: &mut Role| r.spec.manages = Manages::Descendants,
+            |r: &mut Role| r.error = Some("broken".into()),
+            |r: &mut Role| r.source = Source::Project,
+        ] {
+            let mut now = r.clone();
+            edit(&mut now);
+            let (stamp, note) = fallback_stamp(old.clone(), Some(&now));
+            assert_eq!(stamp.manages, Manages::Descendants);
+            assert_eq!(
+                RoleStamp::from_snapshot(stamp.snapshot).unwrap().manages,
+                Manages::Descendants
+            );
+            assert!(note.unwrap().contains("without manages = \"project\""));
+        }
+        // A fleet snapshot whose role now grants only its project drops to
+        // descendants (it never keeps more than the role grants).
+        let mut f = r.clone();
+        f.spec.manages = Manages::Fleet;
+        let old = built(&f, &ask("/w")).stamp;
+        let (stamp, note) = fallback_stamp(old, Some(&r));
+        assert_eq!(stamp.manages, Manages::Descendants);
+        assert!(note.unwrap().contains("without manages = \"fleet\""));
     }
 
     #[test]

@@ -583,9 +583,11 @@ impl Host for NodeHost {
         Box::pin(admitted(&self.shared, &self.node, move |n| {
             if let NodeCaller::Agent(a) = caller {
                 let reach = n.reach(a)?;
-                if !n.tree()?.reaches(a, reach, agent) {
+                if !n.tree()?.reaches(a, &reach, agent) {
                     return Err(forbidden(match reach {
-                        Reach::Fleet => format!("agent {agent} is not in agent {a}'s reach"),
+                        Reach::Fleet | Reach::Project(_) => {
+                            format!("agent {agent} is not in agent {a}'s reach")
+                        }
                         Reach::Descendants => {
                             format!("agent {agent} is not a descendant of agent {a}")
                         }

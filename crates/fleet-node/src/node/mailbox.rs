@@ -152,7 +152,7 @@ impl Node {
         {
             let db = lock(&self.store);
             for &id in &req.agent_ids {
-                let allowed = match (caller, reach) {
+                let allowed = match (caller, &reach) {
                     (Caller::Agent(a), Some(reach)) => {
                         tree.reaches(a, reach, id)
                             || db.report_mailbox(a).map_err(store_err)? == Some(Some(id))
@@ -164,7 +164,7 @@ impl Node {
                         unreachable!()
                     };
                     return Err(scope::forbidden(match reach {
-                        Some(Reach::Fleet) => {
+                        Some(Reach::Fleet | Reach::Project(_)) => {
                             format!("agent {id} is not in agent {a}'s reach or its parent")
                         }
                         _ => format!("agent {id} is not a descendant or the parent of agent {a}"),
@@ -453,9 +453,18 @@ impl Node {
     /// Whether a wait of `caller`'s with `spec` covers `agent`.
     fn is_target(&self, caller: Caller, spec: &WaitSpec, agent: u64) -> io::Result<bool> {
         Ok(match (&spec.targets, caller) {
-            (Some(ids), _) => ids.contains(&agent),
+            (Some(ids), Caller::User) => ids.contains(&agent),
+            // `D(a)` never changes, so named descendants stay in it; a wider
+            // reach follows labels (a relabel may move a target out).
+            (Some(ids), Caller::Agent(a)) => {
+                ids.contains(&agent)
+                    && match self.reach(a)? {
+                        Reach::Descendants => true,
+                        reach => self.tree()?.reaches(a, &reach, agent),
+                    }
+            }
             (None, Caller::User) => true,
-            (None, Caller::Agent(a)) => self.tree()?.reaches(a, self.reach(a)?, agent),
+            (None, Caller::Agent(a)) => self.tree()?.reaches(a, &self.reach(a)?, agent),
         })
     }
 

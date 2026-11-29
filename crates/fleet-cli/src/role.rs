@@ -257,6 +257,7 @@ fn source_name(s: i32) -> &'static str {
 fn manages_name(m: i32) -> &'static str {
     match RoleManages::try_from(m) {
         Ok(RoleManages::Fleet) => "fleet",
+        Ok(RoleManages::Project) => "project",
         _ => "descendants",
     }
 }
@@ -641,6 +642,29 @@ mod tests {
              instructions (coder.md):\n\
              Fix {issue}.\n"
         );
+    }
+
+    #[test]
+    fn role_show_prints_manages_project() {
+        let mut r = info("lead", RoleSource::RoleUser);
+        r.path = "/s/roles/lead.toml".into();
+        let s = r.spec.as_mut().unwrap();
+        s.spawnable_by = vec!["user".into()];
+        s.manages = RoleManages::Project as i32;
+        let d = RoleDetail {
+            role: Some(r.clone()),
+            ..Default::default()
+        };
+        assert!(
+            render_detail(&d).contains("manages:      project\n"),
+            "{}",
+            render_detail(&d)
+        );
+        let l = RoleList {
+            roles: vec![r],
+            ..Default::default()
+        };
+        assert_eq!(list_json(&l)["roles"][0]["spec"]["manages"], "project");
     }
 
     #[test]

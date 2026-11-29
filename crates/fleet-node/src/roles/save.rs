@@ -229,8 +229,10 @@ fn role_toml(spec: &RoleSpec, instructions: Option<&str>) -> String {
     if !any {
         line("spawnable_by", array(&spec.spawnable_by));
     }
-    if spec.manages == RoleManages::Fleet as i32 {
-        line("manages", quote("fleet"));
+    match RoleManages::try_from(spec.manages) {
+        Ok(RoleManages::Fleet) => line("manages", quote("fleet")),
+        Ok(RoleManages::Project) => line("manages", quote("project")),
+        _ => {}
     }
     out
 }
