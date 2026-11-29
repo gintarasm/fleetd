@@ -1945,6 +1945,8 @@ dependencies = [
  "bytes",
  "fleet-proto",
  "fleet-term",
+ "serde",
+ "serde_json",
  "tokio-util",
 ]
 

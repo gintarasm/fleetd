@@ -664,6 +664,7 @@ mod tests {
             worktree: worktree.into(),
             branch: branch.into(),
             detached: false,
+            main_checkout: String::new(),
         });
         r
     }

@@ -244,6 +244,11 @@ message GitInfo {
   // The checked-out branch, else (`detached`) the commit's short hash.
   string branch = 3;
   bool detached = 4;
+  // The absolute path of the repository's main checkout (the folder
+  // holding the shared `.git`), for a main checkout its own top folder;
+  // empty when the repository is bare. Clients place a linked worktree in
+  // its repository's project by it (ADR 0140).
+  string main_checkout = 5;
 }
 
 // With `observe`, a read-only attach (ADR 0022): it never takes or changes

@@ -7,8 +7,9 @@
 //! main checkout; a file (`gitdir: <path>`) is a linked worktree or a
 //! submodule, whose git directory names the shared one in `commondir`.
 //! `HEAD` gives the branch (`ref: refs/heads/<branch>`) or, detached, the
-//! commit. Only `stat`s and two or three small reads: no index, so no
-//! dirty marker.
+//! commit. A main checkout is its own `main_checkout`; a linked worktree's
+//! is the folder holding the shared `.git` (none when that is bare). Only
+//! `stat`s and two or three small reads: no index, so no dirty marker.
 
 use std::collections::HashMap;
 use std::fs;
@@ -52,14 +53,16 @@ pub fn read_git(cwd: &Path) -> Option<GitInfo> {
     };
     let common = read_small(&git_dir.join("commondir")).map(|c| normalize(&git_dir.join(c.trim())));
     let root_name = file_name(root)?;
-    let (repo, worktree) = match &common {
+    let (repo, worktree, main) = match &common {
         // A linked worktree: the repository is where the shared git
-        // directory lives.
+        // directory lives, its main checkout the folder holding it (none
+        // for a bare repository).
         Some(common) => (
             repo_name(common).unwrap_or_else(|| root_name.clone()),
             root_name,
+            main_checkout(common),
         ),
-        None => (root_name, String::new()),
+        None => (root_name, String::new(), normalize(root)),
     };
     let (branch, detached) = parse_head(&read_small(&git_dir.join("HEAD"))?)?;
     Some(GitInfo {
@@ -67,6 +70,7 @@ pub fn read_git(cwd: &Path) -> Option<GitInfo> {
         worktree,
         branch,
         detached,
+        main_checkout: main.to_string_lossy().into_owned(),
     })
 }
 
@@ -93,6 +97,15 @@ fn repo_name(common: &Path) -> Option<String> {
         return common.parent().and_then(file_name);
     }
     Some(name.strip_suffix(".git").unwrap_or(&name).to_owned())
+}
+
+/// The main checkout of a shared git directory: the folder holding
+/// `.git`; empty for a bare repository (`name.git`).
+fn main_checkout(common: &Path) -> PathBuf {
+    match (file_name(common).as_deref(), common.parent()) {
+        (Some(".git"), Some(top)) => top.to_path_buf(),
+        _ => PathBuf::new(),
+    }
 }
 
 fn file_name(p: &Path) -> Option<String> {
@@ -175,7 +188,102 @@ mod tests {
             worktree: worktree.into(),
             branch: branch.into(),
             detached,
+            main_checkout: String::new(),
         }
+    }
+
+    /// `read_git` without `main_checkout` (tested on its own).
+    fn read(cwd: &Path) -> Option<GitInfo> {
+        read_git(cwd).map(|g| GitInfo {
+            main_checkout: String::new(),
+            ..g
+        })
+    }
+
+    fn main_of(cwd: &Path) -> Option<String> {
+        read_git(cwd).map(|g| g.main_checkout)
+    }
+
+    #[test]
+    fn git_info_main_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        // A main checkout, from its top folder and a subdirectory.
+        let repo = base.join("fleetd");
+        write(&repo.join(".git/HEAD"), "ref: refs/heads/main\n");
+        let sub = repo.join("crates/x");
+        fs::create_dir_all(&sub).unwrap();
+        let top = repo.to_string_lossy().into_owned();
+        assert_eq!(main_of(&repo).as_deref(), Some(top.as_str()));
+        assert_eq!(main_of(&sub).as_deref(), Some(top.as_str()));
+        // A linked worktree elsewhere: its repository's main checkout.
+        let admin = repo.join(".git/worktrees/issue-97");
+        write(&admin.join("HEAD"), "ref: refs/heads/feat/x\n");
+        write(&admin.join("commondir"), "../..\n");
+        let wt = base.join("fleetd-wt/issue-97");
+        write(&wt.join(".git"), &format!("gitdir: {}\n", admin.display()));
+        fs::create_dir_all(wt.join("src")).unwrap();
+        assert_eq!(main_of(&wt.join("src")).as_deref(), Some(top.as_str()));
+        // A worktree of a bare repository has no main checkout.
+        let bare = base.join("app.git");
+        let admin = bare.join("worktrees/topic");
+        write(&admin.join("HEAD"), "ref: refs/heads/t");
+        write(&admin.join("commondir"), "../..");
+        let topic = base.join("topic");
+        write(&topic.join(".git"), "gitdir: ../app.git/worktrees/topic");
+        assert_eq!(main_of(&topic).as_deref(), Some(""));
+        // Outside a repository: no GitInfo at all.
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        if read_git(&base).is_none() {
+            assert_eq!(main_of(&plain), None);
+        }
+    }
+
+    #[test]
+    fn git_info_main_checkout_of_a_real_worktree() {
+        let run = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let repo = base.join("r");
+        fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        run(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        );
+        run(&repo, &["worktree", "add", "-q", "../r-wt", "-b", "wt"]);
+        let top = repo.to_string_lossy().into_owned();
+        assert_eq!(main_of(&repo).as_deref(), Some(top.as_str()));
+        assert_eq!(main_of(&base.join("r-wt")).as_deref(), Some(top.as_str()));
+        assert_eq!(read_git(&base.join("r-wt")).unwrap().worktree, "r-wt");
     }
 
     #[test]
@@ -204,8 +312,8 @@ mod tests {
         write(&repo.join(".git/HEAD"), "ref: refs/heads/main\n");
         let sub = repo.join("crates/fleet-node");
         fs::create_dir_all(&sub).unwrap();
-        assert_eq!(read_git(&sub), Some(info("fleetd", "", "main", false)));
-        assert_eq!(read_git(&repo), Some(info("fleetd", "", "main", false)));
+        assert_eq!(read(&sub), Some(info("fleetd", "", "main", false)));
+        assert_eq!(read(&repo), Some(info("fleetd", "", "main", false)));
     }
 
     #[test]
@@ -219,7 +327,7 @@ mod tests {
         let wt = dir.path().join("fleetd-wt/issue-97");
         write(&wt.join(".git"), &format!("gitdir: {}\n", admin.display()));
         assert_eq!(
-            read_git(&wt),
+            read(&wt),
             Some(info("fleetd", "issue-97", "feat/gui-git-branch", false))
         );
     }
@@ -236,7 +344,7 @@ mod tests {
         write(&admin.join("commondir"), "../..");
         let wt = dir.path().join("topic");
         write(&wt.join(".git"), "gitdir: ../app.git/worktrees/topic");
-        assert_eq!(read_git(&wt), Some(info("app", "topic", "0123456", true)));
+        assert_eq!(read(&wt), Some(info("app", "topic", "0123456", true)));
     }
 
     #[test]
@@ -246,7 +354,9 @@ mod tests {
         write(&modules.join("HEAD"), "ref: refs/heads/dev");
         let sub = dir.path().join("outer/lib");
         write(&sub.join(".git"), "gitdir: ../.git/modules/lib");
-        assert_eq!(read_git(&sub), Some(info("lib", "", "dev", false)));
+        assert_eq!(read(&sub), Some(info("lib", "", "dev", false)));
+        // Its own main checkout (it has no shared git directory).
+        assert_eq!(main_of(&sub), Some(sub.to_string_lossy().into_owned()));
     }
 
     #[test]

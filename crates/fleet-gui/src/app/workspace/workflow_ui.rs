@@ -594,6 +594,7 @@ mod tests {
                 worktree: "wt".into(),
                 branch: "fleet/x".into(),
                 detached: false,
+                main_checkout: String::new(),
             }),
             ..Default::default()
         };

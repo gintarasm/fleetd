@@ -70,6 +70,7 @@ mod tests {
                 worktree: worktree.into(),
                 branch: branch.into(),
                 detached,
+                main_checkout: String::new(),
             }),
             ..Default::default()
         }

@@ -997,6 +997,7 @@ mod tests {
             worktree: "issue-97".into(),
             branch: "fix/freeze-timeout".into(),
             detached: false,
+            main_checkout: String::new(),
         });
         let b = row(8, "claude", "/Users/me/other", 2, AgentState::Running);
         let item = agent_item(&a, home());

@@ -99,6 +99,7 @@ fn info() -> AgentInfo {
             worktree: "issue-97".into(),
             branch: "feat/gui-git-branch".into(),
             detached: false,
+            main_checkout: "/home/u/fleetd".into(),
         }),
     }
 }
