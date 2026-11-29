@@ -17,7 +17,7 @@ use crate::lease::now_ms;
 use crate::mailbox::{
     MAX_BODY, Mailbox, Message, MessageKind, NewMessage, Notice, Status, WaitMatch, WaitState,
 };
-use crate::scope::{self, Caller};
+use crate::scope::{self, Caller, Reach};
 use crate::store::{AgentState, Store};
 
 /// Most messages one inbox read returns.
@@ -116,8 +116,9 @@ impl Node {
     }
 
     /// Delivers a message from `caller` (ADR 0034 §3, §5). An agent may
-    /// write to its descendants, its parent and the user; the user to
-    /// anyone. A broadcast goes to running agents only, never to a root
+    /// write to the agents it reaches (its descendants, or with
+    /// `manages = "fleet"` every agent, ADR 0134), its parent and the user;
+    /// the user to anyone. A broadcast goes to running agents only, never to a root
     /// shell (that is the user's own terminal).
     pub fn send_message(&self, caller: Caller, req: &SendMessage) -> io::Result<MessagesSent> {
         if req.body.is_empty() {
@@ -142,25 +143,32 @@ impl Node {
             return Err(invalid("a message needs a recipient".into()));
         }
         let tree = self.tree()?;
+        let reach = match caller {
+            Caller::User => None,
+            Caller::Agent(a) => Some(self.reach(a)?),
+        };
         let mut agents: Vec<u64> = Vec::new();
         let mut user = req.to_user;
         {
             let db = lock(&self.store);
             for &id in &req.agent_ids {
-                let allowed = match caller {
-                    Caller::User => true,
-                    Caller::Agent(a) => {
-                        tree.is_descendant(a, id)
+                let allowed = match (caller, reach) {
+                    (Caller::Agent(a), Some(reach)) => {
+                        tree.reaches(a, reach, id)
                             || db.report_mailbox(a).map_err(store_err)? == Some(Some(id))
                     }
+                    _ => true,
                 };
                 if !allowed {
                     let Caller::Agent(a) = caller else {
                         unreachable!()
                     };
-                    return Err(scope::forbidden(format!(
-                        "agent {id} is not a descendant or the parent of agent {a}"
-                    )));
+                    return Err(scope::forbidden(match reach {
+                        Some(Reach::Fleet) => {
+                            format!("agent {id} is not in agent {a}'s reach or its parent")
+                        }
+                        _ => format!("agent {id} is not a descendant or the parent of agent {a}"),
+                    }));
                 }
                 let Some(labels) = db.labels(id).map_err(store_err)? else {
                     return Err(not_found(id));
@@ -226,6 +234,12 @@ impl Node {
         selector: &HashMap<String, String>,
     ) -> io::Result<Vec<u64>> {
         let tree = self.tree()?;
+        // `--label` selects within the reach (ADR 0134); `--children` and a
+        // bare `--descendants` keep their literal meaning.
+        let reach = match caller {
+            Caller::Agent(a) if !selector.is_empty() => self.reach(a)?,
+            _ => Reach::Descendants,
+        };
         let mut ids: Vec<u64> = self
             .list()?
             .into_iter()
@@ -236,7 +250,7 @@ impl Node {
                 (Caller::User, Broadcast::Children) => tree.parent(info.id).is_none(),
                 (Caller::User, _) => true,
                 (Caller::Agent(a), Broadcast::Children) => tree.parent(info.id) == Some(a),
-                (Caller::Agent(a), _) => tree.is_descendant(a, info.id),
+                (Caller::Agent(a), _) => tree.reaches(a, reach, info.id),
             })
             .map(|info| info.id)
             .collect();
@@ -444,7 +458,7 @@ impl Node {
         Ok(match (&spec.targets, caller) {
             (Some(ids), _) => ids.contains(&agent),
             (None, Caller::User) => true,
-            (None, Caller::Agent(a)) => self.tree()?.is_descendant(a, agent),
+            (None, Caller::Agent(a)) => self.tree()?.reaches(a, self.reach(a)?, agent),
         })
     }
 

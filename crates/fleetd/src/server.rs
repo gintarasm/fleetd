@@ -25,7 +25,7 @@ use fleet_node::lease::now_ms;
 use fleet_node::node::{
     ActivityReceiver, ConnId, Node, QuestionIn, Removed, StreamItem, Subscription,
 };
-use fleet_node::scope::Caller;
+use fleet_node::scope::{Caller, Reach};
 use fleet_node::term::Needle;
 use fleet_proto::{
     Ack, AgentList, AgentRemoved, AgentResized, AttachOk, AttachRole, Event, ForgetAgents,
@@ -303,8 +303,8 @@ async fn reject(writer: &mut Writer, reason: String) {
 }
 
 /// Reads the `Hello`, identifies the caller (ADR 0072: `session` is the
-/// peer's) and answers it; the client's name and caller if the connection
-/// may proceed.
+/// peer's) and answers it; the client's name, caller and the caller's
+/// reach (ADR 0134) if the connection may proceed.
 async fn handshake(
     conn: ConnId,
     node: &Arc<Node>,
@@ -312,7 +312,7 @@ async fn handshake(
     hello_ok: &HelloOk,
     reader: &mut Reader,
     writer: &mut Writer,
-) -> Option<(String, Caller)> {
+) -> Option<(String, Caller, Reach)> {
     let reject_reason = |reason: &str| {
         warn!(conn = conn.0, reason, "handshake rejected");
     };
@@ -345,8 +345,8 @@ async fn handshake(
         return None;
     }
     // Boxed: kept out of every connection's future.
-    let caller = match Box::pin(scope::identify(node, session, hello.agent_token)).await {
-        Ok(caller) => caller,
+    let (caller, reach) = match Box::pin(scope::identify(node, session, hello.agent_token)).await {
+        Ok(identified) => identified,
         Err(reason) => {
             reject_reason(&reason);
             reject(writer, reason).await;
@@ -355,7 +355,7 @@ async fn handshake(
     };
     let ok = Frame::HelloOk(hello_ok.clone());
     match tokio::time::timeout(HANDSHAKE_WRITE_TIMEOUT, writer.send(ok)).await {
-        Ok(Ok(())) => Some((hello.client, caller)),
+        Ok(Ok(())) => Some((hello.client, caller, reach)),
         _ => {
             debug!(conn = conn.0, "connection closed during the handshake");
             None
@@ -383,7 +383,7 @@ async fn connection(
     let reported = node.report_events();
     let approval_events = node.approvals().events();
     let id = ConnId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
-    let Some((client, caller)) =
+    let Some((client, caller, reach)) =
         handshake(id, &node, session, &hello, &mut reader, &mut writer).await
     else {
         return;
@@ -392,7 +392,7 @@ async fn connection(
     match caller {
         Caller::User => info!(conn = id.0, client = ?client, "connection opened"),
         Caller::Agent(agent) => {
-            info!(conn = id.0, client = ?client, agent, "connection opened by an agent");
+            info!(conn = id.0, client = ?client, agent, reach = ?reach, "connection opened by an agent");
         }
     }
     reader.decoder_mut().set_max(MAX_FRAME);
@@ -414,7 +414,7 @@ async fn connection(
         log_follower: None,
         restarting: None,
         caller,
-        scope: scope::Scope::new(&node_for_scope, caller),
+        scope: scope::Scope::new(&node_for_scope, caller, reach),
         waits: Vec::new(),
         execs: Vec::new(),
         approvals: Vec::new(),
@@ -1373,7 +1373,7 @@ async fn forward_removed(
 /// events wait in the receiver, which keeps only each agent's newest one.
 /// An event is taken only once an outbox slot is reserved, and queued
 /// without waiting, so it never follows that agent's exit event.
-/// An agent caller gets only its descendants' activity.
+/// An agent caller gets only the activity of the agents it reaches.
 async fn forward_activity(
     activity: ActivityReceiver,
     outbox: mpsc::Sender<Frame>,
@@ -1486,6 +1486,104 @@ mod tests {
         conn.removed_elsewhere(id).await;
         assert!(conn.forwarders.is_empty());
         assert!(!lock(&conn.attached).contains(&id));
+    }
+
+    /// ADR 0134: a `manages = "fleet"` agent's connection acts on agents it
+    /// did not spawn and hears of them, but not on the user's root shells.
+    #[tokio::test]
+    async fn a_fleet_agent_kills_restarts_and_forgets_an_agent_it_did_not_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::open(dir.path()).unwrap());
+        let sleeper = |labels: &[(&str, &str)]| SpawnAgent {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec sleep 600".into()],
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+            ..Default::default()
+        };
+        let o = node.spawn(sleeper(&[])).unwrap().id;
+        node.set_reach_for_test(o, Reach::Fleet);
+        let theirs = node.spawn(sleeper(&[])).unwrap().id;
+        let shell = node.spawn(sleeper(&[("kind", "shell")])).unwrap().id;
+        let (mut conn, mut rx) = test_conn(Arc::clone(&node));
+        conn.caller = Caller::Agent(o);
+        conn.scope = scope::Scope::new(&node, conn.caller, node.reach(o).unwrap());
+        conn.scope.warm().await;
+        let (events_tx, mut events) = mpsc::channel(16);
+        let exits = tokio::spawn(forward_exits(
+            node.exit_events(),
+            events_tx,
+            Arc::new(Mutex::new(HashSet::new())),
+            conn.scope.clone(),
+        ));
+
+        let response::Kind::Agents(list) = answer(
+            &mut conn,
+            &mut rx,
+            request::Kind::List(fleet_proto::ListAgents::default()),
+        )
+        .await
+        else {
+            panic!("no list");
+        };
+        let ids: Vec<u64> = list.agents.iter().map(|a| a.id).collect();
+        assert_eq!(ids, [theirs], "not itself, not the user's shell");
+
+        let kill = |agent_id| request::Kind::Kill(fleet_proto::KillAgent { agent_id });
+        let got = answer(&mut conn, &mut rx, kill(shell)).await;
+        assert!(
+            matches!(&got, response::Kind::Error(e) if e.message.contains("reach")),
+            "{got:?}"
+        );
+        let got = answer(&mut conn, &mut rx, kill(theirs)).await;
+        assert!(matches!(got, response::Kind::Ack(_)), "{got:?}");
+        // It hears of the exit of an agent it did not spawn.
+        let exited = loop {
+            match tokio::time::timeout(Duration::from_secs(30), events.recv()).await {
+                Ok(Some(Frame::Event(Event {
+                    kind: Some(event::Kind::Exited(e)),
+                }))) => break e.agent_id,
+                Ok(Some(_)) => {}
+                other => panic!("no exit event: {other:?}"),
+            }
+        };
+        assert_eq!(exited, theirs);
+        wait_until(|| node.exit_code(theirs).is_some()).await;
+
+        let got = answer(
+            &mut conn,
+            &mut rx,
+            request::Kind::Restart(RestartAgent {
+                agent_id: theirs,
+                cols: 80,
+                rows: 24,
+                attach: false,
+            }),
+        )
+        .await;
+        let response::Kind::Restarted(r) = got else {
+            panic!("{got:?}");
+        };
+        let new = r.agent.unwrap().id;
+        assert!(conn.scope.sees(new).await, "its successor is in reach");
+        let got = answer(&mut conn, &mut rx, kill(new)).await;
+        assert!(matches!(got, response::Kind::Ack(_)), "{got:?}");
+        wait_until(|| node.exit_code(new).is_some()).await;
+        let got = answer(
+            &mut conn,
+            &mut rx,
+            request::Kind::Forget(Box::new(fleet_proto::ForgetAgents {
+                ids: vec![new],
+                ..Default::default()
+            })),
+        )
+        .await;
+        assert!(!matches!(got, response::Kind::Error(_)), "{got:?}");
+        assert!(node.list().unwrap().iter().all(|a| a.id != new));
+        exits.abort();
+        node.shutdown();
     }
 
     fn test_conn(node: Arc<Node>) -> (Connection, mpsc::Receiver<Frame>) {

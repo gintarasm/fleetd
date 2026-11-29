@@ -21,6 +21,17 @@ pub const NAME_LABEL: &str = "name";
 /// How a refusal's message starts; the CLI exits 3 for it.
 pub const FORBIDDEN_PREFIX: &str = "forbidden:";
 
+/// How far an agent's scope reaches (ADR 0134): its descendants (the M3
+/// scope, the default), or every agent on the daemon except itself and the
+/// user's root shells (a role with `manages = "fleet"`). Fixed for the
+/// agent's life, like its role snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    #[default]
+    Descendants,
+    Fleet,
+}
+
 /// Who a connection is, fixed at its handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caller {
@@ -236,6 +247,10 @@ pub struct Tree {
     parent: HashMap<u64, u64>,
     children: HashMap<u64, Vec<u64>>,
     running: HashSet<u64>,
+    /// Every agent in the tree, exited ones included.
+    members: HashSet<u64>,
+    /// The user's root shells (ADR 0072, as amended): never in a reach.
+    root_shells: HashSet<u64>,
 }
 
 /// One agent, as the tree needs it.
@@ -255,6 +270,10 @@ impl Tree {
     ) -> Tree {
         let mut tree = Tree::default();
         for m in agents {
+            tree.members.insert(m.id);
+            if is_root_shell(m.labels) {
+                tree.root_shells.insert(m.id);
+            }
             if m.running {
                 tree.running.insert(m.id);
             }
@@ -310,6 +329,32 @@ impl Tree {
             }
         }
         out
+    }
+
+    /// What `a` reaches: `D(a)`, or for [`Reach::Fleet`] every agent
+    /// except `a` itself and the user's root shells (ADR 0134).
+    pub fn reachable(&self, a: u64, reach: Reach) -> HashSet<u64> {
+        match reach {
+            Reach::Descendants => self.descendants(a),
+            Reach::Fleet => self
+                .members
+                .iter()
+                .copied()
+                .filter(|&id| self.in_fleet_reach(a, id))
+                .collect(),
+        }
+    }
+
+    /// Whether `id` is in what `a` reaches ([`Tree::reachable`]).
+    pub fn reaches(&self, a: u64, reach: Reach, id: u64) -> bool {
+        match reach {
+            Reach::Descendants => self.is_descendant(a, id),
+            Reach::Fleet => self.in_fleet_reach(a, id),
+        }
+    }
+
+    fn in_fleet_reach(&self, a: u64, id: u64) -> bool {
+        id != a && self.members.contains(&id) && !self.root_shells.contains(&id)
     }
 
     pub fn running_children(&self, a: u64) -> usize {
@@ -411,6 +456,69 @@ mod tests {
         assert_eq!(t.running_children(1), 2);
         assert_eq!(t.running_children(2), 0, "its child 3 has exited");
         assert_eq!(t.running(), 5);
+    }
+
+    /// `(id, labels)` rows, all running.
+    fn labelled_tree(rows: &[(u64, Labels)]) -> Tree {
+        Tree::new(
+            rows.iter().map(|(id, labels)| Member {
+                id: *id,
+                labels,
+                running: true,
+            }),
+            &HashMap::new(),
+        )
+    }
+
+    /// 1 a root shell, 2 a user-started agent, 3 a child of 2, 4 a child
+    /// of 3, 5 another root, 6 a shell an agent (2) spawned.
+    fn mixed_tree() -> Tree {
+        labelled_tree(&[
+            (1, labels(&[(KIND_LABEL, SHELL_KIND)])),
+            (2, Labels::new()),
+            (3, labels(&[(PARENT_LABEL, "2")])),
+            (4, labels(&[(PARENT_LABEL, "3")])),
+            (5, labels(&[("project", "x")])),
+            (6, labels(&[(KIND_LABEL, SHELL_KIND), (PARENT_LABEL, "2")])),
+        ])
+    }
+
+    #[test]
+    fn the_descendants_reach_is_d_of_a() {
+        let t = mixed_tree();
+        assert_eq!(Reach::default(), Reach::Descendants);
+        for a in 1..=6 {
+            assert_eq!(t.reachable(a, Reach::Descendants), t.descendants(a));
+            for id in 0..=7 {
+                assert_eq!(
+                    t.reaches(a, Reach::Descendants, id),
+                    t.is_descendant(a, id),
+                    "{a} -> {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_fleet_reach_is_every_agent_but_itself_and_root_shells() {
+        let t = mixed_tree();
+        // 3 (an overseer someone else spawned) reaches its ancestors,
+        // siblings' subtrees and unrelated roots, and the shell an agent
+        // spawned, but not itself nor the user's root shell.
+        assert_eq!(t.reachable(3, Reach::Fleet), HashSet::from([2, 4, 5, 6]));
+        assert!(t.reaches(3, Reach::Fleet, 2), "its parent");
+        assert!(t.reaches(3, Reach::Fleet, 5), "an unrelated root");
+        assert!(!t.reaches(3, Reach::Fleet, 3), "not itself");
+        assert!(!t.reaches(3, Reach::Fleet, 1), "not a root shell");
+        assert!(!t.reaches(3, Reach::Fleet, 99), "not an unknown id");
+        assert_eq!(t.reachable(5, Reach::Fleet), HashSet::from([2, 3, 4, 6]));
+    }
+
+    #[test]
+    fn the_fleet_reach_includes_exited_agents() {
+        let t = tree(&[(1, None, true), (2, None, false)], &[]);
+        assert_eq!(t.reachable(1, Reach::Fleet), HashSet::from([2]));
+        assert!(t.reaches(1, Reach::Fleet, 2));
     }
 
     #[test]
