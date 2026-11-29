@@ -18,6 +18,7 @@ pub mod git_worktree;
 pub mod host;
 pub mod manifest;
 pub mod params;
+pub mod projects;
 pub mod registry;
 
 pub use checked::{CancelFlag, Checked};
