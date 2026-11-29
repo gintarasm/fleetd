@@ -314,7 +314,7 @@ pub(crate) async fn refusal(scope: &Scope, a: u64, kind: &Option<request::Kind>)
         // folder it names (an agent has a shell that can read it anyway).
         Kind::ListRoles(_) => return None,
         // By name: as `ListRoles`. By agent: that agent's snapshot, so the
-        // agent must be in reach, or be a itself (reading only, ADR 0136).
+        // agent must be in reach, or be the caller itself (reading only, ADR 0136).
         Kind::ShowRole(r) => match r.target {
             Some(fleet_proto::show_role::Target::AgentId(id)) if id != a => vec![id],
             _ => return None,
