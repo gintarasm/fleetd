@@ -51,7 +51,10 @@ pub fn menu_state(app: &AppState) -> StatusMenuState {
 /// (a status-menu agent, a clicked notification).
 pub fn show_agent(agent_id: u64, cx: &mut App) {
     show_window(cx);
-    with_workspace(cx, |ws, window, cx| ws.show_agent(agent_id, window, cx));
+    // Its project first, when another is shown (projects spec §4).
+    with_workspace(cx, |ws, window, cx| {
+        ws.reveal_in_project(agent_id, window, cx)
+    });
 }
 
 /// "Show fleetd", and a Dock click with no window: brings the window

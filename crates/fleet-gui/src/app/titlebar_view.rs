@@ -35,6 +35,70 @@ pub struct BarData {
     pub active_tab: usize,
     /// The graph view is shown (its button is drawn pressed).
     pub graph: bool,
+    /// The project picker, while the daemon has projects.
+    pub project: Option<ProjectChip>,
+}
+
+/// The titlebar's project picker (projects spec §4): the project shown
+/// (or All), and what other projects hold for you.
+pub struct ProjectChip {
+    pub title: SharedString,
+    /// "rent-web • 1 needs you".
+    pub badge: Option<SharedString>,
+}
+
+/// The project picker, left of the tab strip: a click opens its menu.
+fn render_project(
+    data: &BarData,
+    theme: &Theme,
+    cx: &mut Context<Workspace>,
+) -> Option<Stateful<Div>> {
+    let chip = data.project.as_ref()?;
+    let tooltip_theme = *theme;
+    let badge = chip.badge.clone().map(|b| {
+        div()
+            .debug_selector(|| "project-badge".to_owned())
+            .flex_none()
+            .px(px(space::XS))
+            .rounded(px(radius::SM))
+            .bg(theme.accent)
+            .text_color(theme.window)
+            .type_style(text::CAPTION)
+            .child(b)
+    });
+    Some(
+        div()
+            .id("project-picker")
+            .debug_selector(|| "project-picker".to_owned())
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(space::XS))
+            .max_w(px(chrome::SIDEBAR_WIDTH))
+            .h(px(chrome::BAR_HEIGHT - space::LG))
+            .px(px(space::SM))
+            .rounded(px(radius::SM))
+            .type_style(text::CALLOUT)
+            .text_color(theme.text)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover))
+            .active(|s| s.bg(theme.pressed))
+            // Not a drag: the click opens the menu.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(move |_, cx| {
+                let theme = tooltip_theme;
+                cx.new(|_| Tooltip {
+                    text: "Switch project (⌘⌥P)".into(),
+                    theme,
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.open_project_menu(window, cx)))
+            .child(div().min_w_0().truncate().child(chip.title.clone()))
+            .child(div().flex_none().text_color(theme.secondary).child("▾"))
+            .children(badge),
+    )
 }
 
 /// The Clear exited button's tooltip; `None` while it is disabled.
@@ -315,6 +379,7 @@ pub fn render_bar(
         .on_mouse_down(MouseButton::Left, drag_window)
         .child(div().flex_none().w(px(lights)))
         .child(target)
+        .children(render_project(data, theme, cx))
         .child(render_tabs(data, theme, cx).unwrap_or_else(|| div().flex_1()))
         .children(update)
         .child(graph)

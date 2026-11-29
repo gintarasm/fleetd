@@ -197,15 +197,18 @@ pub enum Section {
     Agents,
     /// The roles the daemon lists, read-only (ADR 0135).
     Roles,
+    /// The daemon's projects, with New / Edit / Delete (projects spec §4).
+    Projects,
     Keys,
 }
 
 impl Section {
-    pub const ALL: [Section; 5] = [
+    pub const ALL: [Section; 6] = [
         Section::Appearance,
         Section::Behaviour,
         Section::Agents,
         Section::Roles,
+        Section::Projects,
         Section::Keys,
     ];
 
@@ -215,6 +218,7 @@ impl Section {
             Section::Behaviour => "Behaviour",
             Section::Agents => "Agents",
             Section::Roles => "Roles",
+            Section::Projects => "Projects",
             Section::Keys => "Keys",
         }
     }

@@ -45,6 +45,7 @@ mod output;
 mod palette;
 mod panes;
 mod peek;
+mod projects;
 mod remove_exited;
 mod restart;
 mod roles;
@@ -123,6 +124,12 @@ struct Fake {
     snapshot: Mutex<Option<fleet_proto::RoleSnapshot>>,
     /// What the next `SaveRole`s answer (empty: Ok).
     save_results: Mutex<Vec<Result<(), String>>>,
+    /// The workflow actions `ListActions` answers (empty: an old daemon).
+    actions: Mutex<Vec<fleet_proto::ActionSpec>>,
+    /// What `RunAction` answers, by action name (unset: an error).
+    action_answers: Mutex<HashMap<String, fleet_proto::ActionResult>>,
+    /// The actions run, in order.
+    runs: Mutex<Vec<fleet_proto::RunAction>>,
 }
 impl Fake {
     fn calls(&self) -> Vec<Call> {
@@ -315,6 +322,21 @@ impl SessionApi for Fake {
         self.calls.lock().unwrap().push(Call::Send(agent_id, data));
     }
 
+    fn list_actions(&self) -> crate::app::app_state::ActionsJob {
+        let specs = self.actions.lock().unwrap().clone();
+        Box::new(move || {
+            if specs.is_empty() {
+                Err("empty request".into())
+            } else {
+                Ok(crate::core::worktree::Actions::Listed(specs))
+            }
+        })
+    }
+    fn run_action(&self, call: fleet_proto::RunAction) -> crate::app::app_state::ActionJob {
+        let answer = self.action_answers.lock().unwrap().get(&call.name).cloned();
+        self.runs.lock().unwrap().push(call.clone());
+        Box::new(move || answer.ok_or_else(|| format!("no action {}", call.name)))
+    }
     fn replaced(&self) -> HashMap<u64, u64> {
         self.replaced.lock().unwrap().clone()
     }

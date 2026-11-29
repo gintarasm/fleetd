@@ -288,7 +288,10 @@ impl Workspace {
             Ok((Some(Outcome::Spawned(s)), _)) => {
                 self.close_action_sheet(window, cx);
                 if let Some(agent) = &s.agent {
-                    self.show_agent(agent.id, window, cx);
+                    // The user's spawn: stamped with its project (ADR 0140).
+                    let id = agent.id;
+                    self.app.update(cx, |a, _| a.stamp_later(id));
+                    self.show_agent(id, window, cx);
                 }
                 if !s.message.is_empty() {
                     self.app.update(cx, |a, cx| a.show_notice(s.message, cx));
@@ -368,7 +371,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let app = self.app.read(cx);
-        let repo = app.expand_dir(&req.cwd);
+        // Its real path on this Mac (projects' folders are, ADR 0140).
+        let repo = app.spawn_dir(&app.expand_dir(&req.cwd));
         let mut labels = req.labels.clone();
         let name = labels.remove(NAME_LABEL);
         let mut argv = vec![req.program.clone()];
@@ -1078,7 +1082,12 @@ mod tests {
             param(&call, "base"),
             Some(Value::String("origin/dev".into()))
         );
-        assert_eq!(param(&call, "repo"), Some(Value::String(dir.clone())));
+        // Its real path (ADR 0140): `/private/var/…` on macOS.
+        let real = std::fs::canonicalize(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(param(&call, "repo"), Some(Value::String(real.clone())));
         assert_eq!(param(&call, "name"), Some(Value::String("Fix It".into())));
         assert_eq!(
             param(&call, "command"),

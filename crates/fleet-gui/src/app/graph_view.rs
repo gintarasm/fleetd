@@ -182,7 +182,8 @@ impl GraphView {
     /// Lays out again if the tree, collapse or filter result changed.
     fn refresh_layout(&mut self, cx: &App) {
         let app = self.app.read(cx);
-        let rows = app.agents.clone();
+        // A project's view shows its trees only (projects spec §4).
+        let rows = app.shown_agents().to_vec();
         let local = *app.target() == Target::Local;
         let home = app.home.clone();
         let machine = machine_title(app.target());
@@ -194,8 +195,15 @@ impl GraphView {
         };
         let mut projects = HashMap::with_capacity(rows.len());
         for r in &rows {
-            let root = self.git_root(&r.info.cwd, local);
-            let title = project_title(&r.info, &home, &|_| root.clone());
+            // A named project's box first (`project_of`), else ADR 0073's
+            // label, git root or folder.
+            let title = match app.membership().project_of(r.info.id) {
+                Some(p) => p.to_owned(),
+                None => {
+                    let root = self.git_root(&r.info.cwd, local);
+                    project_title(&r.info, &home, &|_| root.clone())
+                }
+            };
             projects.insert(r.info.id, title);
         }
         let query = self.filter.read(cx).text().to_owned();

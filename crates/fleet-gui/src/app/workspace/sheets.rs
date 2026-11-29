@@ -212,13 +212,19 @@ impl Workspace {
             _ => self.drop_modal(cx),
         }
         let app = self.app.read(cx);
-        // Settings › Agents: a default folder beats the recent one (a
-        // default: a role's own folder still replaces it).
-        if prefill.dir.is_none()
-            && prefill.lookup_dir.is_none()
-            && !app.config.default_dir.is_empty()
-        {
-            prefill.lookup_dir = Some(app.config.default_dir.clone());
+        // In a project its default folder comes first (projects spec §4);
+        // else Settings › Agents' default folder beats the recent one (a
+        // default: a role's own folder still replaces either).
+        let project_dir = app
+            .current_project()
+            .and_then(|p| p.start_folder())
+            .map(str::to_owned);
+        if prefill.dir.is_none() && prefill.lookup_dir.is_none() {
+            if let Some(dir) = project_dir {
+                prefill.lookup_dir = Some(dir);
+            } else if !app.config.default_dir.is_empty() {
+                prefill.lookup_dir = Some(app.config.default_dir.clone());
+            }
         }
         let dirs = app.dir_choices();
         let folder = prefill

@@ -16,6 +16,7 @@ mod graph;
 mod menus;
 mod palette;
 mod panes;
+mod projects;
 mod render;
 mod sheets;
 mod sidebar;
@@ -257,6 +258,8 @@ pub struct Workspace {
     modal: Option<Modal>,
     /// The sidebar rows picked with ⌘-click and ⇧-click (ADR 0083).
     row_selection: RowSelection,
+    /// The first frame was drawn (projects are fetched after it).
+    painted: bool,
     /// The palette's recent picks, most recent first.
     palette_recents: Recents,
     /// The split chooser of each pane a split opened that is still empty,
@@ -419,6 +422,7 @@ impl Workspace {
             _ticker: ticker,
             modal: None,
             row_selection: RowSelection::default(),
+            painted: false,
             palette_recents: Recents::default(),
             choosers: HashMap::new(),
             choosers_drawn: false,

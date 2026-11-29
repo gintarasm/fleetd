@@ -9,7 +9,7 @@ use crate::app::palette::{command_action, command_shortcut};
 use crate::app::picker_view::{PickerEvent, PickerView};
 use crate::app::search_all_view::{SearchAllEvent, SearchAllView};
 use crate::core::broadcast::sendable;
-use crate::core::palette::{Entry, PaletteState, palette_items};
+use crate::core::palette::{Entry, PaletteState, palette_items, project_items};
 use crate::core::roles::{ChooserStart, Prefill, RolePrefill, chooser_start};
 use crate::core::spawn::SpawnRequest;
 use crate::core::switcher::{start_row, switcher_items};
@@ -88,6 +88,10 @@ impl Workspace {
             &app.home,
         );
         rows.extend(self.palette_changes(cx));
+        let app = self.app.read(cx);
+        if app.has_projects() {
+            rows.extend(project_items(app.projects(), app.badges(), app.project()));
+        }
         rows.into_iter().unzip()
     }
 
@@ -126,6 +130,7 @@ impl Workspace {
             can_show_changes: agent.is_some_and(|id| self.offers_changes(id, cx)),
             can_archive: agent.is_some_and(|id| self.offers_archive(id, cx)),
             has_actions: !app.actions().all().is_empty(),
+            has_projects: app.has_projects(),
         }
     }
 
@@ -141,7 +146,8 @@ impl Workspace {
             app.next_needing_you(current)
         };
         match target {
-            Some(id) => self.show_agent(id, window, cx),
+            // In its project, when another is shown (projects spec §4).
+            Some(id) => self.reveal_in_project(id, window, cx),
             None => self.app.update(cx, |a, cx| {
                 a.show_notice("No agent needs you".to_owned(), cx)
             }),
@@ -213,7 +219,7 @@ impl Workspace {
 
     /// A palette pick: an action is performed, an agent shown in the
     /// focused pane, a folder gets the default command.
-    fn palette_event(
+    pub(super) fn palette_event(
         &mut self,
         _palette: &Entity<PickerView>,
         event: &PickerEvent,
@@ -236,6 +242,7 @@ impl Workspace {
             Entry::Command(c) => window.dispatch_action(command_action(c), cx),
             Entry::Agent(id) => self.show_agent(id, window, cx),
             Entry::Changes(id) => self.show_changes(id, window, cx),
+            Entry::Project(view) => self.switch_project(view, window, cx),
             Entry::Folder(dir) => self.spawn_default_in(dir, window, cx),
             Entry::Role(name) => {
                 // The sheet opens on the folder the palette's list came

@@ -117,7 +117,7 @@ const TEXT_SETTINGS: [TextSetting; 3] = [
 ];
 
 pub struct SettingsWindow {
-    app: Entity<AppState>,
+    pub(crate) app: Entity<AppState>,
     focus: FocusHandle,
     pub(crate) section: Section,
     pub(crate) font_family: Entity<TextField>,
@@ -131,6 +131,8 @@ pub struct SettingsWindow {
     pub(crate) roles_dirs: Vec<String>,
     /// Why the last change was not applied.
     pub(crate) error: Option<String>,
+    /// Settings › Projects' open form, its fields, and what it says.
+    pub(crate) projects: super::settings_projects::ProjectsPane,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -186,6 +188,7 @@ impl SettingsWindow {
             roles_dir,
             roles_dirs,
             error: None,
+            projects: Default::default(),
             _subscriptions: subs,
         }
     }
@@ -226,6 +229,10 @@ impl SettingsWindow {
         if section == Section::Roles {
             let dir = self.roles_dir.clone();
             self.app.update(cx, |a, cx| a.fetch_roles(&dir, cx));
+        }
+        // And Projects lists the projects again.
+        if section == Section::Projects {
+            self.app.update(cx, |a, cx| a.fetch_projects(cx));
         }
         cx.notify();
     }
@@ -308,6 +315,12 @@ impl SettingsWindow {
             return;
         }
         if ev.keystroke.key != "enter" {
+            return;
+        }
+        // Return in Settings › Projects' form saves it.
+        if self.project_field_focused(window, cx) {
+            self.save_project(cx);
+            cx.stop_propagation();
             return;
         }
         let focused = TEXT_SETTINGS
@@ -897,6 +910,7 @@ impl Render for SettingsWindow {
             Section::Behaviour => self.behaviour(&theme, cx),
             Section::Agents => self.agents(&theme, cx),
             Section::Roles => self.roles(&theme, cx),
+            Section::Projects => self.projects_section(&theme, cx),
             Section::Keys => self.keys(&theme),
         };
         let tabs = self.tabs(&theme, cx);
@@ -932,7 +946,7 @@ fn opaque(c: Hsla) -> Hsla {
     Hsla { a: 1.0, ..c }
 }
 
-fn section_body() -> Div {
+pub(crate) fn section_body() -> Div {
     div().flex().flex_col().gap(px(space::MD))
 }
 
@@ -1041,7 +1055,7 @@ fn switch(id: &'static str, on: bool, theme: &Theme) -> Stateful<Div> {
 }
 
 /// A dimmed line in a list.
-fn dim_line(text_: &'static str, theme: &Theme) -> Div {
+pub(crate) fn dim_line(text_: &'static str, theme: &Theme) -> Div {
     div()
         .px(px(space::SM))
         .py(px(space::XXS))

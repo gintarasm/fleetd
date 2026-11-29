@@ -83,7 +83,7 @@ impl Workspace {
     ) {
         let app = self.app.read(cx);
         let dir = app.start_dir(origin);
-        let agents = off_screen_agents(&app.agents, &app.on_screen(), &app.home);
+        let agents = off_screen_agents(app.shown_agents(), &app.on_screen(), &app.home);
         let rows = self.chooser_rows(&dir, agents.len(), cx);
         let chooser = cx.new(|cx| SplitChooserView::new(rows, agents, cx));
         let sub = cx.subscribe_in(&chooser, window, move |this, _, event, window, cx| {
