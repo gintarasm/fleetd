@@ -414,7 +414,7 @@ Each workstream is one agent in its own worktree (`fleet wt new` from the overse
 
 ## Open questions for the user
 
-These are in the PR body too. The defaults above are this spec's proposals. Items 1–3 are 0130's open items.
+**Answered 2026-11-29:** the user accepted the recommended answer to every question below (recorded in [0131](../../decisions/0131-m4b-roles.md)). Items 1–3 are 0130's open items.
 
 1. **codex and omp flags** (0130). **Recommended:** codex `-c developer_instructions="<text>"` (added as a separate developer message, keeping codex's own instructions; `model_instructions_file` would *replace* them), and omp `--append-system-prompt "<text>"`. Both were verified in their sources on `main`, because neither program is installed on this Mac. Workstream B confirms both with installed binaries before merging and records the versions in 0133. Should B instead pin them in a config table (`[roles.programs.codex] instructions_flag = …`) so a CLI change needs no fleetd release?
 2. **`manages = "fleet"` and other nodes before M6** (0130). **Recommended:** no. "Fleet" means the agent's own daemon until M6 designs cross-node scope with the controller. Nothing in M4b can reach another node anyway.

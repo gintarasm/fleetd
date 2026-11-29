@@ -1,6 +1,6 @@
 # 0131 — M4b "Roles": role files, `fleet spawn --role`, `fleet.role` and the fleet scope
 
-**Status:** proposed · 2026-11-29. This is the overseer's design for M4b, which implements [0130](0130-roles-v1.md). The detailed design and the work breakdown are in [the M4b spec](../superpowers/specs/2026-11-29-m4b-roles-design.md). The open questions at the end of the spec go to the user, and their answers will be recorded here.
+**Status:** accepted · 2026-11-29. This is the overseer's design for M4b, which implements [0130](0130-roles-v1.md). The detailed design and the work breakdown are in [the M4b spec](../superpowers/specs/2026-11-29-m4b-roles-design.md). The user accepted every recommended answer to the spec's open questions (below).
 
 **Implements:** [0130](0130-roles-v1.md) §1–§4 and §5's read-only list and Save as role. It does not re-decide them.
 
@@ -17,6 +17,20 @@
 - **Scope:** `fleet_node::scope::Reach { Descendants, Fleet }` is read once at the handshake from the caller's snapshot. Every D(a) check becomes `Tree::reaches`, and the spec lists each call site. `Fleet` excludes the agent itself and the user's root shells. `SetLabels` stays refused for every agent.
 - **GUI:** roles replace presets in the New agent sheet, the split chooser (a role with vars opens the sheet) and the palette (entries by role name). Settings › Roles lists roles read-only with load errors. Save as role… writes a user role through `SaveRole`. An agent's role shows as a chip.
 - **Perf:** no new hot path and no new benchmark proposed. The GUI fetches roles on first use, never at launch.
+
+## The user's answers (2026-11-29)
+
+The user accepted the spec's recommended answer to all nine open questions:
+
+1. Instructions flags are built in (codex `-c developer_instructions=…`, omp `--append-system-prompt`), not a config table; B confirms them with installed binaries and records the versions in 0133.
+2. `manages = "fleet"` means the agent's own daemon until M6.
+3. In the split chooser, a role with vars is `Title…` and opens the New agent sheet; a role without vars starts at once.
+4. A name in a user role's `spawnable_by` matches only agents whose role came from the user's side (user file, preset, built-in); a name in a project role's list matches any source.
+5. Built-in and preset spawns get `fleet.role`.
+6. Over ssh the GUI shows the remote daemon's roles; local presets are only the fallback for an old daemon.
+7. A narrow `SaveRole` (user only, user roles only, create or replace) comes forward to M4b.
+8. Restart falls back to the snapshot, with a note in `Restarted.note`, when the role is deleted, fails to load, or needs a var the snapshot lacks.
+9. No new benchmark.
 
 ## Consequences
 
