@@ -87,6 +87,13 @@ message Request {
     // progress events and cancel).
     ListActions list_actions = 95;
     RunAction run_action = 96;
+    // Roles (ADR 0130, 0131; M4b spec §2): 115-124. 119 is M4c's
+    // DeleteRole; 120-124 are spare.
+    ListRoles list_roles = 115;
+    ShowRole show_role = 116;
+    // The user only, and user roles only.
+    SaveRole save_role = 117;
+    SpawnRole spawn_role = 118;
   }
 }
 
@@ -121,6 +128,10 @@ message Response {
     // Workflows (ADR 0092): 95-104.
     ActionList action_list = 95;
     ActionResult action_result = 96;
+    // Roles (ADR 0131): 115-124. SaveRole is answered with `ack`, SpawnRole
+    // with `spawned` (or `spawned_attached` with `attach`).
+    RoleList role_list = 115;
+    RoleDetail role_detail = 116;
   }
 }
 
@@ -180,7 +191,10 @@ message AgentList { repeated AgentInfo agents = 1; map<uint64, uint64> replaced 
 // `rows` and `attach` mean what they mean in SpawnAgent.
 message RestartAgent { uint64 agent_id = 1; uint32 cols = 2; uint32 rows = 3; bool attach = 4; }
 // `attached` is set when `attach` was.
-message Restarted { uint64 old_id = 1; AgentInfo agent = 2; optional AttachOk attached = 3; }
+// `note` (M4b): why a role agent was restarted from its snapshot instead of
+// its role's current definition (`role "coder" not found; ...`); empty
+// otherwise.
+message Restarted { uint64 old_id = 1; AgentInfo agent = 2; optional AttachOk attached = 3; string note = 4; }
 
 // Forget exited or lost agents: their list entries, final screens,
 // history and scrollback rings are deleted. `exited_only` = every exited or
@@ -596,6 +610,9 @@ message PendingSpawn {
   int64 asked_unix_ms = 7;
   // Refused as not approved at this time unless decided first.
   int64 expires_unix_ms = 8;
+  // The role being spawned (M4b), for "wants to start a coder"; empty for a
+  // plain spawn.
+  string role = 9;
 }
 message ListPendingSpawns {}
 message PendingSpawns { repeated PendingSpawn pending = 1; }
@@ -789,4 +806,147 @@ message TableRow {
 message TextView {
   string title = 1;
   string text = 2;
+}
+
+// Roles (ADR 0130, 0131, 0132; the M4b spec §1-§2). A role is a TOML file
+// in `<state_dir>/roles/` (user) or `<checkout>/.fleet/roles/` (project), a
+// `[[gui.presets]]` entry, or a built-in program default. The daemon reads
+// them on demand and resolves names: user > preset > built-in > project.
+
+enum RoleSource {
+  ROLE_SOURCE_UNSPECIFIED = 0;
+  ROLE_USER = 1;
+  ROLE_PROJECT = 2;
+  ROLE_BUILTIN = 3;
+  ROLE_PRESET = 4;
+}
+
+enum RoleManages {
+  // The M3 scope: the agent's descendants.
+  ROLE_MANAGES_DESCENDANTS = 0;
+  // Every agent on the daemon (an overseer); user roles only, with
+  // `spawnable_by = ["user"]`.
+  ROLE_MANAGES_FLEET = 1;
+}
+
+// A role as written (0130 §1), never resolved: no var substituted, `~` not
+// expanded.
+message RoleSpec {
+  string name = 1;
+  // The display name: a preset's or built-in's; the name for files.
+  string title = 2;
+  string description = 3;
+  repeated string program = 4;
+  // `instructions` as written, relative to the role file's folder; empty
+  // for inline `instructions_text` or none.
+  string instructions_file = 5;
+  // Either `instructions` or `instructions_text` is set.
+  bool has_instructions = 6;
+  string cwd = 7;
+  bool worktree = 8;
+  map<string, string> labels = 9;
+  map<string, string> env = 10;
+  // `name`: the agent-name pattern, with `{var}`s and `{n}`.
+  string name_pattern = 11;
+  repeated string vars = 12;
+  // ["any"] when "any".
+  repeated string spawnable_by = 13;
+  RoleManages manages = 14;
+}
+
+message RoleInfo {
+  // Partial when `error` is set: the fields that could be read.
+  RoleSpec spec = 1;
+  RoleSource source = 2;
+  // The role file; empty for built-ins and presets.
+  string path = 3;
+  // A load error: the role cannot be spawned.
+  string error = 4;
+  // Set when a role of a higher source has the same name: this one cannot
+  // be spawned either.
+  RoleSource shadowed_by = 5;
+}
+
+// Every role the daemon sees from `from_dir` (absolute; empty: no project
+// roles).
+message ListRoles { string from_dir = 1; }
+message RoleList {
+  // By source, then name.
+  repeated RoleInfo roles = 1;
+  // The checkout project roles were read from; empty when none.
+  string checkout = 2;
+  // `[gui] presets` is set in config.toml (it turns the built-ins off).
+  bool presets_in_use = 3;
+  // Problems not tied to one role: config.toml unreadable, a roles folder
+  // with too many entries (skipped).
+  repeated string errors = 4;
+}
+
+// A role by name, as resolved from `from_dir`; or the role an agent was
+// spawned with (`agent_id`, which must be in the caller's reach).
+message ShowRole {
+  oneof target {
+    string name = 1;
+    uint64 agent_id = 2;
+  }
+  string from_dir = 3;
+}
+message RoleDetail {
+  // By name: the current definition.
+  RoleInfo role = 1;
+  // By name: the instructions text, unsubstituted.
+  string instructions = 2;
+  // By agent: what it was spawned with.
+  RoleSnapshot snapshot = 3;
+  // By agent: the current definition differs from the snapshot.
+  bool changed_since = 4;
+}
+
+// What an agent was spawned with, stored per agent (`agent_roles`, schema
+// 14) and shown by `ShowRole { agent_id }`.
+message RoleSnapshot {
+  RoleInfo role = 1;
+  // Substituted, as passed to the program.
+  string instructions = 2;
+  map<string, string> vars = 3;
+  // The task prompt given at spawn.
+  string prompt = 4;
+  map<string, string> extra_labels = 5;
+  string explicit_cwd = 6;
+  int64 spawned_unix_ms = 7;
+}
+
+// Writes a user role (`<state_dir>/roles/<spec.name>.toml`, and
+// `<name>.md` when `instructions` is not empty), checked as the loader
+// checks it before anything is written. `replace`: overwrite an existing
+// role (its comments are lost). Answered with `Ack`.
+message SaveRole {
+  RoleSpec spec = 1;
+  string instructions = 2;
+  bool replace = 3;
+}
+
+// Spawns a role (the M4b spec §3).
+message SpawnRole {
+  string role = 1;
+  map<string, string> vars = 2;
+  // An explicit cwd; empty: the role's cwd, else `from_dir`.
+  string cwd = 3;
+  // The client's cwd: where project roles are looked up (unless `cwd` is
+  // set), and the fallback cwd.
+  string from_dir = 4;
+  // Empty: the role's name pattern, else a generated name.
+  string name = 5;
+  // Extra labels, on top of the role's (a request label wins).
+  map<string, string> labels = 6;
+  // The task prompt, after the instructions.
+  string prompt = 7;
+  uint32 cols = 8;
+  uint32 rows = 9;
+  bool attach = 10;
+  AgentPriority priority = 11;
+  // OR-ed with the role's `worktree`.
+  bool new_worktree = 12;
+  string worktree_base = 13;
+  string worktree_branch = 14;
 }

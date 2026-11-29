@@ -310,6 +310,20 @@ pub(crate) async fn refusal(scope: &Scope, a: u64, kind: &Option<request::Kind>)
         Kind::ListActions(_) | Kind::RunAction(_) => return None,
         // Named agents must be in a's reach; none means all of it.
         Kind::Wait(r) => r.agent_ids.clone(),
+        // Roles (M4b): any caller may read them; the project's from any
+        // folder it names (an agent has a shell that can read it anyway).
+        Kind::ListRoles(_) => return None,
+        // By name: as `ListRoles`. By agent: the agent's own snapshot, so
+        // the agent must be in reach.
+        Kind::ShowRole(r) => match r.target {
+            Some(fleet_proto::show_role::Target::AgentId(id)) => vec![id],
+            _ => return None,
+        },
+        // Agents are not meant to edit roles (0130 §1; ADR 0131).
+        Kind::SaveRole(_) => return Some(forbidden("agents cannot write roles")),
+        // The handler checks the role's `spawnable_by` against the caller
+        // and then spawns as `Spawn` does (narrowing, quotas, approval).
+        Kind::SpawnRole(_) => return None,
     };
     for id in targets {
         if !scope.sees(id).await {

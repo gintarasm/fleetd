@@ -1833,6 +1833,7 @@ mod tests {
                     old_id: 5,
                     agent: Some(info(6)),
                     attached: None,
+                    note: String::new(),
                 },
             ))),
         })]);

@@ -10,6 +10,7 @@ pub mod node;
 pub mod primitives;
 pub mod priority;
 pub mod pty;
+pub mod roles;
 pub mod scope;
 pub mod scrollback;
 pub mod search;

@@ -51,6 +51,7 @@ use crate::wait;
 
 pub(crate) mod action;
 pub(crate) mod lease;
+pub(crate) mod role;
 
 /// Concurrent connections served; more are rejected.
 const MAX_CONNECTIONS: usize = 64;
@@ -123,6 +124,8 @@ struct Shared {
     settle: Mutex<()>,
     /// Workflows (ADR 0092): the registry, built on first use.
     actions: action::Actions,
+    /// The state folder (`config.toml`'s): user roles are in its `roles/`.
+    state_dir: PathBuf,
 }
 
 fn restarting() -> response::Kind {
@@ -200,6 +203,7 @@ impl Server {
                 in_flight: AtomicUsize::new(0),
                 settled: Condvar::new(),
                 settle: Mutex::new(()),
+                state_dir: config.parent().map(PathBuf::from).unwrap_or_default(),
                 actions: action::Actions::new(config),
             }),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
@@ -796,6 +800,18 @@ impl Connection {
                 Ok(()) => return true,
                 Err(message) => error(message),
             },
+            // Roles (M4b): boxed, kept out of every request's future.
+            Some(request::Kind::ListRoles(r)) => {
+                Box::pin(role::list(&self.node, &self.shared.state_dir, r)).await
+            }
+            Some(request::Kind::ShowRole(r)) => {
+                Box::pin(role::show(&self.node, &self.shared.state_dir, *r)).await
+            }
+            Some(request::Kind::SaveRole(r)) => {
+                Box::pin(role::save(&self.shared.state_dir, *r)).await
+            }
+            // Workstream B (the M4b spec §3).
+            Some(request::Kind::SpawnRole(_)) => error("this fleetd cannot spawn roles yet".into()),
         };
         self.respond(req.id, kind).await
     }
@@ -1112,6 +1128,7 @@ impl Connection {
             old_id,
             agent: Some(info),
             attached: ok,
+            note: String::new(),
         }));
         if !self.respond(id, reply).await {
             return false;

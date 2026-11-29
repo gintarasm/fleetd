@@ -1982,6 +1982,7 @@ name = "fleet-node"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "fleet-client",
  "fleet-node",
  "fleet-proto",
  "fleet-term",
@@ -1993,6 +1994,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "toml 1.2.1+spec-1.1.0",
  "tracing",
 ]
 

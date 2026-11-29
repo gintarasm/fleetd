@@ -35,6 +35,12 @@ fn main() {
         .boxed(".fleet.v1.Request.kind.exec")
         .boxed(".fleet.v1.Response.kind.exec_result")
         .boxed(".fleet.v1.Response.kind.file_data")
+        // Roles (M4b).
+        .boxed(".fleet.v1.Request.kind.show_role")
+        .boxed(".fleet.v1.Request.kind.save_role")
+        .boxed(".fleet.v1.Request.kind.spawn_role")
+        .boxed(".fleet.v1.Response.kind.role_list")
+        .boxed(".fleet.v1.Response.kind.role_detail")
         .compile_fds(fds)
         .expect("generate prost types");
     println!("cargo:rerun-if-changed=proto/fleet.proto");
