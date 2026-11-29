@@ -426,14 +426,18 @@ enum Broadcast {
   // The caller's running children (the user's: running root agents).
   BROADCAST_CHILDREN = 1;
   // The caller's running descendants (the user's: every running agent).
+  // Also for a `manages = "fleet"` agent (ADR 0134): a broadcast never
+  // leaves the caller's subtree.
   BROADCAST_DESCENDANTS = 2;
 }
 
 // `fleet message`: `body` (1 to 4096 bytes) to the agents in `agent_ids`,
 // the user (`to_user`), the caller's parent (`to_parent`), and with
 // `broadcast` every running agent it names whose labels contain every
-// `selector` pair. An agent may write to its descendants, its parent and
-// the user. Answered by `MessagesSent`.
+// `selector` pair (a selector only narrows the broadcast). An agent may
+// write to the agents it reaches (its descendants; every agent but itself
+// and the user's root shells for `manages = "fleet"`, ADR 0134), its parent
+// and the user. Answered by `MessagesSent`.
 message SendMessage {
   string body = 1;
   repeated uint64 agent_ids = 2;
@@ -549,8 +553,10 @@ enum WaitState {
   WAIT_STATE_MESSAGE = 6;
 }
 
-// `fleet wait`: a long poll until one of `agent_ids` (empty: every
-// descendant of the caller; every agent for the user) is in one of
+// `fleet wait`: a long poll until one of `agent_ids` (empty: every agent
+// the caller reaches, its descendants or for `manages = "fleet"` every
+// agent but itself and the user's root shells, ADR 0134; every agent for
+// the user) is in one of
 // `states` (empty: all of them), or `timeout_ms` passes (0: check once).
 // Named agents match on their current state; without names only news
 // matches (a change from now on, or an unread report in the caller's

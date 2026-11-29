@@ -29,7 +29,8 @@ pub struct MessageArgs {
     #[arg(long)]
     pub descendants: bool,
     /// Only to agents with this label k=v (repeatable; implies
-    /// --descendants unless --children is given)
+    /// --descendants unless --children is given; it only narrows, never
+    /// past your descendants)
     #[arg(long = "label", value_name = "K=V")]
     pub labels: Vec<String>,
     /// Print the recipients as JSON
@@ -72,8 +73,9 @@ impl From<StateArg> for WaitState {
 
 #[derive(Args, Debug)]
 pub struct WaitArgs {
-    /// Agents to wait for, by id or name (default: all your descendants,
-    /// news only)
+    /// Agents to wait for, by id or name (default: every agent in your
+    /// scope, your descendants or with manages = "fleet" the fleet; news
+    /// only)
     pub agents: Vec<String>,
     /// States to wait for, comma-separated (default: all)
     #[arg(long, value_enum, value_delimiter = ',')]

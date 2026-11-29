@@ -22,6 +22,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 
 [dev-dependencies]
 fleet-client = { path = "../fleet-client" }
+fleet-node = { path = "../fleet-node", features = ["test-hooks"] }
 libc = "0.2.191"
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 tempfile = "3.27.0"

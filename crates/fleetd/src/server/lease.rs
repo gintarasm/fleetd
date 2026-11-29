@@ -46,7 +46,7 @@ fn invalid(a: &AcquireLease, caller: Caller) -> Option<String> {
 }
 
 /// `info` as the connection may see it: an agent sees which agent holds a
-/// lease only when that is itself or one of its descendants.
+/// lease only when that is itself or an agent it reaches (ADR 0134).
 async fn view(scope: &Scope, caller: Caller, info: Info) -> LeaseInfo {
     let (holder, hidden) = match (info.holder, caller) {
         (None, _) => (None, false),
@@ -226,5 +226,54 @@ async fn sweep(node: &Arc<Node>) {
     .await;
     if let Err(e) = swept {
         warn!(error = %e, "sweeping the leases of ended agents failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleet_node::scope::Reach;
+    use fleet_proto::SpawnAgent;
+
+    fn info(holder: u64) -> Info {
+        Info {
+            name: "perf-wall".into(),
+            held: true,
+            holder: Some(holder),
+            acquired_ms: 0,
+            expires_ms: None,
+            bound: false,
+            waiters: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fleet_agent_sees_every_holder_but_the_users_shells() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::open(dir.path()).unwrap());
+        let sleeper = |labels: &[(&str, &str)]| SpawnAgent {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec sleep 600".into()],
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+            ..Default::default()
+        };
+        let o = node.spawn(sleeper(&[])).unwrap().id;
+        node.set_reach_for_test(o, Reach::Fleet);
+        let theirs = node.spawn(sleeper(&[])).unwrap().id;
+        let shell = node.spawn(sleeper(&[("kind", "shell")])).unwrap().id;
+        let plain = node.spawn(sleeper(&[])).unwrap().id;
+        let fleet = Scope::new(&node, Caller::Agent(o), Reach::Fleet);
+        let l = view(&fleet, Caller::Agent(o), info(theirs)).await;
+        assert_eq!((l.holder, l.holder_hidden), (Some(theirs), false));
+        let l = view(&fleet, Caller::Agent(o), info(shell)).await;
+        assert_eq!((l.holder, l.holder_hidden), (None, true));
+        // A Descendants agent still sees only its subtree's holders.
+        let narrow = Scope::new(&node, Caller::Agent(plain), Reach::Descendants);
+        let l = view(&narrow, Caller::Agent(plain), info(theirs)).await;
+        assert_eq!((l.holder, l.holder_hidden), (None, true));
+        node.shutdown();
     }
 }

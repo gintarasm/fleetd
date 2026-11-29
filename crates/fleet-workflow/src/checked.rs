@@ -160,6 +160,13 @@ impl Host for Checked<'_> {
         }
     }
 
+    fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
+        match self.admit(false, Ok(())) {
+            Ok(()) => self.inner.running_agents(),
+            Err(e) => refused(e),
+        }
+    }
+
     fn set_labels(
         &self,
         agent: u64,

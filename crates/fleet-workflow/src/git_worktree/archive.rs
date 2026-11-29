@@ -96,13 +96,35 @@ pub async fn inspect(git: &Git<'_>, wt: &str, base: &str) -> HostResult<State> {
 }
 
 /// Why `wt` may not go even with `force`: agents running inside it.
-fn running_inside(agents: &[AgentInfo], wt: &str) -> Option<String> {
-    let names: Vec<_> = agents_in(agents, wt)
+/// `everyone` is every running agent on the node (the user's root shells
+/// included, whatever the caller's scope); only those the caller can list
+/// (`visible`) are named.
+fn running_inside(visible: &[AgentInfo], everyone: &[AgentInfo], wt: &str) -> Option<String> {
+    let inside: Vec<_> = agents_in(everyone, wt)
         .into_iter()
         .filter(|a| running(a))
-        .map(agent_name)
         .collect();
-    (!names.is_empty()).then(|| format!("{} running inside {wt}: kill it first", names.join(", ")))
+    if inside.is_empty() {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut unseen = 0;
+    for a in inside {
+        match visible.iter().find(|v| v.id == a.id) {
+            Some(v) => names.push(agent_name(v)),
+            None => unseen += 1,
+        }
+    }
+    if unseen > 0 {
+        names.push(match unseen {
+            1 => "an agent or terminal outside your scope".into(),
+            n => format!("{n} agents or terminals outside your scope"),
+        });
+    }
+    Some(format!(
+        "{} running inside {wt}: kill it first",
+        names.join(", ")
+    ))
 }
 
 /// Why `wt` may not go without `force`.
@@ -185,8 +207,9 @@ pub async fn run(git: &Git<'_>, call: &ActionCall) -> Result<ActionOutcome, Acti
     let caller = git.host.caller();
     let agents = git.host.list_agents(Labels::new()).await?;
     if let Caller::Agent(a) = caller {
-        // By path: only a worktree made for one of D(a) (an `agent` param
-        // is already held to D(a) by the host).
+        // By path: only a worktree it made or made for an agent in its
+        // scope (an `agent` param is already held to that scope by the
+        // host).
         if t.agent.is_none() {
             let made_by_it = get_record(git.host, wt)
                 .await?
@@ -196,7 +219,7 @@ pub async fn run(git: &Git<'_>, call: &ActionCall) -> Result<ActionOutcome, Acti
                 .any(|x| x.labels.get(LABEL_WORKTREE).map(String::as_str) == Some(wt));
             if !made_by_it && !for_its_own {
                 return Err(ActionError::forbidden(format!(
-                    "agent {a} may archive only worktrees made for its descendants, not {wt}"
+                    "agent {a} may archive only worktrees made by it or for agents in its scope, not {wt}"
                 )));
             }
         }
@@ -204,7 +227,8 @@ pub async fn run(git: &Git<'_>, call: &ActionCall) -> Result<ActionOutcome, Acti
             return Ok(refused(format!("agent {a} is working inside {wt}"), &[]));
         }
     }
-    if let Some(reason) = running_inside(&agents, wt) {
+    let everyone = git.host.running_agents().await?;
+    if let Some(reason) = running_inside(&agents, &everyone, wt) {
         return Ok(refused(reason, &[]));
     }
     let force = call.params.bool("force").unwrap_or(false);
@@ -247,6 +271,7 @@ pub async fn prune(
         .collect();
     made.sort_by(|a, b| a.0.cmp(&b.0));
     let agents = git.host.list_agents(Labels::new()).await?;
+    let everyone = git.host.running_agents().await?;
     let mut notes = Vec::new();
     if config.fetch_base {
         let bases: BTreeSet<&str> = made.iter().map(|(_, r)| r.base.as_str()).collect();
@@ -275,7 +300,7 @@ pub async fn prune(
                 "gone (made by hand since; record dropped)".to_string()
             }
             Some(w) if w.prunable => "keep: its folder is missing (git worktree prune)".into(),
-            Some(_) => match running_inside(&agents, wt) {
+            Some(_) => match running_inside(&agents, &everyone, wt) {
                 Some(_) => "keep: an agent is running inside".into(),
                 None => {
                     let state = inspect(git, wt, &base).await?;

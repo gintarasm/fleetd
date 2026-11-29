@@ -22,10 +22,10 @@ use fleet_node::approval as node_approval;
 use fleet_node::lease::now_ms;
 use fleet_node::node::Node;
 use fleet_node::primitives;
-use fleet_node::scope::{Caller as NodeCaller, FORBIDDEN_PREFIX, forbidden};
+use fleet_node::scope::{Caller as NodeCaller, FORBIDDEN_PREFIX, Reach, forbidden};
 use fleet_proto::{
-    ActionList, ActionResult, AgentInfo, Forgotten, Frame, Response, RunAction, SpawnAgent,
-    response,
+    ActionList, ActionResult, AgentInfo, AgentState, Forgotten, Frame, Response, RunAction,
+    SpawnAgent, response,
 };
 use fleet_workflow::git_worktree::{GitWorktree, Settings, SettingsSource};
 use fleet_workflow::{
@@ -431,6 +431,31 @@ impl Host for NodeHost {
         Box::pin(blocking(&self.node, move |n| n.list_for(caller, &selector)))
     }
 
+    fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
+        // Unscoped on purpose (safety checks only), so stripped to what
+        // such a check needs: the `name` and the workflow's own labels.
+        let owned = self.owned_prefix.clone();
+        Box::pin(blocking(&self.node, move |n| {
+            Ok(n.list()?
+                .into_iter()
+                .filter(|a| a.state() == AgentState::Running)
+                .map(|a| AgentInfo {
+                    id: a.id,
+                    state: a.state,
+                    cwd: a.cwd,
+                    labels: a
+                        .labels
+                        .into_iter()
+                        .filter(|(k, _)| {
+                            k == "name" || owned.as_deref().is_some_and(|p| k.starts_with(p))
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect())
+        }))
+    }
+
     fn set_labels(
         &self,
         agent: u64,
@@ -439,12 +464,16 @@ impl Host for NodeHost {
     ) -> BoxFuture<'_, HostResult<()>> {
         let caller = self.caller;
         Box::pin(admitted(&self.shared, &self.node, move |n| {
-            if let NodeCaller::Agent(a) = caller
-                && !n.tree()?.is_descendant(a, agent)
-            {
-                return Err(forbidden(format!(
-                    "agent {agent} is not a descendant of agent {a}"
-                )));
+            if let NodeCaller::Agent(a) = caller {
+                let reach = n.reach(a)?;
+                if !n.tree()?.reaches(a, reach, agent) {
+                    return Err(forbidden(match reach {
+                        Reach::Fleet => format!("agent {agent} is not in agent {a}'s reach"),
+                        Reach::Descendants => {
+                            format!("agent {agent} is not a descendant of agent {a}")
+                        }
+                    }));
+                }
             }
             n.set_labels(agent, set, &remove)
         }))
@@ -581,6 +610,8 @@ mod tests {
             use ActionCallers::{User, UserAndAgents as Both};
             vec![
                 spec("echo", Both, &[("agent", ParamKind::ParamAgent)]),
+                spec("label", Both, &[("agent", ParamKind::ParamAgent)]),
+                spec("running", Both, &[]),
                 spec("mine", User, &[]),
                 spec("spawn", Both, &[("labels", ParamKind::ParamLabels)]),
                 spec("block", Both, &[]),
@@ -603,6 +634,25 @@ mod tests {
                         call.params.agent("agent"),
                         call.cwd
                     ))),
+                    "running" => {
+                        let mut all = host.running_agents().await?;
+                        all.sort_by_key(|a| a.id);
+                        let rows: Vec<String> = all
+                            .iter()
+                            .map(|a| {
+                                let mut keys: Vec<&String> = a.labels.keys().collect();
+                                keys.sort();
+                                format!("{}:{keys:?}", a.id)
+                            })
+                            .collect();
+                        Ok(done(rows.join(" ")))
+                    }
+                    "label" => {
+                        let agent = call.params.agent("agent").unwrap_or_default();
+                        let set = [("t.seen".to_string(), "yes".to_string())].into();
+                        host.set_labels(agent, set, vec![]).await?;
+                        Ok(done(format!("labelled {agent}")))
+                    }
                     "spawn" => {
                         let mut labels = call.params.map("labels").cloned().unwrap_or_default();
                         labels.insert("t.where".into(), "/wt/new".into());
@@ -722,7 +772,7 @@ mod tests {
 
     fn as_agent(f: &mut Fixture, a: u64) {
         f.conn.caller = NodeCaller::Agent(a);
-        f.conn.scope = Scope::new(&f.node, f.conn.caller);
+        f.conn.scope = Scope::new(&f.node, f.conn.caller, f.node.reach(a).unwrap());
     }
 
     fn sleeper(labels: &[(&str, &str)]) -> SpawnAgent {
@@ -828,6 +878,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fleet_agent_names_any_agent_in_git_worktree_but_not_force_or_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::open(dir.path()).unwrap());
+        let o = node.spawn(sleeper(&[])).unwrap().id;
+        node.set_reach_for_test(o, Reach::Fleet);
+        let other = node
+            .spawn(SpawnAgent {
+                cwd: dir.path().display().to_string(),
+                ..sleeper(&[])
+            })
+            .unwrap()
+            .id;
+        let (_server, mut conn, mut rx) = test_server_conn(Arc::clone(&node));
+        conn.caller = NodeCaller::Agent(o);
+        conn.scope = Scope::new(&node, conn.caller, node.reach(o).unwrap());
+        let mut run = async |id, name: &str, params: Vec<(&str, Value)>| {
+            assert!(
+                conn.handle(Request {
+                    id,
+                    kind: Some(run_req(name, params)),
+                })
+                .await
+            );
+            next_response(&mut rx).await.kind.unwrap()
+        };
+        let agent = || ("agent", Value::Int(other as i64));
+        // Its `agent` param passes the scope check: what fails is the
+        // checkout (the agent's cwd is no git worktree), not the reach.
+        let e = error_text(run(1, "git-worktree.diff", vec![agent()]).await);
+        assert!(!e.starts_with("forbidden:"), "{e}");
+        let e = error_text(
+            run(
+                2,
+                "git-worktree.archive",
+                vec![agent(), ("force", Value::Bool(true))],
+            )
+            .await,
+        );
+        assert!(e.starts_with("forbidden:"), "{e}");
+        let e = error_text(run(3, "git-worktree.prune", vec![]).await);
+        assert!(e.starts_with("forbidden:"), "{e}");
+        // The same diff from a Descendants agent is refused by scope.
+        drop(run);
+        let plain = node.spawn(sleeper(&[])).unwrap().id;
+        conn.caller = NodeCaller::Agent(plain);
+        conn.scope = Scope::new(&node, conn.caller, node.reach(plain).unwrap());
+        assert!(
+            conn.handle(Request {
+                id: 4,
+                kind: Some(run_req("git-worktree.diff", vec![agent()])),
+            })
+            .await
+        );
+        let e = error_text(next_response(&mut rx).await.kind.unwrap());
+        assert!(e.starts_with("forbidden:"), "{e}");
+        node.shutdown();
+    }
+
+    #[tokio::test]
     async fn an_action_runs_as_its_caller_with_its_cwd() {
         let mut f = fixture(Quotas::default());
         let kid = f.node.spawn(sleeper(&[("name", "kid")])).unwrap().id;
@@ -875,6 +984,82 @@ mod tests {
         assert!(e.starts_with("forbidden:"), "{e}");
         let e = error_text(call(&mut f, 3, run_req("t.mine", vec![])).await);
         assert!(e.starts_with("forbidden:"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_fleet_agents_agent_params_reach_every_agent_but_itself_and_root_shells() {
+        let mut f = fixture(Quotas::default());
+        let o = f.node.spawn(sleeper(&[])).unwrap().id;
+        f.node.set_reach_for_test(o, Reach::Fleet);
+        let other = f.node.spawn(sleeper(&[])).unwrap().id;
+        let shell = f.node.spawn(sleeper(&[("kind", "shell")])).unwrap().id;
+        as_agent(&mut f, o);
+        // An `agent` param names a non-descendant: `list_for` widened it.
+        let got = outcome(
+            call(
+                &mut f,
+                1,
+                run_req("t.echo", vec![("agent", Value::Int(other as i64))]),
+            )
+            .await,
+        );
+        assert_eq!(got, done(format!("Agent({o}) Some({other}) /here")));
+        // The workflow labels it, in its own prefix only.
+        let got = outcome(
+            call(
+                &mut f,
+                2,
+                run_req("t.label", vec![("agent", Value::Int(other as i64))]),
+            )
+            .await,
+        );
+        assert_eq!(got, done(format!("labelled {other}")));
+        let info = f.node.list().unwrap().into_iter().find(|a| a.id == other);
+        let seen = info.unwrap().labels.get("t.seen").cloned();
+        assert_eq!(seen.as_deref(), Some("yes"));
+        // Not the user's root shell, and not itself.
+        for (id, target) in [(3, shell), (4, o)] {
+            for action in ["t.echo", "t.label"] {
+                let e = error_text(
+                    call(
+                        &mut f,
+                        id,
+                        run_req(action, vec![("agent", Value::Int(target as i64))]),
+                    )
+                    .await,
+                );
+                assert!(e.starts_with("forbidden:"), "{action} {target}: {e}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn running_agents_is_every_running_agent_with_only_name_and_owned_labels() {
+        // The archive safety check's view (ADR 0134): whatever the caller's
+        // scope, the user's root shell included, exited agents not.
+        let mut f = fixture(Quotas::default());
+        let a = f.node.spawn(sleeper(&[])).unwrap().id;
+        let shell = f
+            .node
+            .spawn(sleeper(&[
+                ("kind", "shell"),
+                ("name", "term"),
+                ("t.x", "1"),
+            ]))
+            .unwrap()
+            .id;
+        let gone = f
+            .node
+            .spawn(SpawnAgent {
+                args: vec!["-c".into(), "exit 0".into()],
+                ..sleeper(&[])
+            })
+            .unwrap()
+            .id;
+        wait_until(|| f.node.exit_code(gone).is_some()).await;
+        as_agent(&mut f, a);
+        let got = outcome(call(&mut f, 1, run_req("t.running", vec![])).await);
+        assert_eq!(got, done(format!("{a}:[] {shell}:[\"name\", \"t.x\"]")));
     }
 
     #[tokio::test]

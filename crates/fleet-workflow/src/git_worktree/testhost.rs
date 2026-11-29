@@ -16,6 +16,9 @@ use crate::host::*;
 pub struct LocalHost {
     pub caller: Caller,
     pub agents: Mutex<Vec<AgentInfo>>,
+    /// Running agents outside the caller's scope (another's, the user's
+    /// root shells): only [`Host::running_agents`] returns them.
+    pub outside: Mutex<Vec<AgentInfo>>,
     pub store: FakeStorage,
     next_id: AtomicU64,
     /// `spawn` fails with this (an approval denied, a quota raced).
@@ -30,12 +33,29 @@ impl LocalHost {
         LocalHost {
             caller,
             agents: Mutex::new(Vec::new()),
+            outside: Mutex::new(Vec::new()),
             store: FakeStorage::default(),
             next_id: AtomicU64::new(1),
             refuse_spawn: Mutex::new(None),
             refuse_check: Mutex::new(None),
             execs: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Adds a running agent in `cwd` that the caller cannot list.
+    pub fn add_outside(&self, cwd: &str, labels: &[(&str, &str)]) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.outside.lock().unwrap().push(AgentInfo {
+            id,
+            cwd: cwd.into(),
+            state: AgentState::Running as i32,
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+            ..Default::default()
+        });
+        id
     }
 
     /// Adds an agent (as if spawned elsewhere) running in `cwd`.
@@ -174,6 +194,13 @@ impl Host for LocalHost {
             .filter(|a| selector.iter().all(|(k, v)| a.labels.get(k) == Some(v)))
             .cloned()
             .collect();
+        ready(Ok(got))
+    }
+
+    fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
+        let mut got: Vec<AgentInfo> = self.agents.lock().unwrap().clone();
+        got.extend(self.outside.lock().unwrap().iter().cloned());
+        got.retain(|a| a.state() == AgentState::Running);
         ready(Ok(got))
     }
 

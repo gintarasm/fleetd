@@ -122,6 +122,12 @@ pub trait Host: Send + Sync {
     fn check_spawn(&self) -> BoxFuture<'_, HostResult<()>>;
     /// The agents in the caller's scope whose labels contain `selector`.
     fn list_agents(&self, selector: Labels) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>>;
+    /// Every running agent on the node, whatever the caller's scope (the
+    /// user's root shells included), for safety checks only: "does anyone
+    /// run inside this path?". Each has only its id, state, cwd, its `name`
+    /// label and the labels of the workflow's owned prefix. A workflow must
+    /// not show a caller more of them than it could list.
+    fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>>;
     /// Sets and removes labels of an agent in the caller's scope; only keys
     /// of the workflow's owned prefix (capability `labels:<prefix>`).
     fn set_labels(
@@ -170,6 +176,9 @@ impl<H: Host + ?Sized> Host for &H {
     }
     fn list_agents(&self, selector: Labels) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
         (**self).list_agents(selector)
+    }
+    fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
+        (**self).running_agents()
     }
     fn set_labels(
         &self,

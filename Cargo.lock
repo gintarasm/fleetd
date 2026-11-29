@@ -1982,6 +1982,7 @@ name = "fleet-node"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "fleet-node",
  "fleet-proto",
  "fleet-term",
  "libc",
