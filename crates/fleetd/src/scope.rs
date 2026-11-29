@@ -74,28 +74,36 @@ fn forbidden(what: &str) -> String {
 }
 
 /// What a connection may see and touch: everything for the user; for agent
-/// `a`, what it reaches (ADR 0134): its descendants (`D(a)`, spec §1), or
-/// with `manages = "fleet"` every agent but itself and the user's root
-/// shells. Shared by the request loop and the event forwarders.
+/// `a`, what it reaches (ADR 0134, 0142): its descendants (`D(a)`, spec
+/// §1), with `manages = "fleet"` every agent but itself and the user's root
+/// shells, or with `manages = "project"` those of them in its project.
+/// Shared by the request loop and the event forwarders.
 ///
-/// Answers are cached per agent id, both ways, and the reach is fixed for
-/// `a`'s life. An agent's `fleet.parent` never changes (nobody may set
-/// `fleet.*`, and a restart keeps the labels), so whether an id is in
-/// `D(a)` never changes either. Whether an agent is a root shell can: the
-/// user's `SetLabels` may add or drop `kind=shell`. So a `Fleet` view also
-/// keeps the node's labels epoch of its last read and re-reads the tree
-/// when the epoch has moved. A miss (an agent spawned since) re-reads the
-/// tree, and "no" is cached only for agents the tree has, so an id asked
-/// about before it was spawned is not refused for good.
+/// Answers are cached per agent id, both ways. An agent's `fleet.parent`
+/// never changes (nobody may set `fleet.*`, and a restart keeps the
+/// labels), so whether an id is in `D(a)` never changes either. Whether an
+/// agent is a root shell can: the user's `SetLabels` may add or drop
+/// `kind=shell`; and so can any agent's `project`, `a`'s own included. So a
+/// `Fleet` or `Project` view also keeps the node's labels epoch of its last
+/// read and re-reads the tree when the epoch has moved; a `Project` view
+/// re-reads its reach too (the user may move or unlabel `a`). A miss (an
+/// agent spawned since) re-reads the tree, and "no" is cached only for
+/// agents the tree has, so an id asked about before it was spawned is not
+/// refused for good.
 #[derive(Clone)]
 pub(crate) struct Scope(Option<Arc<View>>);
 
 pub(crate) struct View {
     node: Arc<Node>,
     agent: u64,
-    reach: Reach,
+    /// The reach of the last read: the handshake's, or for a `Project`
+    /// view the node's at the last tree read.
+    reach: Mutex<Reach>,
+    /// The handshake gave `Project`: re-read the reach with the tree.
+    follows_labels: bool,
     known: Mutex<HashMap<u64, bool>>,
-    /// [`Node::labels_epoch`] before the last tree read (`Fleet` only).
+    /// [`Node::labels_epoch`] before the last tree read (`Fleet` and
+    /// `Project` only).
     epoch: AtomicU64,
 }
 
@@ -107,6 +115,14 @@ struct Read {
     members: HashSet<u64>,
     /// The labels epoch read before the tree.
     epoch: u64,
+    /// The reach the read used.
+    reach: Reach,
+}
+
+impl View {
+    fn reach_now(&self) -> Reach {
+        self.reach.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 impl Scope {
@@ -123,32 +139,43 @@ impl Scope {
             Caller::Agent(agent) => Some(Arc::new(View {
                 node: Arc::clone(node),
                 agent,
-                reach,
+                follows_labels: matches!(reach, Reach::Project(_)),
+                reach: Mutex::new(reach),
                 known: Mutex::new(HashMap::new()),
                 epoch: AtomicU64::new(u64::MAX),
             })),
         })
     }
 
-    /// The agent's reach; `None` for the user's.
+    /// The agent's reach as last read; `None` for the user's.
     pub(crate) fn reach(&self) -> Option<Reach> {
-        self.0.as_ref().map(|v| v.reach)
+        self.0.as_ref().map(|v| v.reach_now())
     }
 
-    /// What the agent reaches, read from the tree now.
+    /// What the agent reaches, read from the tree now (and, for a view
+    /// that follows labels, its reach first, after the epoch).
     fn read(view: &View) -> std::io::Result<Read> {
         let epoch = view.node.labels_epoch();
-        view.node.tree().map(|t| Read {
-            mine: t.reachable(view.agent, view.reach),
-            members: t.members().clone(),
+        let reach = if view.follows_labels {
+            view.node.reach(view.agent)?
+        } else {
+            view.reach_now()
+        };
+        let tree = view.node.tree()?;
+        let read = Read {
+            mine: tree.reachable(view.agent, &reach),
+            members: tree.members().clone(),
             epoch,
-        })
+            reach,
+        };
+        Ok(read)
     }
 
-    /// The cached answer, unless a `Fleet` view's labels epoch has moved
-    /// since (a root shell may have been relabelled).
+    /// The cached answer, unless a `Fleet` or `Project` view's labels
+    /// epoch has moved since (a root shell, or a project, may have been
+    /// relabelled).
     fn cached(view: &View, id: u64) -> Option<bool> {
-        if view.reach == Reach::Fleet
+        if (view.follows_labels || view.reach_now() != Reach::Descendants)
             && view.epoch.load(Ordering::SeqCst) != view.node.labels_epoch()
         {
             return None;
@@ -177,6 +204,15 @@ impl Scope {
             }
         };
         let mut known = view.known.lock().unwrap_or_else(|e| e.into_inner());
+        if view.follows_labels {
+            // A new reach makes every cached answer stale, unknown ids'
+            // included.
+            let mut reach = view.reach.lock().unwrap_or_else(|e| e.into_inner());
+            if *reach != read.reach {
+                known.clear();
+                *reach = read.reach;
+            }
+        }
         for &id in &read.members {
             known.insert(id, read.mine.contains(&id));
         }
@@ -328,7 +364,9 @@ pub(crate) async fn refusal(scope: &Scope, a: u64, kind: &Option<request::Kind>)
     for id in targets {
         if !scope.sees(id).await {
             return Some(forbidden(&match scope.reach() {
-                Some(Reach::Fleet) => format!("agent {id} is not in agent {a}'s reach"),
+                Some(Reach::Fleet | Reach::Project(_)) => {
+                    format!("agent {id} is not in agent {a}'s reach")
+                }
                 _ => format!("agent {id} is not a descendant of agent {a}"),
             }));
         }
@@ -392,7 +430,7 @@ pub(crate) async fn forward_refused(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fleet_proto::{
         AnswerQuestion, Attach, DecideSpawn, Exec, ForgetAgents, KillAgent, ListDir,
@@ -515,6 +553,159 @@ mod tests {
         let scope = Scope::new(&f.node, Caller::Agent(a), f.node.reach(a).unwrap());
         scope.warm().await;
         scope
+    }
+
+    /// Spawns user role `lead` (`manages = "project"`, written into the
+    /// node's state folder) as the user, with `labels`.
+    pub(crate) fn spawn_project_lead(node: &Node, labels: &[(&str, &str)]) -> u64 {
+        use fleet_node::roles::{self, Ask, Context, RealFs};
+        let dir = node.state_dir().join("roles");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lead.toml"),
+            "program = [\"/bin/sh\", \"-c\", \"exec sleep 600\"]\n\
+             spawnable_by = [\"user\"]\nmanages = \"project\"\n",
+        )
+        .unwrap();
+        let ctx = Context {
+            state_dir: node.state_dir(),
+            lookup_dir: None,
+            program_dirs: &[],
+        };
+        let role = roles::resolve(&RealFs, &ctx, "lead").expect("the role resolves");
+        let ask = Ask {
+            from_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let b = roles::build(&role, &ask, Path::new("/home"), &[], 1).unwrap();
+        let mut req = SpawnAgent {
+            program: b.program,
+            args: b.args,
+            env: b.env.into_iter().collect(),
+            labels: b.labels.into_iter().collect(),
+            ..Default::default()
+        };
+        for (k, v) in labels {
+            req.labels.insert((*k).into(), (*v).into());
+        }
+        node.spawn_role_by(Caller::User, req, &b.stamp).unwrap().id
+    }
+
+    /// A project overseer `o` (`project=a`), `same` (`a`), `other` (`b`)
+    /// and the user's root shell in `a`.
+    struct Project {
+        _dir: tempfile::TempDir,
+        node: Arc<Node>,
+        o: u64,
+        same: u64,
+        other: u64,
+        shell: u64,
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            self.node.shutdown();
+        }
+    }
+
+    fn project() -> Project {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::open(dir.path()).unwrap());
+        let o = spawn_project_lead(&node, &[("project", "a")]);
+        let same = node.spawn(sleeper(&[("project", "a")])).unwrap().id;
+        let other = node.spawn(sleeper(&[("project", "b")])).unwrap().id;
+        let shell = node
+            .spawn(sleeper(&[("kind", "shell"), ("project", "a")]))
+            .unwrap()
+            .id;
+        Project {
+            _dir: dir,
+            node,
+            o,
+            same,
+            other,
+            shell,
+        }
+    }
+
+    fn set_project(node: &Node, id: u64, v: &str) {
+        node.set_labels(id, [("project".to_string(), v.to_string())].into(), &[])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_project_agent_acts_on_its_project_only() {
+        let f = project();
+        let scope = Scope::new(&f.node, Caller::Agent(f.o), f.node.reach(f.o).unwrap());
+        scope.warm().await;
+        assert_eq!(scope.reach(), Some(Reach::Project("a".into())));
+        assert!(scope.sees(f.same).await);
+        for kind in targeting(f.same) {
+            assert_eq!(
+                refusal(&scope, f.o, &Some(kind.clone())).await,
+                None,
+                "{kind:?}"
+            );
+        }
+        for id in [f.other, f.shell, f.o] {
+            assert!(!scope.sees(id).await, "{id}");
+            assert!(!scope.sees_now(id), "{id}");
+            for kind in targeting(id) {
+                let e = refusal(&scope, f.o, &Some(kind.clone())).await;
+                assert_eq!(
+                    e.as_deref(),
+                    Some(
+                        format!(
+                            "{FORBIDDEN_PREFIX} agent {id} is not in agent {}'s reach",
+                            f.o
+                        )
+                        .as_str()
+                    ),
+                    "{kind:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_agent_still_cannot_make_the_users_requests() {
+        let f = project();
+        let scope = Scope::new(&f.node, Caller::Agent(f.o), f.node.reach(f.o).unwrap());
+        assert!(!scope.sees_spawn_approvals());
+        for kind in user_only(f.same) {
+            let e = refusal(&scope, f.o, &Some(kind.clone())).await;
+            let e = e.unwrap_or_else(|| panic!("{kind:?} was let through"));
+            assert!(e.starts_with(FORBIDDEN_PREFIX), "{kind:?}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relabel_re_reads_the_project_reach() {
+        let f = project();
+        let scope = Scope::new(&f.node, Caller::Agent(f.o), f.node.reach(f.o).unwrap());
+        scope.warm().await;
+        assert!(scope.sees(f.same).await && !scope.sees(f.other).await);
+        // The user moves agents between projects: the cached answers go.
+        set_project(&f.node, f.same, "b");
+        set_project(&f.node, f.other, "a");
+        assert!(!scope.sees(f.same).await, "moved out");
+        assert!(scope.sees_now(f.other), "moved in");
+        // A root shell moved into the project stays out.
+        set_project(&f.node, f.shell, "a");
+        assert!(!scope.sees(f.shell).await);
+        // The user moves the overseer itself.
+        set_project(&f.node, f.o, "b");
+        assert!(scope.sees(f.same).await && !scope.sees(f.other).await);
+        assert_eq!(scope.reach(), Some(Reach::Project("b".into())));
+        // And takes its project away: descendants only.
+        f.node
+            .set_labels(f.o, fleet_node::store::Labels::new(), &["project".into()])
+            .unwrap();
+        assert!(!scope.sees(f.same).await);
+        assert_eq!(scope.reach(), Some(Reach::Descendants));
+        // Given one back, it reaches that project again.
+        set_project(&f.node, f.o, "a");
+        assert!(scope.sees(f.other).await);
     }
 
     #[tokio::test]

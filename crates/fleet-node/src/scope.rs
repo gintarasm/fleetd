@@ -21,15 +21,22 @@ pub const NAME_LABEL: &str = "name";
 /// How a refusal's message starts; the CLI exits 3 for it.
 pub const FORBIDDEN_PREFIX: &str = "forbidden:";
 
-/// How far an agent's scope reaches (ADR 0134): its descendants (the M3
-/// scope, the default), or every agent on the daemon except itself and the
-/// user's root shells (a role with `manages = "fleet"`). Fixed for the
-/// agent's life, like its role snapshot.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The label a project's agents carry (ADR 0025, 0142). The core compares
+/// its value and nothing more: what a project is stays a workflow's.
+pub const PROJECT_LABEL: &str = "project";
+
+/// How far an agent's scope reaches (ADR 0134, 0142): its descendants (the
+/// M3 scope, the default), every agent on the daemon except itself and the
+/// user's root shells (a role with `manages = "fleet"`), or, with
+/// `manages = "project"`, those of them whose `project` label has this
+/// value. The role's `manages` is fixed for the agent's life, like its
+/// snapshot; a `Project` value follows the agent's own label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Reach {
     #[default]
     Descendants,
     Fleet,
+    Project(String),
 }
 
 /// Who a connection is, fixed at its handshake.
@@ -251,6 +258,8 @@ pub struct Tree {
     members: HashSet<u64>,
     /// The user's root shells (ADR 0072, as amended): never in a reach.
     root_shells: HashSet<u64>,
+    /// Each agent's `project` label value, for [`Reach::Project`].
+    projects: HashMap<u64, String>,
 }
 
 /// One agent, as the tree needs it.
@@ -273,6 +282,9 @@ impl Tree {
             tree.members.insert(m.id);
             if is_root_shell(m.labels) {
                 tree.root_shells.insert(m.id);
+            }
+            if let Some(p) = m.labels.get(PROJECT_LABEL) {
+                tree.projects.insert(m.id, p.clone());
             }
             if m.running {
                 tree.running.insert(m.id);
@@ -336,25 +348,29 @@ impl Tree {
         &self.members
     }
 
-    /// What `a` reaches: `D(a)`, or for [`Reach::Fleet`] every agent
-    /// except `a` itself and the user's root shells (ADR 0134).
-    pub fn reachable(&self, a: u64, reach: Reach) -> HashSet<u64> {
+    /// What `a` reaches: `D(a)`; for [`Reach::Fleet`] every agent except
+    /// `a` itself and the user's root shells (ADR 0134); for
+    /// [`Reach::Project`] those of them with that `project` label (ADR 0142).
+    pub fn reachable(&self, a: u64, reach: &Reach) -> HashSet<u64> {
         match reach {
             Reach::Descendants => self.descendants(a),
-            Reach::Fleet => self
+            Reach::Fleet | Reach::Project(_) => self
                 .members
                 .iter()
                 .copied()
-                .filter(|&id| self.in_fleet_reach(a, id))
+                .filter(|&id| self.reaches(a, reach, id))
                 .collect(),
         }
     }
 
     /// Whether `id` is in what `a` reaches ([`Tree::reachable`]).
-    pub fn reaches(&self, a: u64, reach: Reach, id: u64) -> bool {
+    pub fn reaches(&self, a: u64, reach: &Reach, id: u64) -> bool {
         match reach {
             Reach::Descendants => self.is_descendant(a, id),
             Reach::Fleet => self.in_fleet_reach(a, id),
+            Reach::Project(p) => {
+                self.in_fleet_reach(a, id) && self.projects.get(&id).is_some_and(|v| v == p)
+            }
         }
     }
 
@@ -493,10 +509,10 @@ mod tests {
         let t = mixed_tree();
         assert_eq!(Reach::default(), Reach::Descendants);
         for a in 1..=6 {
-            assert_eq!(t.reachable(a, Reach::Descendants), t.descendants(a));
+            assert_eq!(t.reachable(a, &Reach::Descendants), t.descendants(a));
             for id in 0..=7 {
                 assert_eq!(
-                    t.reaches(a, Reach::Descendants, id),
+                    t.reaches(a, &Reach::Descendants, id),
                     t.is_descendant(a, id),
                     "{a} -> {id}"
                 );
@@ -510,20 +526,57 @@ mod tests {
         // 3 (an overseer someone else spawned) reaches its ancestors,
         // siblings' subtrees and unrelated roots, and the shell an agent
         // spawned, but not itself nor the user's root shell.
-        assert_eq!(t.reachable(3, Reach::Fleet), HashSet::from([2, 4, 5, 6]));
-        assert!(t.reaches(3, Reach::Fleet, 2), "its parent");
-        assert!(t.reaches(3, Reach::Fleet, 5), "an unrelated root");
-        assert!(!t.reaches(3, Reach::Fleet, 3), "not itself");
-        assert!(!t.reaches(3, Reach::Fleet, 1), "not a root shell");
-        assert!(!t.reaches(3, Reach::Fleet, 99), "not an unknown id");
-        assert_eq!(t.reachable(5, Reach::Fleet), HashSet::from([2, 3, 4, 6]));
+        assert_eq!(t.reachable(3, &Reach::Fleet), HashSet::from([2, 4, 5, 6]));
+        assert!(t.reaches(3, &Reach::Fleet, 2), "its parent");
+        assert!(t.reaches(3, &Reach::Fleet, 5), "an unrelated root");
+        assert!(!t.reaches(3, &Reach::Fleet, 3), "not itself");
+        assert!(!t.reaches(3, &Reach::Fleet, 1), "not a root shell");
+        assert!(!t.reaches(3, &Reach::Fleet, 99), "not an unknown id");
+        assert_eq!(t.reachable(5, &Reach::Fleet), HashSet::from([2, 3, 4, 6]));
+    }
+
+    #[test]
+    fn the_project_reach_is_same_label_agents_but_itself_and_root_shells() {
+        // 1 a root shell in project a, 2 the overseer (a), 3 its child (a),
+        // 4 another root in a, 5 a root in b, 6 a root with no project, 7
+        // a shell an agent (4) spawned in a, 8 a root in "a-b" (a prefix
+        // never matches).
+        let t = labelled_tree(&[
+            (1, labels(&[(KIND_LABEL, SHELL_KIND), (PROJECT_LABEL, "a")])),
+            (2, labels(&[(PROJECT_LABEL, "a")])),
+            (3, labels(&[(PARENT_LABEL, "2"), (PROJECT_LABEL, "a")])),
+            (4, labels(&[(PROJECT_LABEL, "a")])),
+            (5, labels(&[(PROJECT_LABEL, "b")])),
+            (6, Labels::new()),
+            (
+                7,
+                labels(&[
+                    (KIND_LABEL, SHELL_KIND),
+                    (PARENT_LABEL, "4"),
+                    (PROJECT_LABEL, "a"),
+                ]),
+            ),
+            (8, labels(&[(PROJECT_LABEL, "a-b")])),
+        ]);
+        let a = Reach::Project("a".into());
+        assert_eq!(t.reachable(2, &a), HashSet::from([3, 4, 7]));
+        for id in 0..=9 {
+            assert_eq!(t.reaches(2, &a, id), [3, 4, 7].contains(&id), "{id}");
+        }
+        // The value, not the caller's own labels, decides.
+        assert_eq!(
+            t.reachable(5, &Reach::Project("b".into())),
+            HashSet::new(),
+            "not itself"
+        );
+        assert_eq!(t.reachable(6, &a), HashSet::from([2, 3, 4, 7]));
     }
 
     #[test]
     fn the_fleet_reach_includes_exited_agents() {
         let t = tree(&[(1, None, true), (2, None, false)], &[]);
-        assert_eq!(t.reachable(1, Reach::Fleet), HashSet::from([2]));
-        assert!(t.reaches(1, Reach::Fleet, 2));
+        assert_eq!(t.reachable(1, &Reach::Fleet), HashSet::from([2]));
+        assert!(t.reaches(1, &Reach::Fleet, 2));
     }
 
     #[test]

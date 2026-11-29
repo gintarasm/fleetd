@@ -152,7 +152,7 @@ impl Node {
         {
             let db = lock(&self.store);
             for &id in &req.agent_ids {
-                let allowed = match (caller, reach) {
+                let allowed = match (caller, &reach) {
                     (Caller::Agent(a), Some(reach)) => {
                         tree.reaches(a, reach, id)
                             || db.report_mailbox(a).map_err(store_err)? == Some(Some(id))
@@ -164,7 +164,7 @@ impl Node {
                         unreachable!()
                     };
                     return Err(scope::forbidden(match reach {
-                        Some(Reach::Fleet) => {
+                        Some(Reach::Fleet | Reach::Project(_)) => {
                             format!("agent {id} is not in agent {a}'s reach or its parent")
                         }
                         _ => format!("agent {id} is not a descendant or the parent of agent {a}"),
@@ -455,7 +455,7 @@ impl Node {
         Ok(match (&spec.targets, caller) {
             (Some(ids), _) => ids.contains(&agent),
             (None, Caller::User) => true,
-            (None, Caller::Agent(a)) => self.tree()?.reaches(a, self.reach(a)?, agent),
+            (None, Caller::Agent(a)) => self.tree()?.reaches(a, &self.reach(a)?, agent),
         })
     }
 

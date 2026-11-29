@@ -1684,6 +1684,118 @@ mod tests {
         node.shutdown();
     }
 
+    /// ADR 0142: a `manages = "project"` agent's connection attaches to,
+    /// types into, reads, waits on, messages and kills its project's agents
+    /// only, never another project's or the user's root shell, and a
+    /// relabel by the user moves an agent out of its reach.
+    #[tokio::test]
+    async fn attach_input_history_refused_for_other_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::open(dir.path()).unwrap());
+        let sleeper = |labels: &[(&str, &str)]| sh_agent("exec sleep 600", labels);
+        let o = scope::tests::spawn_project_lead(&node, &[("project", "fleetd")]);
+        let same = node.spawn(sleeper(&[("project", "fleetd")])).unwrap().id;
+        let rent = node.spawn(sleeper(&[("project", "rent-web")])).unwrap().id;
+        let shell = node
+            .spawn(sleeper(&[("kind", "shell"), ("project", "fleetd")]))
+            .unwrap()
+            .id;
+        let (mut conn, mut rx) = test_conn(Arc::clone(&node));
+        conn.caller = Caller::Agent(o);
+        conn.scope = scope::Scope::new(&node, conn.caller, node.reach(o).unwrap());
+        conn.scope.warm().await;
+        let kinds = |id: u64| {
+            vec![
+                request::Kind::Attach(fleet_proto::Attach {
+                    agent_id: id,
+                    observe: true,
+                }),
+                request::Kind::Input(fleet_proto::SendInput {
+                    agent_id: id,
+                    data: b"\n".to_vec(),
+                }),
+                request::Kind::ReadHistory(fleet_proto::ReadHistory {
+                    agent_id: id,
+                    ..Default::default()
+                }),
+                request::Kind::SendMessage(Box::new(fleet_proto::SendMessage {
+                    body: "hi".into(),
+                    agent_ids: vec![id],
+                    ..Default::default()
+                })),
+            ]
+        };
+        let refused = |got: &response::Kind| {
+            matches!(got, response::Kind::Error(e)
+                if e.message.starts_with(fleet_node::scope::FORBIDDEN_PREFIX)
+                    && e.message.contains("reach"))
+        };
+        let response::Kind::Agents(list) = answer(
+            &mut conn,
+            &mut rx,
+            request::Kind::List(fleet_proto::ListAgents::default()),
+        )
+        .await
+        else {
+            panic!("no list");
+        };
+        let ids: Vec<u64> = list.agents.iter().map(|a| a.id).collect();
+        assert_eq!(ids, [same], "its project only");
+        for kind in kinds(same) {
+            let got = answer(&mut conn, &mut rx, kind.clone()).await;
+            assert!(
+                !matches!(got, response::Kind::Error(_)),
+                "{kind:?}: {got:?}"
+            );
+        }
+        answer(
+            &mut conn,
+            &mut rx,
+            request::Kind::Detach(fleet_proto::Detach { agent_id: same }),
+        )
+        .await;
+        let kill = |agent_id| request::Kind::Kill(fleet_proto::KillAgent { agent_id });
+        for id in [rent, shell] {
+            for kind in kinds(id).into_iter().chain([kill(id)]) {
+                let got = answer(&mut conn, &mut rx, kind.clone()).await;
+                assert!(refused(&got), "{kind:?}: {got:?}");
+            }
+        }
+        let wait = request::Kind::Wait(Box::new(fleet_proto::Wait {
+            agent_ids: vec![rent],
+            ..Default::default()
+        }));
+        let got = answer(&mut conn, &mut rx, wait).await;
+        assert!(refused(&got), "{got:?}");
+        // The user moves `same` to rent-web: it is out of reach now.
+        node.set_labels(
+            same,
+            [("project".to_string(), "rent-web".to_string())].into(),
+            &[],
+        )
+        .unwrap();
+        for kind in kinds(same).into_iter().chain([kill(same)]) {
+            let got = answer(&mut conn, &mut rx, kind.clone()).await;
+            assert!(refused(&got), "{kind:?}: {got:?}");
+        }
+        // Agents never relabel, even within the project.
+        let got = answer(
+            &mut conn,
+            &mut rx,
+            request::Kind::SetLabels(fleet_proto::SetLabels {
+                agent_id: rent,
+                set: [("project".to_string(), "fleetd".to_string())].into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            matches!(&got, response::Kind::Error(e) if e.message.contains("cannot change labels")),
+            "{got:?}"
+        );
+        node.shutdown();
+    }
+
     fn sh_agent(script: &str, labels: &[(&str, &str)]) -> SpawnAgent {
         SpawnAgent {
             program: "/bin/sh".into(),
