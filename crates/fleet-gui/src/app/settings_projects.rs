@@ -192,6 +192,14 @@ impl SettingsWindow {
                 "This fleetd has no projects workflow (update fleetd)",
                 theme,
             ));
+        } else if let Some(e) = app.projects_error() {
+            list = list.child(
+                error_text(
+                    SharedString::from(format!("Cannot list projects: {e}")),
+                    theme,
+                )
+                .debug_selector(|| "projects-list-error".to_owned()),
+            );
         } else if !app.projects_listed() {
             list = list.child(dim_line("Listing…", theme));
         } else if app.projects().is_empty() {

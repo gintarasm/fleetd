@@ -8,7 +8,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use fleet_client::projects::{LS_ACTION, Project, parse_projects, project_of_agent, stamp_for};
+use fleet_client::projects::{
+    LS_ACTION, PROJECT_LABEL, Project, parse_projects, project_of_agent, stamp_for,
+};
+use fleet_client::tree::{PARENT_LABEL, parent_of};
 use fleet_proto::action_result::Outcome;
 use fleet_proto::param_value::Value;
 use fleet_proto::{ActionResult, ParamValue, RunAction, StringList};
@@ -132,7 +135,12 @@ pub fn switch(
     Some(opened)
 }
 
-/// Which project each agent belongs to, as of the last change.
+/// Which project each agent's tree belongs to, as of the last change.
+///
+/// A project view shows whole trees (projects spec §2): a tree goes where
+/// its **root** belongs (`project_of` of the root), so a child working in
+/// `/tmp` stays with its parent, and a child inside a project's folder
+/// whose root is elsewhere is not shown there as an orphan.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Membership {
     of: HashMap<u64, String>,
@@ -142,11 +150,28 @@ pub struct Membership {
 
 impl Membership {
     /// Computes membership again (the agent list or the project list
-    /// changed).
+    /// changed; see [`inputs_changed`]).
     pub fn update(&mut self, agents: &[AgentRow], projects: &[Project]) {
         self.of.clear();
+        let parent: HashMap<u64, u64> = agents
+            .iter()
+            .filter_map(|r| parent_of(&r.info).map(|p| (r.info.id, p)))
+            .collect();
+        let by_id: HashMap<u64, &AgentRow> = agents.iter().map(|r| (r.info.id, r)).collect();
+        let mut root_project: HashMap<u64, Option<&str>> = HashMap::new();
         for r in agents {
-            if let Some(p) = project_of_agent(&r.info, projects) {
+            // Up to the oldest ancestor the list holds (a cycle stops).
+            let mut root = r.info.id;
+            for _ in 0..agents.len() {
+                match parent.get(&root) {
+                    Some(p) if by_id.contains_key(p) => root = *p,
+                    _ => break,
+                }
+            }
+            let p = *root_project
+                .entry(root)
+                .or_insert_with(|| project_of_agent(&by_id[&root].info, projects));
+            if let Some(p) = p {
                 self.of.insert(r.info.id, p.to_owned());
             }
         }
@@ -168,6 +193,21 @@ impl Membership {
     pub fn computed(&self) -> u64 {
         self.computed
     }
+}
+
+/// What membership is computed from changed between two agent lists:
+/// an agent came or went, or its parent, `project` label, cwd or main
+/// checkout changed. Output, status and exits leave it as it is.
+pub fn inputs_changed(old: &[AgentRow], new: &[AgentRow]) -> bool {
+    fn same(a: &AgentRow, b: &AgentRow) -> bool {
+        let main = |r: &AgentRow| r.info.git.as_ref().map(|g| g.main_checkout.clone());
+        a.info.id == b.info.id
+            && a.info.cwd == b.info.cwd
+            && a.info.labels.get(PROJECT_LABEL) == b.info.labels.get(PROJECT_LABEL)
+            && a.info.labels.get(PARENT_LABEL) == b.info.labels.get(PARENT_LABEL)
+            && main(a) == main(b)
+    }
+    old.len() != new.len() || old.iter().zip(new).any(|(a, b)| !same(a, b))
 }
 
 /// The rows view `view` shows (All: none are dropped).
@@ -684,6 +724,69 @@ mod tests {
         m.update(&agents, &[]);
         assert_eq!(ids(&m, &named("fleetd")), Vec::<u64>::new());
         assert_eq!(ids(&m, &all()), [1, 2, 3, 4, 5]);
+    }
+
+    fn child(id: u64, cwd: &str, parent: u64) -> AgentRow {
+        row(id, cwd, &[("fleet.parent", &parent.to_string())])
+    }
+
+    #[test]
+    fn a_tree_goes_where_its_root_belongs() {
+        let ps = projects();
+        let agents = vec![
+            // An unlabelled fleetd tree: a child in /tmp stays with it.
+            row(1, "/dev/fleetd", &[]),
+            child(2, "/tmp/scratch", 1),
+            child(3, "/tmp/deeper", 2),
+            // A root outside every project, with a child inside rent's
+            // folder: not in rent as an orphan root.
+            row(4, "/tmp", &[]),
+            child(5, "/dev/rent-web/x", 4),
+            // A child whose parent is gone from the list is its own root.
+            child(6, "/dev/rent-web", 99),
+        ];
+        let mut m = Membership::default();
+        m.update(&agents, &ps);
+        assert_eq!(m.project_of(2), Some("fleetd"));
+        assert_eq!(m.project_of(3), Some("fleetd"));
+        assert_eq!(m.project_of(5), None);
+        assert_eq!(m.project_of(6), Some("rent-web"));
+        let ids: Vec<u64> = rows_in(&agents, &m, &named("fleetd"))
+            .iter()
+            .map(|r| r.info.id)
+            .collect();
+        assert_eq!(ids, [1, 2, 3]);
+        let ids: Vec<u64> = rows_in(&agents, &m, &named("rent-web"))
+            .iter()
+            .map(|r| r.info.id)
+            .collect();
+        assert_eq!(ids, [6]);
+        // A parent loop never hangs.
+        let looped = vec![child(7, "/dev/fleetd", 8), child(8, "/tmp", 7)];
+        m.update(&looped, &ps);
+    }
+
+    #[test]
+    fn only_membership_inputs_count_as_changes() {
+        let a = vec![row(1, "/dev/fleetd", &[])];
+        let mut b = a.clone();
+        b[0].last_line = "output".into();
+        b[0].info.set_state(AgentState::Exited);
+        assert!(!inputs_changed(&a, &b));
+        let mut c = a.clone();
+        c[0].info.cwd = "/tmp".into();
+        assert!(inputs_changed(&a, &c));
+        let mut d = a.clone();
+        d[0].info.labels.insert("project".into(), "x".into());
+        assert!(inputs_changed(&a, &d));
+        let mut e = a.clone();
+        e[0].info.git = Some(fleet_proto::GitInfo {
+            main_checkout: "/dev/fleetd".into(),
+            ..Default::default()
+        });
+        assert!(inputs_changed(&a, &e));
+        assert!(inputs_changed(&a, &[]));
+        assert!(inputs_changed(&a, &[child(1, "/dev/fleetd", 2)]));
     }
 
     #[test]

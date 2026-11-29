@@ -58,8 +58,21 @@ pub struct GuiState {
     /// dropped.
     #[serde(deserialize_with = "lenient_project_tabs")]
     pub project_tabs: BTreeMap<String, BTreeMap<String, SavedTabs>>,
-    /// Keyed by target string: the project shown (absent: All).
+    /// Keyed by target string: the project shown (absent: All). Entries
+    /// that do not parse are dropped.
+    #[serde(deserialize_with = "lenient_names")]
     pub current_project: BTreeMap<String, String>,
+}
+
+fn lenient_names<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let raw = BTreeMap::<String, toml::Value>::deserialize(d).unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            toml::Value::String(s) => Some((k, s)),
+            _ => None,
+        })
+        .collect())
 }
 
 fn lenient_project_tabs<'de, D: Deserializer<'de>>(
@@ -189,19 +202,38 @@ impl GuiState {
             .fold(all, u32::max)
     }
 
-    /// A project was renamed: its saved tabs and the shown project move
-    /// to the new name, on every target.
-    pub fn rename_project(&mut self, old: &str, new: &str) {
-        for m in self.project_tabs.values_mut() {
-            if let Some(t) = m.remove(old) {
-                m.insert(new.to_owned(), t);
-            }
+    /// Whether `target` has saved tabs for project `name`.
+    pub fn has_project_tabs(&self, target: &Target, name: &str) -> bool {
+        self.project_tabs
+            .get(&target.to_string())
+            .is_some_and(|m| m.contains_key(name))
+    }
+
+    /// Project `old` on `target` was renamed `new` (projects are a
+    /// daemon's, so other targets keep theirs): its saved tabs and the
+    /// shown project move. Saved tabs already under `new` are never
+    /// overwritten: then nothing moves and `false` comes back.
+    pub fn rename_project(&mut self, target: &Target, old: &str, new: &str) -> bool {
+        if self.has_project_tabs(target, new) {
+            return false;
         }
-        for p in self.current_project.values_mut() {
-            if p == old {
-                *p = new.to_owned();
-            }
+        let key = target.to_string();
+        if let Some(m) = self.project_tabs.get_mut(&key)
+            && let Some(t) = m.remove(old)
+        {
+            m.insert(new.to_owned(), t);
         }
+        if let Some(p) = self.current_project.get_mut(&key)
+            && p == old
+        {
+            *p = new.to_owned();
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn current_project_for(&self, key: &str) -> Option<&str> {
+        self.current_project.get(key).map(String::as_str)
     }
 
     /// The project shown on `target` (`None`: All).
@@ -465,10 +497,43 @@ mod tests {
         let t = Tabs::single_at(PaneId(3));
         s.set_project_tabs(&Target::Local, Some("old"), &t);
         s.set_current_project(&Target::Local, Some("old"));
-        s.rename_project("old", "new");
-        assert_eq!(s.saved_project_tabs(&Target::Local, Some("new")), Some(t));
+        // Another target has a project of the same name: untouched.
+        let ssh = Target::Ssh { dest: "box".into() };
+        let theirs = Tabs::single_at(PaneId(9));
+        s.set_project_tabs(&ssh, Some("old"), &theirs);
+        s.set_current_project(&ssh, Some("old"));
+        assert!(s.rename_project(&Target::Local, "old", "new"));
+        assert_eq!(
+            s.saved_project_tabs(&Target::Local, Some("new")),
+            Some(t.clone())
+        );
         assert_eq!(s.saved_project_tabs(&Target::Local, Some("old")), None);
         assert_eq!(s.current_project(&Target::Local), Some("new"));
+        assert_eq!(
+            s.saved_project_tabs(&ssh, Some("old")),
+            Some(theirs.clone())
+        );
+        assert_eq!(s.current_project(&ssh), Some("old"));
+        // Tabs already saved under the new name are kept, nothing moves.
+        s.set_project_tabs(&ssh, Some("new"), &t);
+        assert!(!s.rename_project(&ssh, "old", "new"));
+        assert_eq!(s.saved_project_tabs(&ssh, Some("new")), Some(t));
+        assert_eq!(s.saved_project_tabs(&ssh, Some("old")), Some(theirs));
+        assert_eq!(s.current_project(&ssh), Some("old"));
+    }
+
+    #[test]
+    fn a_bad_current_project_is_dropped_not_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("gui-state.toml"),
+            "recent_targets = [\"local\"]\n[current_project]\nlocal = 3\nbox = \"rent\"\n",
+        )
+        .unwrap();
+        let s = GuiState::load(dir.path());
+        assert_eq!(s.recent_targets, [Target::Local]);
+        assert_eq!(s.current_project(&Target::Local), None);
+        assert_eq!(s.current_project_for("box"), Some("rent"));
     }
 
     #[test]

@@ -199,8 +199,65 @@ fn membership_recomputed_only_on_list_change(cx: &mut TestAppContext) {
         s.cx.run_until_parked();
     }
     assert_eq!(computed(&mut s), before, "recomputed by a redraw");
+    // The same list again, output only (quiet), and an exit: no input
+    // changed.
     list(&mut s, &fake, agents_in_projects());
+    let mut rows = agents_in_projects();
+    rows[1].last_line = "building…".into();
+    rows[1].last_output_unix_ms = Some(5);
+    list(&mut s, &fake, rows.clone());
+    rows[3].info.set_state(AgentState::Exited);
+    list(&mut s, &fake, rows.clone());
+    assert_eq!(
+        computed(&mut s),
+        before,
+        "recomputed without an input change"
+    );
+    // The shown rows still follow the output.
+    let line = s.app.read_with(s.cx, |a, _| {
+        a.shown_agents()
+            .iter()
+            .find(|r| r.info.id == 2)
+            .map(|r| r.last_line.clone())
+    });
+    assert_eq!(line.as_deref(), Some("building…"));
+    // A cwd change is an input.
+    rows[3].info.cwd = "/dev/rent".into();
+    list(&mut s, &fake, rows);
     assert_eq!(computed(&mut s), before + 1);
+    let mut rent = tabs_drawn(&mut s);
+    rent.sort();
+    assert_eq!(rent, [2, 3, 4]);
+}
+
+#[gpui::test]
+fn a_project_view_shows_whole_trees_by_their_root(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    let child = |id: u64, cwd: &str, parent: u64| {
+        let mut r = row(id, cwd, id as i64);
+        r.info
+            .labels
+            .insert("fleet.parent".into(), parent.to_string());
+        r
+    };
+    let mut rows = agents_in_projects();
+    // fleetd's agent 1 has a child in /tmp: it stays in fleetd.
+    rows.push(child(5, "/tmp/scratch", 1));
+    // Agent 4 (in no project) has a child in rent's folder: not in rent.
+    rows.push(child(6, "/dev/rent/web", 4));
+    list(&mut s, &fake, rows);
+    switch(&mut s, named_view("fleetd"));
+    let mut fleetd = tabs_drawn(&mut s);
+    fleetd.sort();
+    assert_eq!(fleetd, [1, 5]);
+    switch(&mut s, named_view("rent"));
+    let mut rent = tabs_drawn(&mut s);
+    rent.sort();
+    assert_eq!(rent, [2, 3]);
+    switch(&mut s, None);
+    assert_eq!(tabs_drawn(&mut s).len(), 6);
 }
 
 #[gpui::test]
@@ -614,4 +671,332 @@ fn settings_projects_new_edit_delete_via_actions(cx: &mut TestAppContext) {
     assert_eq!(str_param(&deletes[0], "name"), "fleetd");
     w.update(s.cx, |_, window, _| window.remove_window())
         .unwrap();
+}
+
+#[gpui::test]
+fn a_daemon_without_projects_never_leaves_the_window_in_a_project(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GuiState::default();
+    let rent = crate::core::tabs::Tabs::single_at(PaneId(5));
+    state.set_project_tabs(&Target::Local, Some("rent"), &rent);
+    state.set_current_project(&Target::Local, Some("rent"));
+    state.save(dir.path()).unwrap();
+    // An old daemon: no actions at all.
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    // Until it is known, All is offered as the way out.
+    assert!(s.app.read_with(s.cx, |a, _| a.offers_projects()));
+    assert!(drawn(&mut s, "project-picker"));
+    connect(&mut s);
+    assert_eq!(s.app.read_with(s.cx, |a, _| a.project().clone()), None);
+    // The keyboard is in All's focused pane.
+    let pane = focused(&mut s);
+    let focused_view = s.cx.update(|window, cx| {
+        let app = AppState::global(cx).unwrap();
+        let view = app.read(cx).pane_view(pane).unwrap().clone();
+        view.read(cx).focus_handle().is_focused(window)
+    });
+    assert!(focused_view);
+    // rent's tabs stay saved for later.
+    s.cx.executor().advance_clock(SAVE_DEBOUNCE * 2);
+    s.cx.run_until_parked();
+    let saved = GuiState::load(dir.path());
+    assert_eq!(
+        saved.saved_project_tabs(&Target::Local, Some("rent")),
+        Some(rent)
+    );
+}
+
+#[gpui::test]
+fn a_failed_list_falls_back_to_all_and_settings_says_why(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    switch(&mut s, named_view("rent"));
+    fake.action_answers.lock().unwrap().remove("projects.ls");
+    s.app.update(s.cx, |a, cx| a.fetch_projects(cx));
+    s.cx.run_until_parked();
+    assert_eq!(s.app.read_with(s.cx, |a, _| a.project().clone()), None);
+    let error = s
+        .app
+        .read_with(s.cx, |a, _| a.projects_error().map(str::to_owned));
+    assert_eq!(error.as_deref(), Some("no action projects.ls"));
+    // Settings › Projects shows it instead of "Listing…" (it reads
+    // `projects_error`); it opens and draws with it.
+    let w = settings(&mut s);
+    let section = w.read_with(s.cx, |w, _| w.section()).unwrap();
+    assert_eq!(section, crate::core::settings::Section::Projects);
+    w.update(s.cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[gpui::test]
+fn only_the_latest_list_is_taken(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    switch(&mut s, named_view("rent"));
+    // An older list (rent missing) answers alongside a newer one.
+    answer_ls(
+        &fake,
+        r#"{"projects":[{"name":"fleetd","folders":["/dev/fleetd"]}]}"#,
+    );
+    s.app.update(s.cx, |a, cx| a.fetch_projects(cx));
+    answer_ls(&fake, LS);
+    s.app.update(s.cx, |a, cx| a.fetch_projects(cx));
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.app.read_with(s.cx, |a, _| a.project().clone()),
+        named_view("rent")
+    );
+    assert_eq!(s.app.read_with(s.cx, |a, _| a.projects().len()), 2);
+}
+
+#[gpui::test]
+fn a_spawn_request_from_another_project_names_its_asker(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    switch(&mut s, named_view("fleetd"));
+    *fake.pending.lock().unwrap() = vec![fleet_proto::PendingSpawn {
+        id: 40,
+        parent: 2,
+        program: "claude".into(),
+        cwd: "/dev/rent".into(),
+        ..Default::default()
+    }];
+    list(&mut s, &fake, agents_in_projects());
+    assert!(drawn(&mut s, "pending-spawn-40"));
+    let askers = s.ws.read_with(s.cx, |w, _| w.drawn_askers.clone());
+    assert_eq!(askers.len(), 1);
+    assert!(askers[0].is_some(), "the asker (agent 2, in rent) is named");
+}
+
+/// Lands the focused pane's spawn as agent `id` and lists it with `rows`.
+fn land(s: &mut Setup<'_>, fake: &Fake, id: u64, rows: Vec<AgentRow>) {
+    let pane = focused(s);
+    attach_model(fake, pane, id);
+    s.ui.try_send(UiEvent::PaneChanged(pane)).unwrap();
+    s.cx.run_until_parked();
+    list(s, fake, rows);
+}
+
+fn stamps(fake: &Fake) -> Vec<(u64, String)> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::SetLabels(id, set, _) => set
+                .into_iter()
+                .find(|(k, _)| k == "project")
+                .map(|(_, v)| (id, v)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn a_worktree_spawn_waits_for_its_git_facts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    s.app.update(s.cx, |a, _| a.stamp_later(30));
+    // Listed in a worktree outside every folder, git facts not in yet:
+    // waits (quiet and other lists in between).
+    let mut rows = agents_in_projects();
+    rows.push(row(30, "/tmp/fleetd-wt/fix", 30));
+    for _ in 0..4 {
+        list(&mut s, &fake, rows.clone());
+        rows[0].last_line.push('.');
+    }
+    assert!(stamps(&fake).is_empty());
+    let n = rows.len() - 1;
+    rows[n].info.git = Some(fleet_proto::GitInfo {
+        main_checkout: "/dev/fleetd".into(),
+        ..Default::default()
+    });
+    list(&mut s, &fake, rows);
+    assert_eq!(stamps(&fake), [(30, "fleetd".to_owned())]);
+}
+
+#[gpui::test]
+fn a_restart_by_the_user_stamps_its_successor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    s.app.update(s.cx, |a, _| a.restart(2));
+    s.ui.try_send(UiEvent::AgentRemoved {
+        agent_id: 2,
+        replaced_by: Some(20),
+    })
+    .unwrap();
+    s.cx.run_until_parked();
+    let mut rows = agents_in_projects();
+    rows[1] = row(20, "/dev/rent/web", 20);
+    list(&mut s, &fake, rows.clone());
+    assert_eq!(stamps(&fake), [(20, "rent".to_owned())]);
+    // An agent's restart (not asked here) is not stamped.
+    s.ui.try_send(UiEvent::AgentRemoved {
+        agent_id: 1,
+        replaced_by: Some(21),
+    })
+    .unwrap();
+    s.cx.run_until_parked();
+    rows[0] = row(21, "/dev/fleetd", 21);
+    list(&mut s, &fake, rows);
+    assert_eq!(stamps(&fake).len(), 1);
+}
+
+#[gpui::test]
+fn a_role_spawn_is_stamped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    s.app
+        .update(s.cx, |a, cx| {
+            a.spawn_role(
+                fleet_proto::SpawnRole {
+                    name: "reviewer".into(),
+                    cwd: "/dev/fleetd".into(),
+                    ..Default::default()
+                },
+                cx,
+            )
+        })
+        .unwrap();
+    let mut rows = agents_in_projects();
+    rows.push(row(31, "/dev/fleetd", 31));
+    land(&mut s, &fake, 31, rows);
+    assert_eq!(stamps(&fake), [(31, "fleetd".to_owned())]);
+}
+
+#[gpui::test]
+fn a_duplicate_is_stamped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    pick_row(&mut s, 2, RowMenuItem::Duplicate);
+    assert!(s.ws.read_with(s.cx, |w, _| w.sheet().is_some()));
+    s.cx.simulate_keystrokes("enter");
+    s.cx.run_until_parked();
+    assert_eq!(last_spawn(&fake).cwd, "/dev/rent/web");
+    let mut rows = agents_in_projects();
+    rows.push(row(32, "/dev/rent/web", 32));
+    land(&mut s, &fake, 32, rows);
+    assert_eq!(stamps(&fake), [(32, "rent".to_owned())]);
+}
+
+#[gpui::test]
+fn a_new_worktree_spawn_is_stamped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    let result = ActionResult {
+        outcome: Some(Outcome::Spawned(Box::new(fleet_proto::ActionSpawned {
+            agent: Some(fleet_proto::AgentInfo {
+                id: 33,
+                ..Default::default()
+            }),
+            message: String::new(),
+        }))),
+    };
+    s.ws.update_in(s.cx, |ws, window, cx| {
+        ws.action_done(
+            fleet_proto::RunAction::default(),
+            "New Agent in Worktree".into(),
+            super::super::workflow_ui::Origin::NewAgent,
+            Ok(result),
+            window,
+            cx,
+        )
+    });
+    s.cx.run_until_parked();
+    let mut rows = agents_in_projects();
+    let mut wt = row(33, "/tmp/rent-wt/fix", 33);
+    wt.info.git = Some(fleet_proto::GitInfo {
+        main_checkout: "/dev/rent".into(),
+        ..Default::default()
+    });
+    rows.push(wt);
+    list(&mut s, &fake, rows);
+    assert_eq!(stamps(&fake), [(33, "rent".to_owned())]);
+}
+
+#[gpui::test]
+fn parked_panes_follow_restarts_and_removals(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    // All shows agent 1 in pane 1; then rent is shown.
+    s.app.update(s.cx, |a, cx| a.show_agent(1, cx));
+    s.cx.run_until_parked();
+    switch(&mut s, named_view("rent"));
+    let parked = |s: &mut Setup<'_>| {
+        s.app.read_with(s.cx, |a, _| {
+            a.parked_tabs(&None).and_then(|t| t.agent(PaneId(1)))
+        })
+    };
+    assert_eq!(parked(&mut s), Some(1));
+    s.ui.try_send(UiEvent::AgentRemoved {
+        agent_id: 1,
+        replaced_by: Some(41),
+    })
+    .unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(parked(&mut s), Some(41));
+    assert!(fake.calls().contains(&Call::Attach(PaneId(1), 41)));
+    s.ui.try_send(UiEvent::AgentRemoved {
+        agent_id: 41,
+        replaced_by: None,
+    })
+    .unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(parked(&mut s), None);
+    switch(&mut s, None);
+    assert_eq!(shown(&mut s, PaneId(1)), None);
+}
+
+#[gpui::test]
+fn a_reconnect_keeps_parked_views_and_lists_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    switch(&mut s, named_view("rent"));
+    s.cx.simulate_keystrokes("cmd-d");
+    let rent = panes(&mut s);
+    switch(&mut s, named_view("fleetd"));
+    let before = ls_runs(&fake);
+    s.ui.try_send(UiEvent::Connection(ConnState::Disconnected {
+        retry_in: Duration::from_secs(1),
+    }))
+    .unwrap();
+    connect(&mut s);
+    assert_eq!(ls_runs(&fake), before + 1);
+    assert_eq!(
+        s.app.read_with(s.cx, |a, _| a.project().clone()),
+        named_view("fleetd")
+    );
+    switch(&mut s, named_view("rent"));
+    assert_eq!(panes(&mut s), rent);
+}
+
+#[gpui::test]
+fn a_rename_never_overwrites_tabs_under_the_new_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    switch(&mut s, named_view("fleetd"));
+    let fleetd = panes(&mut s);
+    switch(&mut s, named_view("rent"));
+    s.cx.simulate_keystrokes("cmd-d");
+    let rent = panes(&mut s);
+    switch(&mut s, None);
+    // "fleetd" renamed to "rent"'s name is refused: both keep their tabs.
+    let moved = s
+        .app
+        .update(s.cx, |a, _| a.rename_project("fleetd", "rent"));
+    assert!(!moved);
+    switch(&mut s, named_view("rent"));
+    assert_eq!(panes(&mut s), rent);
+    switch(&mut s, named_view("fleetd"));
+    assert_eq!(panes(&mut s), fleetd);
 }

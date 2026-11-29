@@ -70,6 +70,10 @@ pub struct ListedRoles {
     pub seq: u64,
 }
 
+/// How long a user's spawn whose folder is in no project waits for its
+/// git facts before it is left unstamped (ADR 0143).
+pub const STAMP_WAIT: Duration = Duration::from_secs(5);
+
 /// Saved state is written once it has been still this long.
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -604,8 +608,11 @@ pub struct AppState {
     projects: Vec<Project>,
     /// `projects.ls` answered this session.
     projects_listed: bool,
-    /// A `projects.ls` is on its way.
-    projects_asked: bool,
+    /// Bumped by every `projects.ls` asked: only the latest one's answer
+    /// is taken (an older one arriving late would undo a newer list).
+    projects_gen: u64,
+    /// Why the last `projects.ls` failed (Settings › Projects says so).
+    projects_error: Option<String>,
     /// Which project each agent is in: computed when the agent list or
     /// the project list changes, never per frame.
     membership: Membership,
@@ -620,9 +627,11 @@ pub struct AppState {
     project_chip: (gpui::SharedString, Option<gpui::SharedString>),
     /// The window drew its first frame.
     painted: bool,
-    /// The user's spawns not yet stamped `project=` (ADR 0140), with the
-    /// lists seen since.
-    to_stamp: HashMap<u64, u8>,
+    /// The user's spawns not yet stamped `project=` (ADR 0140), with when
+    /// they were asked for.
+    to_stamp: HashMap<u64, Instant>,
+    /// Agents the user restarted: their successors are stamped too.
+    restarted: HashSet<u64>,
     _events: Task<()>,
 }
 
@@ -699,7 +708,8 @@ impl AppState {
             parked: Parked::default(),
             projects: Vec::new(),
             projects_listed: false,
-            projects_asked: false,
+            projects_gen: 0,
+            projects_error: None,
             membership: Membership::default(),
             project_rows: Vec::new(),
             seen_ended: HashMap::new(),
@@ -707,6 +717,7 @@ impl AppState {
             project_chip: ("All".into(), None),
             painted: false,
             to_stamp: HashMap::new(),
+            restarted: HashSet::new(),
             _events: events,
         };
         s.refresh_role_chips();
@@ -768,9 +779,11 @@ impl AppState {
         // Projects are the daemon's: the new one lists its own.
         self.projects.clear();
         self.projects_listed = false;
-        self.projects_asked = false;
+        self.projects_gen += 1;
+        self.projects_error = None;
         self.seen_ended.clear();
         self.to_stamp.clear();
+        self.restarted.clear();
         self.panes.clear();
         self.diff_panes.clear();
         self.actions = Actions::Unknown;
@@ -1061,8 +1074,17 @@ impl AppState {
                     let quiet = only_activity_changed(&self.agents, &rows);
                     let before = std::mem::replace(&mut self.agents, rows);
                     self.refresh_role_chips();
-                    self.refresh_membership();
-                    self.stamp_spawns();
+                    if !quiet {
+                        // Membership only when what it is computed from
+                        // changed; ended agents and statuses move badges.
+                        if projects::inputs_changed(&before, &self.agents) {
+                            self.membership.update(&self.agents, &self.projects);
+                        }
+                        self.refresh_badges();
+                        self.stamp_spawns();
+                    }
+                    // The rows' output previews are new either way.
+                    self.refresh_project_rows();
                     if self.live {
                         let exited = feedback::newly_exited(&before, &self.agents);
                         self.show_exits(exited, cx);
@@ -1153,6 +1175,13 @@ impl AppState {
                         }
                     }
                     layout |= self.follow_removed(agent_id, replaced_by, cx);
+                    // A restart the user asked for: its successor is a
+                    // user spawn, stamped like one (ADR 0143).
+                    if self.restarted.remove(&agent_id)
+                        && let Some(new) = replaced_by
+                    {
+                        self.stamp_later(new);
+                    }
                 }
                 UiEvent::LaunchDropped(pane) => self.launch_dropped(pane, cx),
                 UiEvent::Connection(state) => {
@@ -1970,7 +1999,8 @@ impl AppState {
     }
 
     /// Restarts an exited agent from the sidebar: panes showing it follow.
-    pub fn restart(&self, agent_id: u64) {
+    pub fn restart(&mut self, agent_id: u64) {
+        self.restarted.insert(agent_id);
         self.session.restart(agent_id);
     }
 
@@ -2206,6 +2236,7 @@ impl AppState {
         let (cols, rows) = view.read(cx).grid().unwrap_or((80, 24));
         match self.session.restart_in_pane(pane, agent, cols, rows) {
             Ok(()) => {
+                self.restarted.insert(agent);
                 self.pane_sync.restart_started(pane, agent);
             }
             Err(e) => {
@@ -2609,6 +2640,12 @@ impl AppState {
         self.actions.has(fleet_client::projects::LS_ACTION)
     }
 
+    /// The picker and its palette rows are offered: the daemon has
+    /// projects, or a project view is shown (All is always a way out).
+    pub fn offers_projects(&self) -> bool {
+        self.has_projects() || self.project.is_some()
+    }
+
     /// `projects.ls` answered this session.
     pub fn projects_listed(&self) -> bool {
         self.projects_listed
@@ -2763,27 +2800,50 @@ impl AppState {
     /// daemon is known to have them; again on reconnect, after the GUI's
     /// own edits and when the picker opens.
     pub fn fetch_projects(&mut self, cx: &mut Context<Self>) {
-        let has = self.actions.has(fleet_client::projects::LS_ACTION);
-        if !self.painted || !self.live || !has || self.projects_asked {
+        if !self.painted || !self.live || !self.has_projects() {
             return;
         }
-        self.projects_asked = true;
+        self.projects_gen += 1;
+        let generation = self.projects_gen;
         let job = self.session.run_action(projects::ls_call());
         let epoch = self.session_epoch;
         cx.spawn(async move |this, cx| {
             let listed = cx.background_executor().spawn(async move { job() }).await;
             let _ = this.update(cx, |s, cx| {
-                if s.session_epoch != epoch {
+                // Another target, or a newer list asked meanwhile.
+                if s.session_epoch != epoch || s.projects_gen != generation {
                     return;
                 }
-                s.projects_asked = false;
                 match projects::ls_outcome(listed) {
-                    Ok(ps) => s.set_projects(ps, cx),
-                    Err(e) => eprintln!("fleet-gui: cannot list projects: {e}"),
+                    Ok(ps) => {
+                        s.projects_error = None;
+                        s.set_projects(ps, cx);
+                    }
+                    Err(e) => {
+                        eprintln!("fleet-gui: cannot list projects: {e}");
+                        s.projects_error = Some(e);
+                        s.no_projects(cx);
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    /// Why the last `projects.ls` failed, if it did.
+    pub fn projects_error(&self) -> Option<&str> {
+        self.projects_error.as_deref()
+    }
+
+    /// The daemon has no projects to show (no projects workflow, or its
+    /// list failed): a project view falls back to All, its tabs kept
+    /// saved for later, so the window is never stuck in a view it
+    /// cannot leave.
+    fn no_projects(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_some() {
+            self.switch_project(None, cx);
+            cx.notify();
+        }
     }
 
     /// The daemon's projects arrived. A project renamed elsewhere takes
@@ -2823,19 +2883,23 @@ impl AppState {
 
     /// Project `old` is now `new`: its saved tabs, open tabs and the view
     /// shown follow. True if anything moved.
+    /// Nothing moves when `new` already has tabs (saved, open or shown):
+    /// they are never overwritten, and the old ones stay saved under
+    /// `old`.
     pub fn rename_project(&mut self, old: &str, new: &str) -> bool {
-        let key = self.target.to_string();
-        let saved = self
-            .gui_state
-            .project_tabs
-            .get(&key)
-            .is_some_and(|m| m.contains_key(old));
+        let saved = self.gui_state.has_project_tabs(&self.target, old);
         let parked = self.parked.get(&Some(old.to_owned())).is_some();
         let shown = self.project.as_deref() == Some(old);
         if !saved && !parked && !shown {
             return false;
         }
-        self.gui_state.rename_project(old, new);
+        let taken = self.gui_state.has_project_tabs(&self.target, new)
+            || self.parked.get(&Some(new.to_owned())).is_some()
+            || self.project.as_deref() == Some(new);
+        if taken {
+            return false;
+        }
+        self.gui_state.rename_project(&self.target, old, new);
         self.parked.rename(old, new);
         if shown {
             self.project = Some(new.to_owned());
@@ -2848,15 +2912,16 @@ impl AppState {
 
     /// The user's spawn `agent` landed: it gets `project=` once listed.
     pub fn stamp_later(&mut self, agent: u64) {
-        self.to_stamp.insert(agent, 0);
+        self.to_stamp.insert(agent, Instant::now());
         self.stamp_spawns();
     }
 
     /// Stamps `project=` on the user's spawns the daemon now lists, when
     /// their folder (its real path, on this Mac) or their repository's
     /// main checkout is in a project and they have no `project` label and
-    /// no parent (ADR 0140). One waiting for its git facts gets a few
-    /// lists; then it is left to membership by folder.
+    /// no parent (ADR 0140). One whose folder is in no project waits for
+    /// its git facts (a worktree's main checkout) for up to
+    /// [`STAMP_WAIT`]; then it is left to membership by folder.
     fn stamp_spawns(&mut self) {
         if self.to_stamp.is_empty() || !self.projects_listed {
             return;
@@ -2864,10 +2929,10 @@ impl AppState {
         let local = self.target == Target::Local;
         let mut stamps = Vec::new();
         let mut done = Vec::new();
-        for (id, lists) in &mut self.to_stamp {
+        for (id, asked) in &self.to_stamp {
+            let waited = asked.elapsed() >= STAMP_WAIT;
             let Some(row) = self.agents.iter().find(|r| r.info.id == *id) else {
-                *lists += 1;
-                if *lists > 3 {
+                if waited {
                     done.push(*id);
                 }
                 continue;
@@ -2882,8 +2947,8 @@ impl AppState {
                     stamps.push((*id, p.to_owned()));
                     done.push(*id);
                 }
-                None if row.info.git.is_some() || *lists >= 2 => done.push(*id),
-                None => *lists += 1,
+                None if row.info.git.is_some() || waited => done.push(*id),
+                None => {}
             }
         }
         for id in done {
@@ -2932,7 +2997,6 @@ impl AppState {
                     {
                         s.layout_changed(cx);
                     }
-                    s.projects_asked = false;
                     s.fetch_projects(cx);
                 }
             });
@@ -2964,10 +3028,17 @@ impl AppState {
                     Ok(actions) => {
                         s.actions = actions;
                         s.fetch_projects(cx);
+                        if !s.has_projects() {
+                            s.no_projects(cx);
+                        }
                         s.refresh_chrome(cx);
                         cx.notify();
                     }
-                    Err(e) => eprintln!("fleet-gui: cannot list actions: {e}"),
+                    Err(e) => {
+                        eprintln!("fleet-gui: cannot list actions: {e}");
+                        // No workflows known: no projects either.
+                        s.no_projects(cx);
+                    }
                 }
             });
         })

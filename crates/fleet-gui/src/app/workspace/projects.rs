@@ -33,7 +33,7 @@ impl Workspace {
             return;
         }
         let app = self.app.read(cx);
-        if !app.has_projects() {
+        if !app.offers_projects() {
             return;
         }
         let rows = project_items(app.projects(), app.badges(), app.project());

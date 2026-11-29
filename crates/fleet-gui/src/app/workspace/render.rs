@@ -324,6 +324,7 @@ impl Render for Workspace {
         }
         let data = SidebarData {
             rows,
+            all_rows: &app.agents,
             now_ms: now_ms(),
             titles,
             marks: app.tab_marks(),
@@ -343,6 +344,11 @@ impl Render for Workspace {
         #[cfg(test)]
         {
             self.drawn_rows = super::DrawnRow::of(&data);
+            self.drawn_askers = data
+                .pending
+                .iter()
+                .map(|p| crate::app::sidebar_view::pending_asker(data.all_rows, p, data.titles))
+                .collect();
         }
         let sidebar = render_sidebar(data, &theme, cx);
         // The sidebar is hidden under the graph: its spawn requests float
@@ -395,7 +401,7 @@ impl Render for Workspace {
                 tabs: self.tab_labels(cx),
                 active_tab: app.tabs().active(),
                 graph: self.graph_shown,
-                project: (app.is_live() && app.has_projects()).then(|| ProjectChip {
+                project: (app.is_live() && app.offers_projects()).then(|| ProjectChip {
                     title: app.project_chip().0.clone(),
                     badge: app.project_chip().1.clone(),
                 }),

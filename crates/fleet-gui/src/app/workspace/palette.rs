@@ -89,7 +89,7 @@ impl Workspace {
         );
         rows.extend(self.palette_changes(cx));
         let app = self.app.read(cx);
-        if app.has_projects() {
+        if app.offers_projects() {
             rows.extend(project_items(app.projects(), app.badges(), app.project()));
         }
         rows.into_iter().unzip()
@@ -130,7 +130,7 @@ impl Workspace {
             can_show_changes: agent.is_some_and(|id| self.offers_changes(id, cx)),
             can_archive: agent.is_some_and(|id| self.offers_archive(id, cx)),
             has_actions: !app.actions().all().is_empty(),
-            has_projects: app.has_projects(),
+            has_projects: app.offers_projects(),
         }
     }
 
