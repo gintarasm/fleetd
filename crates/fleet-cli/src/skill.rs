@@ -251,4 +251,25 @@ mod tests {
         // Agents are refused `fleet node …`; the skill must not teach it.
         assert!(!SKILL.contains("fleet node"), "skill mentions fleet node");
     }
+
+    #[test]
+    fn covers_the_m4b_roles_contract() {
+        for needle in [
+            "## Roles",
+            "fleet role list",
+            "fleet role show",
+            "fleet role show --agent $FLEET_AGENT_ID",
+            "fleet spawn --role",
+            "--var",
+            "fleet.role",
+            "`manages = \"fleet\"`",
+            "root shells",
+            "spawnable only by",
+            "~/.fleet/roles/",
+            ".fleet/roles/",
+            "never approves spawns",
+        ] {
+            assert!(SKILL.contains(needle), "skill does not mention {needle}");
+        }
+    }
 }

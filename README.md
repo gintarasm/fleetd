@@ -215,6 +215,7 @@ fleet rm --exited --label project=fleetd --label role=coder
 
 - Only exited or lost agents can be restarted or removed; running ones are refused. `fleet rm` exits non-zero if any id was refused.
 - The environment given at spawn is not stored, so a restarted agent gets the daemon's base environment, not the original `--env`.
+- An agent started from a [role](#roles) is restarted from the role as it is now.
 - Ids are never reused.
 - An older daemon answers "the daemon is too old to restart/remove agents".
 
@@ -229,14 +230,14 @@ fleet skill uninstall                # removes it (takes the same --agent and --
 fleet skill print                    # prints the skill
 ```
 
-The skill teaches an agent (Claude Code or omp) to use `fleet`: list agents (`ls --json`), read another agent's `screen` or `history`, `spawn` or `kill` agents when you ask it to, and coordinate with `report`, `wait`, `message`/`inbox` and `lease` (see [Agents that spawn agents](#agents-that-spawn-agents)); `send` is the fallback for an agent that does not read its inbox. Each agent knows its own id from `$FLEET_AGENT_ID`. The skill is built into the `fleet` binary, so re-running `install` after an upgrade updates it. It does not need a running daemon. `--agent` defaults to `claude`. `--project` is Claude Code only: omp has no known project skill folder, so `--agent omp --project` is an error. The GUI's "Install agent skill" runs `--agent detected` on its target and says which agents it installed for.
+The skill teaches an agent (Claude Code or omp) to use `fleet`: list agents (`ls --json`), read another agent's `screen` or `history`, `spawn` or `kill` agents when you ask it to, start [roles](#roles), and coordinate with `report`, `wait`, `message`/`inbox` and `lease` (see [Agents that spawn agents](#agents-that-spawn-agents)); `send` is the fallback for an agent that does not read its inbox. Each agent knows its own id from `$FLEET_AGENT_ID`. The skill is built into the `fleet` binary, so re-running `install` after an upgrade updates it. It does not need a running daemon. `--agent` defaults to `claude`. `--project` is Claude Code only: omp has no known project skill folder, so `--agent omp --project` is an error. The GUI's "Install agent skill" runs `--agent detected` on its target and says which agents it installed for.
 
 ### Agents that spawn agents
 
 An agent that runs `fleet` is known to `fleetd` by its session (the process tree under the agent), then by `FLEET_AGENT_TOKEN`. Anything else, such as your own terminal or a GUI terminal, is **you**. Design: [0072](docs/decisions/0072-agent-identity-by-session.md), [0033](docs/decisions/0033-satellite-milestone.md), [0034](docs/decisions/0034-agent-communication.md); the spec is [`docs/superpowers/specs/2026-11-16-m3-satellite-design.md`](docs/superpowers/specs/2026-11-16-m3-satellite-design.md).
 
 - **`fleet.parent`:** an agent's spawn gets the reserved label `fleet.parent=<its id>`. That is how the tree is built. A child keeps running when its parent ends. A parent that is gone (or not visible to the caller) makes the agent a root. Agents started before M3 are roots.
-- **Scope:** an agent may act only on its **descendants** (children, their children, … including ended ones). `ls` and `tree` list only those, with no error. `screen`, `history`, `attach`, `send`, `kill`, `restart` and `rm` on any other agent are refused. `label`, `rename`, `logs` and `daemon` are refused for agents. `spawn` is allowed: the child gets the parent's labels (not `name`) plus new keys; changing a key the parent has is refused. You are never limited.
+- **Scope:** an agent may act only on its **descendants** (children, their children, … including ended ones); an overseer [role](#spawnable_by-and-manages) widens this to every agent on the daemon. `ls` and `tree` list only those, with no error. `screen`, `history`, `attach`, `send`, `kill`, `restart` and `rm` on any other agent are refused. `label`, `rename`, `logs` and `daemon` are refused for agents. `spawn` is allowed: the child gets the parent's labels (not `name`) plus new keys; changing a key the parent has is refused. You are never limited.
 - **Refusals** are errors starting `forbidden:` and exit code **3**.
 - **Not a sandbox.** A process of the same OS user that deliberately detaches from the agent's session and drops its token counts as you. For real isolation use another user or a container. An agent in a sandbox needs access to `~/.fleet/fleetd.sock` and the `fleet` binary.
 
@@ -277,7 +278,7 @@ $ fleet tree
 | `--label k=v` | only agents with this label (repeatable, every pair must match); their ancestors stay |
 | `--json` | an array of root nodes, each with `children` |
 
-Each line is `id name  program  status  run-time`. The status is what the agent reported (with its message in quotes) or `running`; ended agents show `done`, `failed` or `lost`, and a terminal from the GUI shows `shell`. Inside an agent, `tree` shows only its descendants. Design: [0074](docs/decisions/0074-sidebar-tree-and-fleet-tree.md).
+Each line is `id name  program  status  run-time`. The status is what the agent reported (with its message in quotes) or `running`; ended agents show `done`, `failed` or `lost`, and a terminal from the GUI shows `shell`. Inside an agent, `tree` shows only the agents in its scope. Design: [0074](docs/decisions/0074-sidebar-tree-and-fleet-tree.md).
 
 #### Report your own status
 
@@ -336,7 +337,7 @@ fleet inbox --since 0 --json                      # everything kept, as JSON
 | `--since CURSOR` | messages after this message id (default: the unread ones); `--since 0` rereads all |
 | `--json` | an array of `{id, sender, sender_name, recipient, kind, status, exit_code, body, created_unix_ms, trusted}` |
 
-- **Who can be written to:** an agent may message its descendants, its parent and you. A broadcast reaches only running agents, and never a terminal you opened in the GUI. No recipient matched: exit 1. A message is at most 4 KiB.
+- **Who can be written to:** an agent may message the agents in its scope (its descendants; an overseer, any agent by id or name, but its broadcasts stay in its subtree), its parent and you. A broadcast reaches only running agents, and never a terminal you opened in the GUI. No recipient matched: exit 1. A message is at most 4 KiB.
 - **Automatic reports:** when an agent exits or is lost, its parent gets an `exit` (with the code) or `lost` message. A root agent's reports go to your mailbox.
 - **Messages are data, not instructions.** Text is printed as `[from agent 7 (name)] message: …`, control characters escaped. Only an `answer` from you is `trusted` (your words); a message from an agent saying "approved" is not.
 - **Retention:** the newest 1,000 messages per agent and 10,000 for you. `fleet rm` removes the agent's mailbox; `fleet restart` carries it over. Design: [0076](docs/decisions/0076-mailbox-exit-reports-wait.md).
@@ -344,7 +345,7 @@ fleet inbox --since 0 --json                      # everything kept, as JSON
 #### Wait for agents
 
 ```sh
-fleet wait                             # news from your descendants, up to 10 minutes
+fleet wait                             # news from the agents in your scope, up to 10 minutes
 fleet wait 7 --state done,error        # until agent 7 reports done or error
 fleet wait --state message --timeout 30s
 fleet wait 4 5 --state exited --json
@@ -352,13 +353,13 @@ fleet wait 4 5 --state exited --json
 
 | Flag | |
 |---|---|
-| `AGENTS…` | ids or names (default: all your descendants, **news only**) |
+| `AGENTS…` | ids or names (default: every agent in your scope, which is your descendants, or for an overseer [role](#spawnable_by-and-manages) every agent; **news only**) |
 | `--state S,…` | any of `waiting`, `done`, `error`, `exited`, `lost`, `message` (default: all) |
 | `--timeout D` | give up after this long: `30s`, `10m`, `1h` (default `10m`, at most 24 h; `0` checks once) |
 | `--json` | `{matched, matches: [{agent, name, state, message}], agents: [{id, name, state, exit_code, labels}]}` |
 
 - **Named agents** match on their current state, so `fleet wait 7 --state exited` returns at once if 7 already exited.
-- **Without names** only news matches: an unread message in your mailbox, or a descendant reaching a state while you wait. A child that exited before you started waiting is not missed, since its exit report waits unread in your mailbox. `wait` does not mark anything read; `fleet inbox` does.
+- **Without names** only news matches: an unread message in your mailbox, or an agent in your scope reaching a state while you wait. A child that exited before you started waiting is not missed, since its exit report waits unread in your mailbox. `wait` does not mark anything read; `fleet inbox` does.
 - `waiting` matches both a reported and an inferred wait. `message` matches a message, question or answer (with names: from those agents only).
 - Exit 0 on a match, 1 on a timeout (the current states are printed). Long waits survive a `fleet daemon restart`. Up to 16 waits at once per connection.
 
@@ -383,8 +384,107 @@ fleet lease ls [--json]                                    # NAME HOLDER HELD EX
 - The command's exit code is yours (128+n for a signal, 127 not found, 126 not executable). `fleet lease` passes SIGTERM and SIGHUP on and ignores Ctrl-C itself, so the lease never outlives the command.
 - Released when: you release it, the holding agent exits or is lost, the connection closes (the `--` form), or the TTL runs out. Your own `acquire` needs `--ttl`; an agent's does not. Only the holder, or you, can release (an agent releasing someone else's gets exit 3).
 - A lease named `acquire`, `release` or `ls` cannot use the `--` form; use `fleet lease acquire <name>`.
-- Leases survive `fleet daemon restart`; waiters re-queue at the back. In `lease ls`, an agent sees a holder outside its subtree only as hidden. The `perf-wall` CI job and `fleet-perf run --suite wall` take the lease `perf-wall`.
+- Leases survive `fleet daemon restart`; waiters re-queue at the back. In `lease ls`, an agent sees a holder outside its scope only as hidden. The `perf-wall` CI job and `fleet-perf run --suite wall` take the lease `perf-wall`.
 - Exit codes: 0, 1 busy or not held, 2 usage or other error, 3 forbidden. Design: [0077](docs/decisions/0077-leases.md).
+
+### Roles
+
+A **role** is a reusable agent template: a program, its instructions, a folder, labels and who may start it. Write one once, then start it by name from the CLI, from another agent or from the GUI. `fleetd` reads and resolves roles, so every client gets the same definition. Files are read when asked for, so an edit applies at the next use. No roles are shipped except the program defaults below. Design: [0130](docs/decisions/0130-roles-v1.md), [0131](docs/decisions/0131-m4b-roles.md); the spec is [`docs/superpowers/specs/2026-11-29-m4b-roles-design.md`](docs/superpowers/specs/2026-11-29-m4b-roles-design.md).
+
+```sh
+fleet role list                          # NAME SOURCE PROGRAM VARS DESCRIPTION
+fleet role list --cwd ~/src/app --json   # project roles as seen from that folder
+fleet role show overseer                 # the definition and its instructions
+fleet role show --agent 7                # what agent 7 was started with, and whether the role has changed since
+fleet spawn --role overseer
+fleet spawn --role coder --var issue=212 "also update the README"
+```
+
+#### Where roles come from
+
+| Source | Location |
+|---|---|
+| user | `~/.fleet/roles/*.toml` (the daemon's `--state-dir`) |
+| preset | `[[gui.presets]]` in `~/.fleet/config.toml` |
+| built-in | `claude`, `claude-continue`, `codex` and `omp`, for each program the daemon finds |
+| project | `<repo>/.fleet/roles/*.toml`, in the nearest folder at or above the spawn's folder that has a `.git` entry, so a linked worktree reads its own branch's copy |
+
+- The file name is the role name.
+- **Precedence** on a name clash: user, then preset, then built-in, then project. A repository can add roles but never replace one of yours. The loser is listed as `(shadowed by …)`.
+- A file with a mistake, an unknown key included, is listed with its error and cannot be spawned. It still takes its name.
+- **Project roles** are ordinary repository files, changed by pull request like code. Anyone who can edit the repository, agents included, can edit them, so treat them as you would a script in it. They cannot set `manages = "fleet"`. `~/.fleet/roles/` is yours: agents are not meant to edit it.
+- **Presets are now roles.** `[[gui.presets]]` is deprecated but still works: the daemon reads each one as a role named after its `name` ("Claude (continue)" becomes `claude-continue`). Move them to `~/.fleet/roles/`. A `presets` key in `[gui]`, `presets = []` included, turns the built-ins off. A preset with an unknown key, or a `name` or `fleet.*` label, is now a load error.
+
+#### A role file
+
+| Key | |
+|---|---|
+| `description` | shown in lists (at most 200 characters) |
+| `program` | **required:** the command, as an array |
+| `instructions` or `instructions_text` | a file next to the role file, or the text itself (at most 64 KiB) |
+| `cwd` | the folder: absolute or `~/…`; a project role may use a path relative to the checkout |
+| `worktree` | `true` starts each agent in a new [git worktree](#worktrees-fleet-wt) |
+| `labels`, `env` | tables of strings (no `fleet.*` or `name` labels, no `FLEET_*` variables) |
+| `name` | the agent's name; may use the vars, and `{n}` for the first free number (`reviewer-{n}`) |
+| `vars` | names that must be given at spawn; `{var}` in the instructions and in `name` is replaced, and any other `{…}` stays as written |
+| `spawnable_by` | `"any"` (default), or a list of `"user"` and role names |
+| `manages` | `"descendants"` (default) or `"fleet"` |
+
+For example, an overseer that only you can start, with its brief in `~/.fleet/roles/overseer.md`:
+
+```toml
+# ~/.fleet/roles/overseer.toml
+description  = "Oversees the fleet: briefs workers, reviews, never merges"
+program      = ["claude"]
+instructions = "overseer.md"
+cwd          = "~/Developer/fleetd"
+name         = "overseer"
+spawnable_by = ["user"]
+manages      = "fleet"
+```
+
+And a worker that the repository ships, which you and the overseer can start:
+
+```toml
+# <repo>/.fleet/roles/coder.toml
+description       = "Implements one issue"
+program           = ["claude"]
+instructions_text = "Implement issue #{issue}. Report with fleet report."
+worktree          = true
+name              = "coder-{issue}"
+vars              = ["issue"]
+spawnable_by      = ["user", "overseer"]
+```
+
+#### Spawning a role
+
+```sh
+fleet spawn --role coder --var issue=212 --worktree --base origin/main "also update the README"
+```
+
+| With `--role` | |
+|---|---|
+| words after the options | the task prompt, not a command; it comes after the instructions |
+| `--var k=v` | one per var the role declares (repeatable; a missing or unknown one is an error) |
+| `--cwd D` | the agent's folder, and where project roles are looked up (without it: the role's `cwd`, else your folder, and roles are looked up from your folder) |
+| `--name N`, `--label k=v` | override the name; add labels (yours win over the role's, within an agent's usual label rules) |
+| `--worktree [--base REF] [--branch B]` | a new worktree even if the role does not ask for one; `--base` and `--branch` need `--worktree` on the command line, also for a role with `worktree = true` |
+| `--priority` | as for any spawn (it has no effect on a worktree spawn) |
+
+- **Instructions** reach `claude` and `omp` through `--append-system-prompt`, and `codex` through `-c developer_instructions=…`. Any other program gets them as its first argument, followed by the task prompt.
+- **`fleet.role`:** the agent gets the reserved label `fleet.role=<name>`. Nobody can change it, and the agent's own children do not inherit it. This includes built-in and preset roles; a plain `fleet spawn -- <command>` sets none. The daemon also stores a snapshot of what the agent was started with.
+- **Reading it back:** `fleet role show --agent <id>` shows the snapshot. An agent may do this for the agents in its scope, and for itself with `--agent $FLEET_AGENT_ID` (by id only; [0136](docs/decisions/0136-an-agent-reads-its-own-role.md)).
+- **Restart** uses the role's current definition with the same vars and prompt. If the role was deleted, no longer loads, or its vars changed, the agent restarts from the snapshot and `fleet restart` prints a note saying why. A restart never switches an agent between a user and a project role of the same name, or gives it `manages = "fleet"` that it did not have.
+- Quotas and [spawn approval](#quotas-and-spawn-approval) apply to agents' role spawns as to any other.
+- Exit codes: 0, 1 unknown role, 2 usage or other error (a load error, a missing var), 3 forbidden. `fleet role list` exits 0 even when a role has an error.
+
+#### `spawnable_by` and `manages`
+
+- **`spawnable_by`** is checked at every spawn and restart. `"user"` is you; any other entry is a role name and matches agents started from that role. A list without `"user"` refuses you too, and an agent with no role passes only `"any"`. In a user role, a name matches only agents whose own role is not a project role, so a repository's `overseer` cannot stand in for yours. A refusal is `forbidden: role x is spawnable only by …` (exit 3).
+- **`manages = "fleet"`** makes an overseer: its agent may act on **every agent on its daemon** (list, screen, history, attach, send, message by id, wait, kill, restart and remove), except your root shells (terminals you opened in the GUI) and itself. It still cannot change labels, approve spawns, answer your questions, read the daemon's log, restart the daemon, use `fleet node` or `fleet search`, use `fleet wt prune` or `--force`, or write roles. Its broadcasts (`--children`, `--descendants`, `--label`) stay in its own subtree, and quotas apply to it as to any agent. Only a user role with `spawnable_by = ["user"]` may say it.
+- This is not a sandbox: an agent runs as your user, with the limits described under [Agents that spawn agents](#agents-that-spawn-agents).
+
+In the GUI, roles appear in New agent, the split chooser, the command palette and Settings › Roles; see [Roles in the GUI](#roles-in-the-gui).
 
 ### Worktrees: `fleet wt`
 
@@ -525,6 +625,17 @@ Not yet verified by hand: connecting to a remote host over ssh, the "Start fleet
 | `cmd-shift-c` | Show Changes: the focused agent's diff, in a split beside it |
 | `cmd-c` / `cmd-v` | copy / paste |
 
+### Roles in the GUI
+
+[Roles](#roles) replace the old presets. The list is the connected daemon's, so over ssh you see the remote host's roles. With a daemon too old for roles, the GUI falls back to its own `[[gui.presets]]` and the programs on `PATH`. Design: [0135](docs/decisions/0135-m4b-gui-roles.md).
+
+- **New agent** has a button per role. A selected role shows its command, a field for each var (all are needed to spawn), Prompt, Name, extra Labels, the folder and New worktree. **Edit as command** copies the command and labels into a plain spawn, with no role.
+- **Split chooser:** keys 4 to 9 are the first six usable roles. A role without vars starts at once; one with vars shows as `Coder…` and opens New agent.
+- **Palette:** "New <role>…" for each usable role, and **Save as Role…** for the focused pane's agent.
+- **Settings › Roles** lists the roles, read-only, by source, with load errors, and can reveal `~/.fleet/roles` in Finder (local daemon only).
+- **Save as role…** (the sidebar and pane menus, the palette and New agent) writes a user role. Replacing a role file loses its comments.
+- An agent's role shows as a chip on its sidebar row, pane header and graph card. The sidebar filter takes `role:<name>`. **Duplicate** reopens New agent with the same role, vars and prompt.
+
 ### Changes and worktrees
 
 For agents in a git checkout (and a daemon with the `git-worktree` workflow):
@@ -589,7 +700,7 @@ A status item is always present: Show fleetd, the running agents, New agent…, 
 | `option_as_meta` | `"both"` | which Option sends Esc-prefixed keys: `left`, `right`, `both` or `none` (a bool still reads: `true` is `both`); the other Option types `#` `@` `€` on non-US layouts |
 | `agent_emoji` | `false` | each agent's emoji in place of its colour swatch (row) and terminal icon (pane header) |
 | `confirm_kill` | `true` | ask before killing an agent; the question's "Don't ask again" writes `false` |
-| `presets` | the agents found on `PATH` | one-click commands for New agent, the split chooser and the palette: `[[gui.presets]]` tables with `name`, `command` (an array) and optional `labels`; `[]` for none |
+| `presets` | absent | **deprecated:** the daemon reads these as [roles](#roles) (`[[gui.presets]]` tables with `name`, `command` (an array) and optional `labels`); setting the key, even to `[]`, turns the built-in roles off |
 
 For example:
 

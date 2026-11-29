@@ -313,10 +313,10 @@ pub(crate) async fn refusal(scope: &Scope, a: u64, kind: &Option<request::Kind>)
         // Roles (M4b): any caller may read them; the project's from any
         // folder it names (an agent has a shell that can read it anyway).
         Kind::ListRoles(_) => return None,
-        // By name: as `ListRoles`. By agent: the agent's own snapshot, so
-        // the agent must be in reach.
+        // By name: as `ListRoles`. By agent: that agent's snapshot, so the
+        // agent must be in reach, or be the caller itself (reading only, ADR 0136).
         Kind::ShowRole(r) => match r.target {
-            Some(fleet_proto::show_role::Target::AgentId(id)) => vec![id],
+            Some(fleet_proto::show_role::Target::AgentId(id)) if id != a => vec![id],
             _ => return None,
         },
         // Agents are not meant to edit roles (0130 §1; ADR 0131).
@@ -593,6 +593,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_agent_reads_its_own_role_and_no_one_elses_out_of_reach() {
+        let f = fixture();
+        let show = |id| {
+            Some(Kind::ShowRole(Box::new(fleet_proto::ShowRole {
+                target: Some(fleet_proto::show_role::Target::AgentId(id)),
+                from_dir: String::new(),
+            })))
+        };
+        // Either reach: itself (ADR 0136).
+        for a in [f.o, f.other, f.kid] {
+            let scope = scope_of(&f, a).await;
+            assert_eq!(refusal(&scope, a, &show(a)).await, None, "{a}");
+        }
+        // Anyone else still has to be in reach.
+        let scope = scope_of(&f, f.kid).await;
+        for id in [f.o, f.other, f.shell] {
+            let e = refusal(&scope, f.kid, &show(id)).await;
+            assert!(e.is_some_and(|e| e.starts_with(FORBIDDEN_PREFIX)), "{id}");
+        }
+        let fleet = scope_of(&f, f.o).await;
+        assert!(refusal(&fleet, f.o, &show(f.shell)).await.is_some());
     }
 
     #[tokio::test]

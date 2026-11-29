@@ -320,3 +320,170 @@ fn identities_survive_a_daemon_restart() {
     }
     assert_eq!(d.read("c.kill.code"), "3");
 }
+
+/// M4b end to end (the roles spec's "Tests"): the user's `overseer` role
+/// file and a repository's `coder`, started with `fleet spawn --role`.
+/// The agents are shell scripts that run the real `fleet`.
+#[test]
+fn an_overseer_role_runs_the_fleet_and_its_coder_restarts_from_the_snapshot() {
+    let d = Daemon::start("");
+    let repo = TempDir::new().unwrap();
+    let repo_path = repo.path().canonicalize().unwrap();
+    let repo_dir = repo_path.display().to_string();
+    std::fs::create_dir(repo_path.join(".git")).unwrap();
+    std::fs::create_dir_all(repo_path.join(".fleet/roles")).unwrap();
+    std::fs::create_dir(d.path("roles")).unwrap();
+
+    // The user's own agent, which the overseer did not spawn.
+    let other = d.ok(&["spawn", "--", "sleep", "600"]);
+    std::fs::write(d.path("other.id"), &other).unwrap();
+
+    // The coder tries to start a user-only role, then reads its own.
+    let coder_sh = d.script(
+        "coder.sh",
+        &[
+            capture("$F spawn --role overseer", "coder.overseer"),
+            capture("$F role show --agent $FLEET_AGENT_ID --json", "coder.self"),
+            "exec sleep 600".into(),
+        ]
+        .join("\n"),
+    );
+    let coder_toml = repo_path.join(".fleet/roles/coder.toml");
+    std::fs::write(
+        &coder_toml,
+        format!(
+            "program = [\"/bin/sh\", \"{coder_sh}\"]\ninstructions_text = \"fix #{{issue}}\"\n\
+             name = \"coder-{{issue}}\"\nvars = [\"issue\"]\n\
+             spawnable_by = [\"user\", \"overseer\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // The overseer starts a coder from its own folder, then acts on the
+    // user's agent.
+    let overseer_sh = d.script(
+        "overseer.sh",
+        &[
+            capture("$F spawn --role coder --var issue=1", "o.coder"),
+            capture("$F ls --json", "o.ls"),
+            capture(
+                "$F message $(cat $S/other.id) --json 'status?'",
+                "o.message",
+            ),
+            capture("$F kill $(cat $S/other.id)", "o.kill"),
+            capture("$F spawn --role overseer", "o.overseer"),
+            capture("$F label $(cat $S/o.coder) x=y", "o.label"),
+            capture("$F approve 1", "o.approve"),
+            "exec sleep 600".into(),
+        ]
+        .join("\n"),
+    );
+    std::fs::write(
+        d.path("roles/overseer.toml"),
+        format!(
+            "description  = \"Oversees the fleet: briefs workers, reviews, never merges\"\n\
+             program      = [\"/bin/sh\", \"{overseer_sh}\"]\n\
+             instructions = \"overseer.md\"\ncwd          = \"{repo_dir}\"\n\
+             name         = \"overseer\"\nspawnable_by = [\"user\"]\nmanages      = \"fleet\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(d.path("roles/overseer.md"), "Brief workers; never merge.\n").unwrap();
+
+    let id = |s: &str| s.parse::<u64>().unwrap();
+    let overseer = id(&d.ok(&["spawn", "--role", "overseer"]));
+    let code = |out: &str| {
+        let code = d.read(&format!("{out}.code"));
+        (code, d.read(&format!("{out}.err")))
+    };
+    let ok = |out: &str| {
+        let (c, err) = code(out);
+        assert_eq!(c, "0", "{out}: {err}");
+    };
+    let forbidden = |out: &str, needle: &str| {
+        let (c, err) = code(out);
+        assert_eq!(c, "3", "{out}: {err}");
+        assert!(err.contains(needle), "{out}: {err}");
+    };
+
+    ok("o.coder");
+    let coder = id(&d.read("o.coder"));
+    // The whole fleet, the user's agent included, but not itself.
+    ok("o.ls");
+    assert_eq!(ids(&d.read("o.ls")), BTreeSet::from([id(&other), coder]));
+    ok("o.message");
+    let sent: serde_json::Value = serde_json::from_str(&d.read("o.message")).unwrap();
+    assert!(sent.to_string().contains(&other), "{sent}");
+    ok("o.kill");
+    forbidden("o.overseer", "role overseer is spawnable only by the user");
+    forbidden("o.label", "agents cannot change labels");
+    forbidden("o.approve", "only the user approves spawns");
+    // Nor may the agent it spawned start a user-only role.
+    forbidden(
+        "coder.overseer",
+        "role overseer is spawnable only by the user",
+    );
+
+    // `fleet.role` and the snapshot, from the user's side and the coder's.
+    let agent = |id: u64| {
+        let all: Vec<serde_json::Value> = serde_json::from_str(&d.ok(&["ls", "--json"])).unwrap();
+        all.into_iter()
+            .find(|a| a["id"].as_u64() == Some(id))
+            .unwrap_or_else(|| panic!("agent {id} is not listed"))
+    };
+    assert_eq!(agent(overseer)["labels"]["fleet.role"], "overseer");
+    let c = agent(coder);
+    assert_eq!(c["labels"]["fleet.role"], "coder");
+    assert_eq!(c["labels"]["fleet.parent"], overseer.to_string());
+    assert_eq!(c["labels"]["name"], "coder-1");
+    ok("coder.self");
+    for shown in [
+        d.read("coder.self"),
+        d.ok(&["role", "show", "--agent", "coder-1", "--json"]),
+    ] {
+        let v: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(v["snapshot"]["vars"]["issue"], "1", "{shown}");
+        assert_eq!(v["snapshot"]["instructions"], "fix #1", "{shown}");
+        assert_eq!(v["changed_since"], false, "{shown}");
+    }
+
+    // A plain agent may start neither role.
+    let plain = d.script(
+        "plain.sh",
+        &[
+            capture("$F spawn --role overseer", "plain.overseer"),
+            capture(
+                &format!("$F spawn --role coder --var issue=2 --cwd {repo_dir}"),
+                "plain.coder",
+            ),
+            "exec sleep 600".into(),
+        ]
+        .join("\n"),
+    );
+    d.ok(&["spawn", "--", "sh", &plain]);
+    forbidden(
+        "plain.overseer",
+        "role overseer is spawnable only by the user",
+    );
+    forbidden("plain.coder", "role coder is spawnable only by");
+
+    // With the role gone, a restart uses the snapshot and says so.
+    d.ok(&["kill", &coder.to_string()]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while agent(coder)["state"] == "running" {
+        assert!(Instant::now() < deadline, "coder never exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(&coder_toml).unwrap();
+    let out = d.fleet(&["restart", &coder.to_string()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        stderr,
+        "fleet: role \"coder\" not found; restarted from its snapshot\n"
+    );
+    let successor = id(String::from_utf8_lossy(&out.stdout).trim());
+    let s = agent(successor);
+    assert_eq!(s["labels"]["fleet.role"], "coder");
+    assert_eq!(s["args"].as_array().unwrap().last().unwrap(), "fix #1");
+}
