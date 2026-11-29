@@ -469,9 +469,67 @@ fn manages_fleet_only_in_a_user_only_user_role() {
     );
     assert_eq!(
         error_of("program = [\"c\"]\nmanages = \"all\""),
-        "manages must be \"descendants\" or \"fleet\""
+        "manages must be \"descendants\", \"project\" or \"fleet\""
     );
     assert_eq!(error_of("program = [\"c\"]\nmanages = \"descendants\""), "");
+}
+
+#[test]
+fn project_manages_ok_in_user_role_with_user_spawnable_by() {
+    let text =
+        |sb: &str| format!("program = [\"claude\"]\nspawnable_by = {sb}\nmanages = \"project\"\n");
+    for sb in ["[\"user\"]", "[\"user\", \"planner\"]", "[\"planner\"]"] {
+        let r = load("overseer", &text(sb), false);
+        assert_eq!(r.error, None, "{sb}");
+        assert_eq!(r.spec.manages, Manages::Project, "{sb}");
+        assert_eq!(
+            r.to_proto().spec.unwrap().manages,
+            fleet_proto::RoleManages::Project as i32
+        );
+    }
+}
+
+#[test]
+fn manages_project_refused_in_project_role() {
+    let text = "program = [\"claude\"]\nspawnable_by = [\"user\"]\nmanages = \"project\"\n";
+    assert_eq!(
+        project_error_of(text),
+        "project roles cannot set manages = \"project\""
+    );
+    assert_eq!(load("p", text, true).spec.manages, Manages::Descendants);
+}
+
+#[test]
+fn manages_project_refused_with_spawnable_by_any() {
+    let need = "manages = \"project\" needs a user role whose spawnable_by is not \"any\"";
+    assert_eq!(
+        error_of("program = [\"claude\"]\nspawnable_by = \"any\"\nmanages = \"project\"\n"),
+        need
+    );
+    // `spawnable_by` defaults to "any".
+    assert_eq!(
+        error_of("program = [\"claude\"]\nmanages = \"project\"\n"),
+        need
+    );
+    assert_eq!(
+        error_of("program = [\"c\"]\nmanages = \"all\""),
+        "manages must be \"descendants\", \"project\" or \"fleet\""
+    );
+}
+
+#[test]
+fn a_broken_project_role_reports_descendants() {
+    let r = load(
+        "overseer",
+        "program = [\"claude\"]\nspawnable_by = [\"user\"]\nmanages = \"project\"\nx = 1\n",
+        false,
+    );
+    assert_eq!(r.error.as_deref(), Some("unknown key \"x\""));
+    assert_eq!(r.spec.manages, Manages::Descendants);
+    assert_eq!(
+        r.to_proto().spec.unwrap().manages,
+        fleet_proto::RoleManages::Descendants as i32
+    );
 }
 
 #[test]
@@ -1171,6 +1229,24 @@ fn save_checks_before_writing() {
         .collect();
     names.sort();
     assert_eq!(names, ["o.toml"]);
+}
+
+#[test]
+fn save_writes_manages_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = spec("po");
+    s.manages = fleet_proto::RoleManages::Project as i32;
+    assert_eq!(
+        save_user_role(dir.path(), &s, "", false),
+        Err("manages = \"project\" needs a user role whose spawnable_by is not \"any\"".into())
+    );
+    s.spawnable_by = vec!["user".into()];
+    save_user_role(dir.path(), &s, "", false).unwrap();
+    let text = std::fs::read_to_string(dir.path().join("roles/po.toml")).unwrap();
+    assert!(
+        text.ends_with("spawnable_by = [\"user\"]\nmanages      = \"project\"\n"),
+        "{text}"
+    );
 }
 
 #[test]

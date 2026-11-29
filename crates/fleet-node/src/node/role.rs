@@ -24,10 +24,7 @@ pub(super) fn row(stamp: &RoleStamp) -> RoleRow {
     RoleRow {
         role: stamp.role.clone(),
         source: stamp.source.to_proto() as i32,
-        manages: match stamp.manages {
-            roles::Manages::Descendants => fleet_proto::RoleManages::Descendants,
-            roles::Manages::Fleet => fleet_proto::RoleManages::Fleet,
-        } as i32,
+        manages: stamp.manages.to_proto() as i32,
         snapshot: stamp.snapshot.encode_to_vec(),
     }
 }

@@ -202,9 +202,21 @@ pub(super) fn parse_role(
     if let Some(v) = table.get("manages") {
         p.spec.manages = p.take(match v.as_str() {
             Some("descendants") => Ok(Manages::Descendants),
+            Some("project") => Ok(Manages::Project),
             Some("fleet") => Ok(Manages::Fleet),
-            _ => Err("manages must be \"descendants\" or \"fleet\"".into()),
+            _ => Err("manages must be \"descendants\", \"project\" or \"fleet\"".into()),
         });
+    }
+    if p.spec.manages == Manages::Project {
+        // ADR 0142, as "fleet": only the user's side grants it, and never
+        // to a role anyone may start.
+        if source == Source::Project {
+            p.fail("project roles cannot set manages = \"project\"".into());
+        } else if p.spec.spawnable_by == SpawnableBy::Any {
+            p.fail(
+                "manages = \"project\" needs a user role whose spawnable_by is not \"any\"".into(),
+            );
+        }
     }
     if p.spec.manages == Manages::Fleet {
         // 0130 §4: only the user can start an agent that manages the fleet.
