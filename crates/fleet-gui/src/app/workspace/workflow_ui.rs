@@ -294,7 +294,8 @@ impl Workspace {
                     self.app.update(cx, |a, cx| a.show_notice(s.message, cx));
                 }
             }
-            Ok((Some(Outcome::View(_)), result)) => {
+            // `Data` (ADR 0141) shows as its JSON text in a view pane.
+            Ok((Some(Outcome::View(_) | Outcome::Data(_)), result)) => {
                 self.close_action_sheet(window, cx);
                 self.app
                     .update(cx, |a, cx| a.open_view(call, title, result, cx));

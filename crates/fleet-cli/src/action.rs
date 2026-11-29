@@ -119,10 +119,18 @@ fn run_action(
         _ => return Err(Error::Protocol("unexpected reply to run action".into())),
     };
     if json {
-        println!("{}", outcome_json(&outcome));
+        match &outcome {
+            // Already JSON: passed through as the workflow wrote it.
+            Outcome::Data(d) => println!("{}", d.json.trim_end()),
+            o => println!("{}", outcome_json(o)),
+        }
         return Ok(u8::from(matches!(outcome, Outcome::Refused(_))));
     }
     Ok(match outcome {
+        Outcome::Data(d) => {
+            print!("{}", render_data(&d.json));
+            0
+        }
         Outcome::Done(d) => {
             if !d.message.is_empty() {
                 println!("{}", d.message);
@@ -439,8 +447,21 @@ fn view_json(v: &View) -> serde_json::Value {
     }
 }
 
+/// A `Data` outcome's JSON, pretty-printed (as it came when it is not
+/// JSON).
+pub fn render_data(json: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(v) => format!("{v:#}\n"),
+        Err(_) => format!("{}\n", json.trim_end()),
+    }
+}
+
 pub fn outcome_json(o: &Outcome) -> serde_json::Value {
     match o {
+        Outcome::Data(d) => serde_json::json!({
+            "data": serde_json::from_str::<serde_json::Value>(&d.json)
+                .unwrap_or_else(|_| d.json.clone().into()),
+        }),
         Outcome::Done(d) => serde_json::json!({"done": {"message": d.message}}),
         Outcome::Spawned(s) => serde_json::json!({"spawned": {
             "id": s.agent.as_ref().map(|a| a.id),
@@ -823,6 +844,21 @@ mod tests {
             render_table(&t),
             "PATH          BRANCH\n/a/long-path  main\n/b            feat/x\n"
         );
+    }
+
+    #[test]
+    fn cli_prints_data_outcome_as_json() {
+        let text = render_data("{\"a\":1}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["a"], 1);
+        assert!(text.contains("\"a\": 1"), "pretty-printed: {text}");
+        assert!(text.ends_with('\n'));
+        // Not JSON after all: printed as it came.
+        assert_eq!(render_data("oops"), "oops\n");
+        let o = Outcome::Data(fleet_proto::ActionData {
+            json: "{\"a\":1}".into(),
+        });
+        assert_eq!(outcome_json(&o), serde_json::json!({"data": {"a": 1}}));
     }
 
     #[test]

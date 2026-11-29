@@ -419,6 +419,10 @@ pub fn run(client: &mut Connection, args: Args) -> Result<u8> {
     }
     let stat = matches!(args.cmd, Cmd::Diff { stat: true, .. });
     Ok(match outcome {
+        Outcome::Data(d) => {
+            print!("{}", crate::action::render_data(&d.json));
+            0
+        }
         Outcome::Done(d) => {
             if !d.message.is_empty() {
                 println!("{}", d.message);

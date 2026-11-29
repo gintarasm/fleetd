@@ -727,9 +727,14 @@ message ActionResult {
     ActionSpawned spawned = 2;
     View view = 3;
     ActionRefused refused = 4;
+    ActionData data = 5;
   }
 }
 message ActionDone { string message = 1; }
+// Structured data for clients to read (ADR 0141): a JSON document whose
+// schema the workflow defines (`projects.ls`: `{"projects":[…]}`). The CLI
+// pretty-prints it; clients that know the action parse it.
+message ActionData { string json = 1; }
 message ActionSpawned { AgentInfo agent = 1; string message = 2; }
 // A refusal the user can override: resend the call with `retry` merged
 // into its params (e.g. `force = true`). Clients show `reason` and an
