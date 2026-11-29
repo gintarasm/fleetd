@@ -260,6 +260,9 @@ pub struct Tree {
     root_shells: HashSet<u64>,
     /// Each agent's `project` label value, for [`Reach::Project`].
     projects: HashMap<u64, String>,
+    /// Root agents whose role reaches past their descendants (`fleet` or
+    /// `project`): never in another's [`Reach::Project`] (ADR 0142).
+    wide: HashSet<u64>,
 }
 
 /// One agent, as the tree needs it.
@@ -298,6 +301,17 @@ impl Tree {
             }
         }
         tree
+    }
+
+    /// Marks the agents among `ids` that are roots of the tree as wide:
+    /// overseers (`manages = "fleet"` or `"project"`), whom a project
+    /// overseer never reaches, its peers included (ADR 0142).
+    pub fn mark_wide(&mut self, ids: impl IntoIterator<Item = u64>) {
+        for id in ids {
+            if self.members.contains(&id) && !self.parent.contains_key(&id) {
+                self.wide.insert(id);
+            }
+        }
     }
 
     pub fn parent(&self, id: u64) -> Option<u64> {
@@ -350,7 +364,9 @@ impl Tree {
 
     /// What `a` reaches: `D(a)`; for [`Reach::Fleet`] every agent except
     /// `a` itself and the user's root shells (ADR 0134); for
-    /// [`Reach::Project`] those of them with that `project` label (ADR 0142).
+    /// [`Reach::Project`] `D(a)` and, of the rest, those with that
+    /// `project` label that are not overseers ([`Tree::mark_wide`], ADR
+    /// 0142).
     pub fn reachable(&self, a: u64, reach: &Reach) -> HashSet<u64> {
         match reach {
             Reach::Descendants => self.descendants(a),
@@ -369,7 +385,10 @@ impl Tree {
             Reach::Descendants => self.is_descendant(a, id),
             Reach::Fleet => self.in_fleet_reach(a, id),
             Reach::Project(p) => {
-                self.in_fleet_reach(a, id) && self.projects.get(&id).is_some_and(|v| v == p)
+                self.is_descendant(a, id)
+                    || (self.in_fleet_reach(a, id)
+                        && !self.wide.contains(&id)
+                        && self.projects.get(&id).is_some_and(|v| v == p))
             }
         }
     }
@@ -570,6 +589,32 @@ mod tests {
             "not itself"
         );
         assert_eq!(t.reachable(6, &a), HashSet::from([2, 3, 4, 7]));
+    }
+
+    #[test]
+    fn the_project_reach_is_d_of_a_and_never_another_overseer() {
+        // 1 the overseer (a), 2 its child moved to b, 3 a fleet overseer
+        // in a, 4 a peer project overseer in a, 5 a plain root in a, 6 a
+        // child of 5 marked wide (not a root: stays reachable).
+        let mut t = labelled_tree(&[
+            (1, labels(&[(PROJECT_LABEL, "a")])),
+            (2, labels(&[(PARENT_LABEL, "1"), (PROJECT_LABEL, "b")])),
+            (3, labels(&[(PROJECT_LABEL, "a")])),
+            (4, labels(&[(PROJECT_LABEL, "a")])),
+            (5, labels(&[(PROJECT_LABEL, "a")])),
+            (6, labels(&[(PARENT_LABEL, "5"), (PROJECT_LABEL, "a")])),
+        ]);
+        t.mark_wide([1, 3, 4, 6, 99]);
+        let a = Reach::Project("a".into());
+        assert_eq!(t.reachable(1, &a), HashSet::from([2, 5, 6]));
+        assert!(t.reaches(1, &a, 2), "its own child, whatever its label");
+        assert!(!t.reaches(1, &a, 3), "not the fleet overseer");
+        assert!(!t.reaches(1, &a, 4), "not a peer");
+        // The fleet reach is unchanged by it.
+        assert_eq!(
+            t.reachable(3, &Reach::Fleet),
+            HashSet::from([1, 2, 4, 5, 6])
+        );
     }
 
     #[test]

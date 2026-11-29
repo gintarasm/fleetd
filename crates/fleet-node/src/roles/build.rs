@@ -312,6 +312,17 @@ fn side(source: Source) -> &'static str {
     }
 }
 
+/// Narrows `stamp` (and its snapshot) to `manages = "descendants"`;
+/// returns what it managed before.
+pub fn narrow_to_descendants(stamp: &mut RoleStamp) -> Manages {
+    let was = stamp.manages;
+    stamp.manages = Manages::Descendants;
+    if let Some(spec) = stamp.snapshot.role.as_mut().and_then(|i| i.spec.as_mut()) {
+        spec.manages = RoleManages::Descendants as i32;
+    }
+    was
+}
+
 /// The stamp a restart from the snapshot uses, and what to add to its
 /// note. A snapshot that manages the fleet or its project keeps it only if
 /// the role, when it still exists, still grants at least that from the
@@ -326,10 +337,7 @@ pub fn fallback_stamp(mut old: RoleStamp, current: Option<&Role>) -> (RoleStamp,
     };
     match current {
         Some(r) if kept != Manages::Descendants && !grants(r) => {
-            old.manages = Manages::Descendants;
-            if let Some(spec) = old.snapshot.role.as_mut().and_then(|i| i.spec.as_mut()) {
-                spec.manages = RoleManages::Descendants as i32;
-            }
+            narrow_to_descendants(&mut old);
             let note = format!(
                 "without manages = \"{}\", which the role no longer grants",
                 kept.as_str()

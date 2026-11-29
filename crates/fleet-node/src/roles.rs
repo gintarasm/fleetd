@@ -30,8 +30,8 @@ use fleet_proto::{RoleInfo, RoleList, RoleManages, RoleSource, RoleSpec};
 use toml::Table;
 
 pub use build::{
-    Ask, Built, Rebuilt, RoleStamp, build, changed_since, fallback_stamp, rebuild,
-    spawnable_from_list,
+    Ask, Built, Rebuilt, RoleStamp, build, changed_since, fallback_stamp, narrow_to_descendants,
+    rebuild, spawnable_from_list,
 };
 pub use check::{check_role_name, slug};
 pub use fs::{FakeFs, RealFs, RoleFs};

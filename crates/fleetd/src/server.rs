@@ -1755,8 +1755,27 @@ mod tests {
         )
         .await;
         let kill = |agent_id| request::Kind::Kill(fleet_proto::KillAgent { agent_id });
+        let more = |agent_id| {
+            [
+                request::Kind::Resize(fleet_proto::Resize {
+                    agent_id,
+                    cols: 100,
+                    rows: 30,
+                }),
+                request::Kind::Restart(RestartAgent {
+                    agent_id,
+                    cols: 80,
+                    rows: 24,
+                    attach: false,
+                }),
+                request::Kind::Forget(Box::new(fleet_proto::ForgetAgents {
+                    ids: vec![agent_id],
+                    ..Default::default()
+                })),
+            ]
+        };
         for id in [rent, shell] {
-            for kind in kinds(id).into_iter().chain([kill(id)]) {
+            for kind in kinds(id).into_iter().chain(more(id)).chain([kill(id)]) {
                 let got = answer(&mut conn, &mut rx, kind.clone()).await;
                 assert!(refused(&got), "{kind:?}: {got:?}");
             }

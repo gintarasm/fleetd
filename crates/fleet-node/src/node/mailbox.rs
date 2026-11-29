@@ -453,7 +453,16 @@ impl Node {
     /// Whether a wait of `caller`'s with `spec` covers `agent`.
     fn is_target(&self, caller: Caller, spec: &WaitSpec, agent: u64) -> io::Result<bool> {
         Ok(match (&spec.targets, caller) {
-            (Some(ids), _) => ids.contains(&agent),
+            (Some(ids), Caller::User) => ids.contains(&agent),
+            // `D(a)` never changes, so named descendants stay in it; a wider
+            // reach follows labels (a relabel may move a target out).
+            (Some(ids), Caller::Agent(a)) => {
+                ids.contains(&agent)
+                    && match self.reach(a)? {
+                        Reach::Descendants => true,
+                        reach => self.tree()?.reaches(a, &reach, agent),
+                    }
+            }
             (None, Caller::User) => true,
             (None, Caller::Agent(a)) => self.tree()?.reaches(a, &self.reach(a)?, agent),
         })

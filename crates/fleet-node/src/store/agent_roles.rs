@@ -69,6 +69,16 @@ impl Store {
             .optional()
     }
 
+    /// The agents whose role row manages more than their descendants
+    /// (`fleet` or `project`): what [`crate::scope::Tree::mark_wide`] takes.
+    pub fn wide_agents(&self) -> rusqlite::Result<Vec<u64>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT agent_id FROM agent_roles WHERE manages != 0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.map(|r| r.map(|id| id as u64)).collect()
+    }
+
     /// Gives `new` the role row of `old` unless it has one (a restart).
     pub(super) fn copy_role(&self, old: u64, new: u64) -> rusqlite::Result<()> {
         self.conn.execute(

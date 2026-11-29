@@ -2389,15 +2389,42 @@ impl Node {
         let db = lock(&self.store);
         let (records, _) = db.list_agents_lossy().map_err(store_err)?;
         let replaced = db.replacements().map_err(store_err)?;
+        let wide = db.wide_agents().map_err(store_err)?;
         drop(db);
-        Ok(Tree::new(
+        let mut tree = Tree::new(
             records.iter().map(|r| Member {
                 id: r.id,
                 labels: &r.labels,
                 running: r.state == store::AgentState::Running,
             }),
             &replaced,
-        ))
+        );
+        tree.mark_wide(wide);
+        #[cfg(any(test, feature = "test-hooks"))]
+        tree.mark_wide(
+            lock(&self.reach_for_tests)
+                .iter()
+                .filter(|(_, r)| **r != Reach::Descendants)
+                .map(|(&id, _)| id),
+        );
+        Ok(tree)
+    }
+
+    /// Whether agent `a`'s reach follows labels: a root agent whose role
+    /// manages its project (ADR 0142), so the user's relabel may widen,
+    /// move or narrow it. A connection of such an agent re-reads its reach.
+    pub fn reach_follows_labels(&self, a: u64) -> io::Result<bool> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(reach) = lock(&self.reach_for_tests).get(&a) {
+            return Ok(matches!(reach, Reach::Project(_)));
+        }
+        let store = lock(&self.store);
+        let head = store.role_head(a).map_err(store_err)?;
+        if !matches!(head, Some((_, _, m)) if m == fleet_proto::RoleManages::Project as i32) {
+            return Ok(false);
+        }
+        let labels = store.labels(a).map_err(store_err)?.unwrap_or_default();
+        Ok(!labels.contains_key(scope::PARENT_LABEL))
     }
 
     /// How far agent `a`'s scope reaches (ADR 0134, 0142): its role's

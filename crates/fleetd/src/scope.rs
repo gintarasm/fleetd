@@ -99,7 +99,9 @@ pub(crate) struct View {
     /// The reach of the last read: the handshake's, or for a `Project`
     /// view the node's at the last tree read.
     reach: Mutex<Reach>,
-    /// The handshake gave `Project`: re-read the reach with the tree.
+    /// The handshake gave `Project`, or the agent is a root whose role
+    /// manages its project ([`Node::reach_follows_labels`]): re-read the
+    /// reach with the tree.
     follows_labels: bool,
     known: Mutex<HashMap<u64, bool>>,
     /// [`Node::labels_epoch`] before the last tree read (`Fleet` and
@@ -132,14 +134,20 @@ impl Scope {
         Scope(None)
     }
 
-    /// `caller`'s, with the reach its handshake read ([`identify`]).
+    /// `caller`'s, with the reach its handshake read ([`identify`]). A
+    /// root agent whose role manages its project follows labels even when
+    /// it had no project at the handshake, so the user's label widens it.
     pub(crate) fn new(node: &Arc<Node>, caller: Caller, reach: Reach) -> Scope {
         Scope(match caller {
             Caller::User => None,
             Caller::Agent(agent) => Some(Arc::new(View {
                 node: Arc::clone(node),
                 agent,
-                follows_labels: matches!(reach, Reach::Project(_)),
+                follows_labels: matches!(reach, Reach::Project(_))
+                    || node.reach_follows_labels(agent).unwrap_or_else(|e| {
+                        warn!(agent, error = %e, "reading the agent's role failed");
+                        false
+                    }),
                 reach: Mutex::new(reach),
                 known: Mutex::new(HashMap::new()),
                 epoch: AtomicU64::new(u64::MAX),
@@ -706,6 +714,66 @@ pub(crate) mod tests {
         // Given one back, it reaches that project again.
         set_project(&f.node, f.o, "a");
         assert!(scope.sees(f.other).await);
+    }
+
+    #[tokio::test]
+    async fn a_project_views_forwarded_reports_follow_a_relabel() {
+        let f = project();
+        let scope = Scope::new(&f.node, Caller::Agent(f.o), f.node.reach(f.o).unwrap());
+        scope.warm().await;
+        let (tx, rx) = broadcast::channel(8);
+        let (out, mut frames) = mpsc::channel(8);
+        let task = tokio::spawn(forward_reported(rx, out, scope));
+        let report = |agent_id| fleet_proto::AgentReported {
+            agent_id,
+            reported: None,
+        };
+        let next = |frames: &mut mpsc::Receiver<Frame>| match frames.try_recv() {
+            Ok(Frame::Event(Event {
+                kind: Some(event::Kind::Reported(r)),
+            })) => Some(r.agent_id),
+            _ => None,
+        };
+        tx.send(report(f.same)).unwrap();
+        tx.send(report(f.other)).unwrap();
+        tx.send(report(f.same)).unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), frames.recv()).await {
+                Ok(Some(Frame::Event(Event {
+                    kind: Some(event::Kind::Reported(r)),
+                }))) => got.push(r.agent_id),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(got, [f.same, f.same], "not the other project's");
+        // The user moves `same` out and `other` in.
+        set_project(&f.node, f.same, "b");
+        set_project(&f.node, f.other, "a");
+        tx.send(report(f.same)).unwrap();
+        tx.send(report(f.other)).unwrap();
+        match tokio::time::timeout(std::time::Duration::from_secs(10), frames.recv()).await {
+            Ok(Some(Frame::Event(Event {
+                kind: Some(event::Kind::Reported(r)),
+            }))) => assert_eq!(r.agent_id, f.other),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(next(&mut frames), None);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_project_lead_without_a_project_widens_when_the_user_labels_it() {
+        let f = project();
+        let bare = spawn_project_lead(&f.node, &[]);
+        let scope = Scope::new(&f.node, Caller::Agent(bare), f.node.reach(bare).unwrap());
+        scope.warm().await;
+        assert_eq!(scope.reach(), Some(Reach::Descendants));
+        assert!(!scope.sees(f.same).await);
+        set_project(&f.node, bare, "a");
+        assert!(scope.sees(f.same).await);
+        assert_eq!(scope.reach(), Some(Reach::Project("a".into())));
+        assert!(!scope.sees(f.o).await, "never another overseer");
     }
 
     #[tokio::test]

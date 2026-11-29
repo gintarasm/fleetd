@@ -535,3 +535,91 @@ fn a_role_agent_can_be_renamed_and_labelled() {
     }
     node.shutdown();
 }
+
+const LEAD: &str = "program = [\"/bin/sh\", \"-c\", \"exec sleep 600\"]\n\
+                    spawnable_by = [\"user\", \"lead\"]\nmanages = \"project\"\n";
+
+/// A node with user role `lead` (`manages = "project"`), a lead `o` in
+/// project `a` and a second lead `l2` in `a`, exited.
+fn leads() -> (tempfile::TempDir, Node, u64, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    write_role(dir.path(), "lead", LEAD);
+    let node = Node::open(dir.path()).unwrap();
+    let lead = |node: &Node| {
+        let (mut req, stamp) = built(node, "lead", &ask());
+        req.labels.insert("project".into(), "a".into());
+        node.spawn_role_by(Caller::User, req, &stamp).unwrap().id
+    };
+    let o = lead(&node);
+    let l2 = lead(&node);
+    assert_eq!(node.reach(l2).unwrap(), Reach::Project("a".into()));
+    kill_and_wait(&node, l2);
+    (dir, node, o, l2)
+}
+
+#[test]
+fn the_users_restart_keeps_the_project_reach() {
+    let (_dir, node, _o, l2) = leads();
+    let out = node.restart(l2, 80, 24, None).unwrap();
+    assert_eq!(out.note, None);
+    assert_eq!(node.reach(out.info.id).unwrap(), Reach::Project("a".into()));
+    node.shutdown();
+}
+
+#[test]
+fn an_agents_restart_of_a_root_lead_gives_descendants() {
+    let (_dir, node, o, l2) = leads();
+    let out = node.restart_by(Caller::Agent(o), l2, 80, 24, None).unwrap();
+    assert!(!out.info.labels.contains_key("fleet.parent"));
+    assert_eq!(node.reach(out.info.id).unwrap(), Reach::Descendants);
+    let note = out.note.unwrap();
+    assert!(note.contains("without manages = \"project\""), "{note}");
+    // The user's restart of it afterwards does not widen it back.
+    kill_and_wait(&node, out.info.id);
+    let again = node.restart(out.info.id, 80, 24, None).unwrap();
+    assert_eq!(node.reach(again.info.id).unwrap(), Reach::Descendants);
+    node.shutdown();
+}
+
+#[test]
+fn a_project_role_edited_down_falls_back_without_the_project() {
+    let (dir, node, _o, l2) = leads();
+    // Edited to descendants, and a var added: the snapshot, narrowed.
+    write_role(
+        dir.path(),
+        "lead",
+        &format!("{SLEEP}\nspawnable_by = [\"user\"]\nvars = [\"x\"]\n"),
+    );
+    let out = node.restart(l2, 80, 24, None).unwrap();
+    let note = out.note.unwrap();
+    assert!(note.contains("without manages = \"project\""), "{note}");
+    assert_eq!(node.reach(out.info.id).unwrap(), Reach::Descendants);
+    node.shutdown();
+}
+
+#[test]
+fn a_fallback_restart_checks_the_current_spawnable_by_too() {
+    let (dir, node, o, l2) = leads();
+    // The user makes `lead` user-only (and breaks the rebuild with a var):
+    // the snapshot still lists `lead`, the role no longer does.
+    write_role(
+        dir.path(),
+        "lead",
+        &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"project\"\nvars = [\"x\"]\n"),
+    );
+    let e = node
+        .restart_by(Caller::Agent(o), l2, 80, 24, None)
+        .unwrap_err();
+    assert!(is_forbidden(&e), "{e}");
+    // And as a fleet role.
+    write_role(
+        dir.path(),
+        "lead",
+        &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+    );
+    let e = node
+        .restart_by(Caller::Agent(o), l2, 80, 24, None)
+        .unwrap_err();
+    assert!(is_forbidden(&e), "{e}");
+    node.shutdown();
+}

@@ -436,7 +436,8 @@ fn relabel_moves_agent_out_of_reach() {
     // The user moves the overseer itself.
     set(f.o, "b");
     assert_eq!(f.node.reach(f.o).unwrap(), Reach::Project("b".into()));
-    assert_eq!(f.seen(f.o), [f.same]);
+    // Its own child (still `a`) stays in reach: `D(a)` always is.
+    assert_eq!(f.seen(f.o), [f.oc, f.same]);
     // And takes its project away: descendants only.
     f.node
         .set_labels(f.o, Labels::new(), &["project".into()])
@@ -479,4 +480,110 @@ fn project_spawn_stays_descendant_scoped() {
         .spawn_by(Caller::Agent(f.o), sleeper(&[("project", "b")]))
         .unwrap_err();
     assert!(is_forbidden(&e), "{e}");
+}
+
+/// Spawns user role `name` from `body` as the user, with `labels` added.
+fn spawn_role(node: &Node, name: &str, body: &str, labels: &[(&str, &str)]) -> u64 {
+    std::fs::write(node.state_dir().join(format!("roles/{name}.toml")), body).unwrap();
+    let ctx = Context {
+        state_dir: node.state_dir(),
+        lookup_dir: None,
+        program_dirs: &[],
+    };
+    let role = roles::resolve(&RealFs, &ctx, name).expect("the role resolves");
+    let ask = Ask {
+        from_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let b = roles::build(&role, &ask, Path::new("/home"), &[], 1).unwrap();
+    let mut req = SpawnAgent {
+        program: b.program,
+        args: b.args,
+        env: b.env.into_iter().collect(),
+        labels: b.labels.into_iter().collect::<Labels>(),
+        ..Default::default()
+    };
+    for (k, v) in labels {
+        req.labels.insert((*k).into(), (*v).into());
+    }
+    node.spawn_role_by(Caller::User, req, &b.stamp).unwrap().id
+}
+
+#[test]
+fn project_overseer_never_reaches_overseers_in_its_project() {
+    let f = Proj::new();
+    let fleet = spawn_role(
+        &f.node,
+        "overseer",
+        "program = [\"/bin/sh\", \"-c\", \"exec sleep 600\"]\n\
+         spawnable_by = [\"user\"]\nmanages = \"fleet\"\n",
+        &[("project", "a")],
+    );
+    assert_eq!(f.node.reach(fleet).unwrap(), Reach::Fleet);
+    // A peer: another project overseer of the same project.
+    let peer = spawn_lead(&f.node, Caller::User, &[("project", "a")]).unwrap();
+    // A project-role root with no project yet is an overseer too.
+    let bare = spawn_lead(&f.node, Caller::User, &[]).unwrap();
+    f.node
+        .set_labels(bare, [("project".to_string(), "a".to_string())].into(), &[])
+        .unwrap();
+    let seen = f.seen(f.o);
+    for id in [fleet, peer, bare] {
+        assert!(!seen.contains(&id), "{id} in {seen:?}");
+        let e = f
+            .node
+            .send_message(Caller::Agent(f.o), &to(&[id], "do it"))
+            .unwrap_err();
+        assert!(is_forbidden(&e), "{id}: {e}");
+    }
+    assert_eq!(seen, [f.oc, f.same, f.same_kid]);
+    // The fleet overseer still reaches them all.
+    assert!(f.seen(fleet).contains(&f.o) && f.seen(fleet).contains(&peer));
+}
+
+#[test]
+fn project_reach_keeps_its_descendants_whatever_their_label() {
+    let f = Proj::new();
+    f.node
+        .set_labels(f.oc, [("project".to_string(), "b".to_string())].into(), &[])
+        .unwrap();
+    assert_eq!(f.seen(f.o), [f.oc, f.same, f.same_kid]);
+    f.node
+        .send_message(Caller::Agent(f.o), &to(&[f.oc], "hi"))
+        .unwrap();
+}
+
+#[test]
+fn a_named_wait_drops_a_target_relabelled_out_of_reach() {
+    let f = Proj::new();
+    let o = Caller::Agent(f.o);
+    let news = Notice::State {
+        agent: f.same,
+        state: WaitState::Done,
+    };
+    let named = spec(Some(vec![f.same]));
+    assert_eq!(f.node.wait_check(o, &named, Some(&news)).unwrap().len(), 1);
+    f.node
+        .set_labels(
+            f.same,
+            [("project".to_string(), "b".to_string())].into(),
+            &[],
+        )
+        .unwrap();
+    assert!(
+        f.node
+            .wait_check(o, &named, Some(&news))
+            .unwrap()
+            .is_empty()
+    );
+    // A descendant named stays a target.
+    let kid = Notice::State {
+        agent: f.oc,
+        state: WaitState::Done,
+    };
+    let m = f
+        .node
+        .wait_check(o, &spec(Some(vec![f.oc])), Some(&kid))
+        .unwrap();
+    assert_eq!(m.len(), 1);
 }
