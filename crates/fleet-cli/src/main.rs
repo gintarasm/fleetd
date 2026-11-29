@@ -82,7 +82,28 @@ enum Command {
         /// (default: fleetd's FLEETD_AGENT_NICE setting)
         #[arg(long, value_enum)]
         priority: Option<Priority>,
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        /// Start a role (`fleet role list`): the words after the options are
+        /// then the task prompt, not a command
+        #[arg(long)]
+        role: Option<String>,
+        /// A role variable as NAME=VALUE (repeatable; with --role)
+        #[arg(long = "var", value_name = "NAME=VALUE", requires = "role")]
+        vars: Vec<String>,
+        /// Start the role in a new git worktree (with --role)
+        #[arg(long, requires = "role")]
+        worktree: bool,
+        /// The worktree's base ref (with --worktree)
+        #[arg(long, requires = "worktree")]
+        base: Option<String>,
+        /// The worktree's branch (with --worktree)
+        #[arg(long, requires = "worktree")]
+        branch: Option<String>,
+        /// The command, or with --role the task prompt
+        #[arg(
+            required_unless_present = "role",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
         command: Vec<String>,
     },
     /// List agents
@@ -511,7 +532,39 @@ fn run(cli: Cli) -> Result<u8> {
             labels,
             name,
             priority,
+            role: Some(role),
+            vars,
+            worktree,
+            base,
+            branch,
+            command,
+        } => {
+            let (tc, tr) = crossterm::terminal::size().unwrap_or((80, 24));
+            let a = role::SpawnArgs {
+                role,
+                vars,
+                cwd,
+                name,
+                labels: parse_labels(&labels)?,
+                prompt: command,
+                cols: cols.unwrap_or(u32::from(tc)),
+                rows: rows.unwrap_or(u32::from(tr)),
+                priority: priority.map_or(AgentPriority::Default, AgentPriority::from) as i32,
+                worktree,
+                base,
+                branch,
+            };
+            return role::spawn(&mut client, a);
+        }
+        Command::Spawn {
+            cols,
+            rows,
+            cwd,
+            labels,
+            name,
+            priority,
             mut command,
+            ..
         } => {
             let (tc, tr) = crossterm::terminal::size().unwrap_or((80, 24));
             let program = command.remove(0);
@@ -608,6 +661,10 @@ fn run(cli: Cli) -> Result<u8> {
                 .map_err(old_daemon)?
             {
                 response::Kind::Restarted(r) => {
+                    // A role agent restarted from its snapshot (ADR 0133).
+                    if !r.note.is_empty() {
+                        eprintln!("fleet: {}", role::cell(&r.note));
+                    }
                     r.agent
                         .ok_or_else(|| Error::Protocol("restart reply without agent".into()))?
                         .id

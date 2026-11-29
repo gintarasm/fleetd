@@ -1,17 +1,18 @@
-//! `fleet role` (ADR 0130, 0131; the M4b spec §4): list the roles the
-//! daemon sees and show one. The daemon resolves roles; this only sends the
-//! folder project roles are looked up from (`--cwd`, else the shell's
-//! cwd). Exit codes: 0 ok (load errors are data), 1 unknown role, 2 usage
-//! or other error, 3 forbidden.
+//! `fleet role` (ADR 0130, 0131, 0133; the M4b spec §4): list the roles
+//! the daemon sees, show one or an agent's, and `fleet spawn --role`. The
+//! daemon resolves roles; this only sends the folder project roles are
+//! looked up from (`--cwd`, else the shell's cwd). Exit codes: 0 ok (load
+//! errors are data), 1 unknown role, 2 usage or other error, 3 forbidden.
 
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
 use fleet_client::{Connection, Error, Result};
 use fleet_proto::{
-    ListRoles, RoleDetail, RoleInfo, RoleList, RoleManages, RoleSource, RoleSpec, ShowRole,
-    request, response, show_role,
+    ListRoles, RoleDetail, RoleInfo, RoleList, RoleManages, RoleSnapshot, RoleSource, RoleSpec,
+    ShowRole, SpawnRole, request, response, show_role,
 };
 use serde_json::{Value, json};
 
@@ -33,10 +34,16 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Show a role's definition and instructions
+    /// Show a role's definition and instructions, or the role an agent was
+    /// spawned with (`--agent`)
     Show {
         /// The role's name
-        name: String,
+        #[arg(required_unless_present = "agent", conflicts_with = "agent")]
+        name: Option<String>,
+        /// Show the role this agent was spawned with: its snapshot, and
+        /// whether the role has changed since
+        #[arg(long, value_name = "ID|NAME", conflicts_with = "cwd")]
+        agent: Option<String>,
         /// Look up project roles from this folder (default: the current one)
         #[arg(long)]
         cwd: Option<PathBuf>,
@@ -46,41 +53,133 @@ enum Cmd {
     },
 }
 
+/// `fleet spawn --role` (the M4b spec §4): what the command line gave.
+pub struct SpawnArgs {
+    pub role: String,
+    pub vars: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub name: Option<String>,
+    pub labels: HashMap<String, String>,
+    pub prompt: Vec<String>,
+    pub cols: u32,
+    pub rows: u32,
+    pub priority: i32,
+    pub worktree: bool,
+    pub base: Option<String>,
+    pub branch: Option<String>,
+}
+
+/// `fleet spawn --role`: the daemon resolves the role, names the agent and
+/// builds its command; the words are the task prompt. Prints the id.
+pub fn spawn(client: &mut Connection, a: SpawnArgs) -> Result<u8> {
+    let outcome = spawn_request(a).and_then(|req| {
+        match client
+            .call(request::Kind::SpawnRole(Box::new(req)))
+            .map_err(too_old)?
+        {
+            response::Kind::Spawned(info) => Ok(info.id),
+            _ => Err(Error::Protocol("unexpected reply to spawn".into())),
+        }
+    });
+    match outcome {
+        Ok(id) => {
+            println!("{id}");
+            Ok(0)
+        }
+        Err(e) => exit_code(e),
+    }
+}
+
+/// The `SpawnRole` of `a`: `--var k=v` parsed, `--cwd` made absolute, the
+/// shell's cwd as `from_dir`.
+fn spawn_request(a: SpawnArgs) -> Result<SpawnRole> {
+    let mut vars = HashMap::new();
+    for v in &a.vars {
+        let Some((k, val)) = v.split_once('=') else {
+            return Err(Error::Server(format!("--var {v:?}: expected NAME=VALUE")));
+        };
+        if vars.insert(k.to_owned(), val.to_owned()).is_some() {
+            return Err(Error::Server(format!("--var {k} given twice")));
+        }
+    }
+    let here = std::env::current_dir()?;
+    let cwd = match a.cwd {
+        Some(p) if p.is_absolute() => p.to_string_lossy().into_owned(),
+        Some(p) => here.join(p).to_string_lossy().into_owned(),
+        None => String::new(),
+    };
+    Ok(SpawnRole {
+        role: a.role,
+        vars,
+        cwd,
+        from_dir: here.to_string_lossy().into_owned(),
+        name: a.name.unwrap_or_default(),
+        labels: a.labels,
+        prompt: a.prompt.join(" "),
+        cols: a.cols,
+        rows: a.rows,
+        attach: false,
+        priority: a.priority,
+        new_worktree: a.worktree,
+        worktree_base: a.base.unwrap_or_default(),
+        worktree_branch: a.branch.unwrap_or_default(),
+    })
+}
+
+/// The exit code of a failed role command: 3 forbidden, 1 an unknown
+/// role, else 2. The daemon's text names roles, vars and files a
+/// repository controls, so it is escaped before it reaches the terminal.
+fn exit_code(e: Error) -> Result<u8> {
+    let code = match &e {
+        e if e.is_forbidden() => 3,
+        Error::Server(m) if m.starts_with("unknown role ") => 1,
+        _ => 2,
+    };
+    eprintln!("fleet: {}", cell(&e.to_string()));
+    Ok(code)
+}
+
 /// Runs `fleet role`; the exit code.
 pub fn run(client: &mut Connection, args: Args) -> Result<u8> {
-    let outcome =
-        match args.cmd {
-            Cmd::List { cwd, json } => from_dir(cwd).and_then(|dir| list(client, dir)).map(|l| {
+    let outcome = match args.cmd {
+        Cmd::List { cwd, json } => from_dir(cwd).and_then(|dir| list(client, dir)).map(|l| {
+            if json {
+                println!("{}", list_json(&l));
+            } else {
+                print!("{}", render_list(&l, std::io::stdout().is_terminal()));
+            }
+            0
+        }),
+        Cmd::Show {
+            agent: Some(agent),
+            json,
+            ..
+        } => crate::agent_id(client, &agent)
+            .and_then(|id| show_agent(client, id))
+            .map(|d| {
                 if json {
-                    println!("{}", list_json(&l));
+                    println!("{}", detail_json(&d));
                 } else {
-                    print!("{}", render_list(&l, std::io::stdout().is_terminal()));
+                    print!("{}", render_snapshot(&d));
                 }
                 0
             }),
-            Cmd::Show { name, cwd, json } => from_dir(cwd)
-                .and_then(|dir| show(client, name, dir))
-                .map(|d| {
-                    if json {
-                        println!("{}", detail_json(&d));
-                    } else {
-                        print!("{}", render_detail(&d));
-                    }
-                    0
-                }),
-        };
+        Cmd::Show {
+            name, cwd, json, ..
+        } => from_dir(cwd)
+            .and_then(|dir| show(client, name.unwrap_or_default(), dir))
+            .map(|d| {
+                if json {
+                    println!("{}", detail_json(&d));
+                } else {
+                    print!("{}", render_detail(&d));
+                }
+                0
+            }),
+    };
     match outcome {
         Ok(code) => Ok(code),
-        // Exit 3, from `main`.
-        Err(e) if e.is_forbidden() => Err(e),
-        Err(Error::Server(m)) if m.starts_with("unknown role ") => {
-            eprintln!("fleet: {m}");
-            Ok(1)
-        }
-        Err(e) => {
-            eprintln!("fleet: {e}");
-            Ok(2)
-        }
+        Err(e) => exit_code(e),
     }
 }
 
@@ -121,6 +220,20 @@ fn show(client: &mut Connection, name: String, from_dir: String) -> Result<RoleD
     let req = ShowRole {
         target: Some(show_role::Target::Name(name)),
         from_dir,
+    };
+    match client
+        .call(request::Kind::ShowRole(Box::new(req)))
+        .map_err(too_old)?
+    {
+        response::Kind::RoleDetail(d) => Ok(*d),
+        _ => Err(Error::Protocol("unexpected reply to show role".into())),
+    }
+}
+
+fn show_agent(client: &mut Connection, agent_id: u64) -> Result<RoleDetail> {
+    let req = ShowRole {
+        target: Some(show_role::Target::AgentId(agent_id)),
+        from_dir: String::new(),
     };
     match client
         .call(request::Kind::ShowRole(Box::new(req)))
@@ -274,10 +387,81 @@ fn render_detail(d: &RoleDetail) -> String {
     out
 }
 
+/// `fleet role show --agent`: what the agent was spawned with.
+fn render_snapshot(d: &RoleDetail) -> String {
+    let empty = RoleSnapshot::default();
+    let snap = d.snapshot.as_ref().unwrap_or(&empty);
+    let default_info = RoleInfo::default();
+    let info = snap.role.as_ref().unwrap_or(&default_info);
+    let spec = info.spec.clone().unwrap_or_default();
+    let mut out = String::new();
+    let mut field = |k: &str, v: &str| {
+        if !v.is_empty() {
+            out.push_str(&format!("{k:<13} {}\n", cell(v)));
+        }
+    };
+    field("role:", &spec.name);
+    let source = if info.path.is_empty() {
+        source_name(info.source).to_owned()
+    } else {
+        format!("{} ({})", source_name(info.source), info.path)
+    };
+    field("source:", &source);
+    field("program:", &spec.program.join(" "));
+    field("vars:", &pairs(&snap.vars));
+    field("labels:", &pairs(&snap.extra_labels));
+    field("cwd:", &snap.explicit_cwd);
+    field("spawnable by:", &spec.spawnable_by.join(", "));
+    field("manages:", manages_name(spec.manages));
+    field("spawned:", &spawned_at(snap.spawned_unix_ms));
+    field(
+        "changed:",
+        if d.changed_since {
+            "yes: the role differs now (a restart uses the current one)"
+        } else {
+            "no"
+        },
+    );
+    field("prompt:", &snap.prompt);
+    if !snap.instructions.is_empty() {
+        out.push_str("instructions:\n");
+        out.push_str(&block(&snap.instructions));
+        if !snap.instructions.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// A Unix time in ms as UTC `YYYY-MM-DD HH:MM:SS`.
+fn spawned_at(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let secs = ms / 1000;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
 /// One line of repository-controlled text, safe to print: every control
 /// character escaped (a role file must not move the cursor, clear the
 /// screen or forge a line of the table).
-fn cell(s: &str) -> String {
+pub(crate) fn cell(s: &str) -> String {
     s.chars()
         .flat_map(|c| {
             let escaped: Vec<char> = if c.is_control() {
@@ -351,10 +535,23 @@ pub(crate) fn list_json(l: &RoleList) -> Value {
 }
 
 fn detail_json(d: &RoleDetail) -> Value {
-    json!({
+    let mut v = json!({
         "role": info_json(d.role.as_ref().unwrap_or(&RoleInfo::default())),
         "instructions": d.instructions,
-    })
+    });
+    if let Some(s) = &d.snapshot {
+        v["snapshot"] = json!({
+            "role": info_json(s.role.as_ref().unwrap_or(&RoleInfo::default())),
+            "instructions": s.instructions,
+            "vars": s.vars,
+            "prompt": s.prompt,
+            "extra_labels": s.extra_labels,
+            "explicit_cwd": s.explicit_cwd,
+            "spawned_unix_ms": s.spawned_unix_ms,
+        });
+        v["changed_since"] = json!(d.changed_since);
+    }
+    v
 }
 
 #[cfg(test)]

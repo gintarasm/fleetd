@@ -61,9 +61,12 @@ use crate::host::{AdoptSpec, AgentHost, TerminalHandle};
 use crate::lease::{Leases, load_average, now_ms};
 use crate::mailbox::Notice;
 use crate::pty::{AgentId, AgentInput, CommandSpec, OutputSink, PtyHost};
+use crate::roles::RoleStamp;
 use crate::scope::{self, Caller, Member, Quotas, Reach, Tree};
 
 mod mailbox;
+mod role;
+pub use role::ROLE_LABEL;
 mod waiting;
 pub use self::mailbox::{
     INBOX_PAGE_MAX, WaitSpec, mailbox_of, message_proto, wait_state_from_proto, wait_state_proto,
@@ -1760,10 +1763,13 @@ pub struct Node {
     /// `kind=shell`, so whether an agent is a root shell can change. Scope
     /// caches that depend on it re-read when it moves (ADR 0134).
     labels_epoch: AtomicU64,
-    /// Reaches set by tests ([`Node::set_reach_for_test`]) until roles are
-    /// stored (M4b workstream B).
+    /// Reaches set by tests ([`Node::set_reach_for_test`]), over the
+    /// stored roles'.
     #[cfg(any(test, feature = "test-hooks"))]
     reach_for_tests: Mutex<HashMap<u64, Reach>>,
+    /// The state folder: user roles and `config.toml` for a role agent's
+    /// restart (ADR 0133).
+    state_dir: PathBuf,
 }
 
 impl Drop for Node {
@@ -1834,6 +1840,9 @@ pub struct RestartOutcome {
     /// one is forgotten and its [`Removed`] announced. `false` if recording
     /// failed: both agents stay known and nothing is announced.
     pub replaced: bool,
+    /// Why a role agent was restarted from its snapshot instead of its
+    /// role's current definition (ADR 0133); `None` otherwise.
+    pub note: Option<String>,
 }
 
 #[derive(Default)]
@@ -1992,6 +2001,7 @@ impl Node {
             labels_epoch: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             reach_for_tests: Mutex::new(HashMap::new()),
+            state_dir: state_dir.to_path_buf(),
         })
     }
 
@@ -2116,7 +2126,7 @@ impl Node {
         scope::check_owned_prefix(owned)?;
         check_labels(&req.labels)?;
         let _gate = self.admit_spawn_owned(caller, Some(&mut req.labels), None, Some(owned))?;
-        self.start(req, None).map(|(info, _)| info)
+        self.start(req, None, None).map(|(info, _)| info)
     }
 
     /// The value of workflow `workflow`'s storage `key` (ADR 0092).
@@ -2391,19 +2401,31 @@ impl Node {
     }
 
     /// How far agent `a`'s scope reaches (ADR 0134): its role's
-    /// `manages`, fixed for its life; [`Reach::Descendants`] for an agent
-    /// without a role. Roles are not stored yet (M4b workstream B), so
-    /// every agent has the M3 reach.
+    /// `manages` from its snapshot row (ADR 0133), fixed for its life;
+    /// [`Reach::Descendants`] for an agent without a role, and for any
+    /// agent with a parent agent.
     pub fn reach(&self, a: u64) -> io::Result<Reach> {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(&reach) = lock(&self.reach_for_tests).get(&a) {
             return Ok(reach);
         }
-        let _ = a;
-        Ok(Reach::Descendants)
+        let store = lock(&self.store);
+        let head = store.role_head(a).map_err(store_err)?;
+        let fleet = matches!(head, Some((_, _, m)) if m == fleet_proto::RoleManages::Fleet as i32);
+        // Only a root agent (the user's) may reach the fleet: one with a
+        // parent agent never does, whatever its row says (ADR 0133).
+        let root = || -> io::Result<bool> {
+            let labels = store.labels(a).map_err(store_err)?.unwrap_or_default();
+            Ok(!labels.contains_key(scope::PARENT_LABEL))
+        };
+        Ok(if fleet && root()? {
+            Reach::Fleet
+        } else {
+            Reach::Descendants
+        })
     }
 
-    /// Gives agent `a` `reach`, for tests, until roles are stored.
+    /// Gives agent `a` `reach`, for tests, over its stored role's.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_reach_for_test(&self, a: u64, reach: Reach) {
         lock(&self.reach_for_tests).insert(a, reach);
@@ -2523,7 +2545,7 @@ impl Node {
     pub fn spawn_by(&self, caller: Caller, mut req: SpawnAgent) -> io::Result<AgentInfo> {
         check_labels(&req.labels)?;
         let _gate = self.admit_spawn(caller, Some(&mut req.labels), None)?;
-        self.start(req, None).map(|(info, _)| info)
+        self.start(req, None, None).map(|(info, _)| info)
     }
 
     /// [`Node::spawn`], attached by `conn` (which is primary): the
@@ -2550,7 +2572,7 @@ impl Node {
     ) -> io::Result<(AgentInfo, AttachOk, Subscription)> {
         check_labels(&req.labels)?;
         let _gate = self.admit_spawn(caller, Some(&mut req.labels), None)?;
-        let (info, attached) = self.start(req, Some((conn, Box::new(before_start))))?;
+        let (info, attached) = self.start(req, Some((conn, Box::new(before_start))), None)?;
         let (ok, sub) = attached.expect("an attached start returns its attachment");
         Ok((info, ok, sub))
     }
@@ -2699,9 +2721,8 @@ impl Node {
                 format!("working directory {} does not exist", old.cwd),
             ));
         }
-        let _gate = self.admit_spawn(caller, None, Some(id))?;
         // Stored labels were checked when set; not re-checked here.
-        let req = SpawnAgent {
+        let mut req = SpawnAgent {
             program: old.program,
             args: old.args,
             cwd: old.cwd,
@@ -2712,13 +2733,24 @@ impl Node {
             attach: false,
             priority: old.priority,
         };
-        let (info, attached) = self.start(req, attach)?;
+        // A role agent: its role resolved again, or its snapshot (ADR
+        // 0133). Files are read before the spawn gate is taken.
+        let (stamp, note) = match self.restart_role(caller, id, &mut req)? {
+            Some((stamp, note)) => (Some(stamp), note),
+            None => (None, None),
+        };
+        let _gate = self.admit_spawn(caller, None, Some(id))?;
+        let (info, attached) = self.start(req, attach, stamp.as_ref())?;
+        if let Some(note) = &note {
+            info!(agent = id, replaced_by = info.id, note = %note, "role agent restarted from its snapshot");
+        }
         if let Err(e) = lock(&self.store).replace_agent(id, info.id) {
             // Both agents stay known: never neither.
             warn!(agent = id, replaced_by = info.id, error = %e, "recording the restart failed");
             let out = RestartOutcome {
                 info,
                 replaced: false,
+                note,
             };
             return Ok((out, attached));
         }
@@ -2735,16 +2767,20 @@ impl Node {
         let out = RestartOutcome {
             info,
             replaced: true,
+            note,
         };
         Ok((out, attached))
     }
 
     /// Spawns an agent; with `attach`, also attaches to it before the process
     /// starts, calling `attach` with its id first. The labels are not checked.
+    /// With `role`, its snapshot row is stored in the agent row's
+    /// transaction (ADR 0133).
     fn start(
         &self,
         req: SpawnAgent,
         attach: Option<(ConnId, BeforeStart<'_>)>,
+        role: Option<&RoleStamp>,
     ) -> io::Result<(AgentInfo, Option<(AttachOk, Subscription)>)> {
         let _in_flight = self.handoff.enter()?;
         if lock(&self.agents).closing {
@@ -2781,13 +2817,18 @@ impl Node {
         };
         let (id, path) = {
             let db = lock(&self.store);
+            let row = role.map(role::row);
             let (id, path) = db
-                .insert_agent_with_scrollback(&new, |id| {
-                    self.scrollback_dir
-                        .join(format!("{id}.ring"))
-                        .to_string_lossy()
-                        .into_owned()
-                })
+                .insert_agent_with_role(
+                    &new,
+                    |id| {
+                        self.scrollback_dir
+                            .join(format!("{id}.ring"))
+                            .to_string_lossy()
+                            .into_owned()
+                    },
+                    row.as_ref(),
+                )
                 .map_err(store_err)?;
             if let Err(e) = db.set_token(id, &token.digest()) {
                 let _ = db.delete_agent(id);
@@ -3065,7 +3106,15 @@ impl Node {
         for key in remove {
             labels.remove(key);
         }
-        check_labels(&labels)?;
+        // Only the count: the stored `fleet.*` keys (`fleet.parent`,
+        // `fleet.role`) are the core's, and the keys set or removed were
+        // checked above.
+        if labels.len() > MAX_LABELS {
+            return Err(invalid(format!(
+                "{} labels (at most {MAX_LABELS})",
+                labels.len()
+            )));
+        }
         store.replace_labels(id, &labels).map_err(store_err)?;
         self.labels_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())

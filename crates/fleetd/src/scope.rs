@@ -570,6 +570,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_agent_sets_or_removes_fleet_role() {
+        let f = fixture();
+        for a in [f.o, f.other] {
+            let scope = scope_of(&f, a).await;
+            for kind in [
+                Kind::SetLabels(SetLabels {
+                    agent_id: f.kid,
+                    set: [("fleet.role".to_string(), "overseer".to_string())].into(),
+                    ..Default::default()
+                }),
+                Kind::SetLabels(SetLabels {
+                    agent_id: f.kid,
+                    remove: vec!["fleet.role".into()],
+                    ..Default::default()
+                }),
+            ] {
+                let e = refusal(&scope, a, &Some(kind)).await;
+                assert_eq!(
+                    e.as_deref(),
+                    Some(format!("{FORBIDDEN_PREFIX} agents cannot change labels").as_str())
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_descendants_agent_keeps_the_m3_scope_and_wording() {
         let f = fixture();
         let scope = scope_of(&f, f.other).await;

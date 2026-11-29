@@ -7,13 +7,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension};
 
 /// Identity took 8 (spec "Waves"); the mailbox (M3-E) 9, leases 10 (ADR 0077),
-/// the status report 11 (ADR 0075), workflow state 13 (ADR 0092).
-const SCHEMA_VERSION: i64 = 13;
+/// the status report 11 (ADR 0075), workflow state 13 (ADR 0092), role
+/// snapshots 14 (ADR 0133).
+const SCHEMA_VERSION: i64 = 14;
 
 mod mailbox;
 use mailbox::{MAILBOX_DDL, QUESTION_DDL};
 mod workflow_kv;
 use workflow_kv::WORKFLOW_KV_DDL;
+mod agent_roles;
+use agent_roles::AGENT_ROLES_DDL;
+pub use agent_roles::RoleRow;
 pub use workflow_kv::{KV_MAX_KEY_BYTES, KV_MAX_KEYS, KV_MAX_VALUE_BYTES};
 
 /// An agent's labels (ADR 0025); the node validates them.
@@ -332,10 +336,20 @@ impl Store {
                  COMMIT;"
             ))?;
         }
+        if version < 14 {
+            // v14: role snapshots (ADR 0133). The DDL must match
+            // `create_latest`'s.
+            self.conn.execute_batch(&format!(
+                "BEGIN;
+                 {AGENT_ROLES_DDL}
+                 PRAGMA user_version = 14;
+                 COMMIT;"
+            ))?;
+        }
         Ok(())
     }
 
-    /// The latest schema for a new DB; the same tables the v1 -> ... -> v13
+    /// The latest schema for a new DB; the same tables the v1 -> ... -> v14
     /// migrations produce.
     fn create_latest(&self) -> rusqlite::Result<()> {
         self.conn.execute_batch(&format!(
@@ -366,7 +380,8 @@ impl Store {
              {LEASES_DDL}
              {QUESTION_DDL}
              {WORKFLOW_KV_DDL}
-             PRAGMA user_version = 13;
+             {AGENT_ROLES_DDL}
+             PRAGMA user_version = 14;
              COMMIT;"
         ))
     }
@@ -507,6 +522,18 @@ impl Store {
         rec: &NewAgent,
         scrollback_path: impl FnOnce(u64) -> String,
     ) -> rusqlite::Result<(u64, String)> {
+        self.insert_agent_with_role(rec, scrollback_path, None)
+    }
+
+    /// [`Store::insert_agent_with_scrollback`], with the agent's role row
+    /// (ADR 0133) in the same transaction: no agent of a role is stored
+    /// without its snapshot.
+    pub fn insert_agent_with_role(
+        &self,
+        rec: &NewAgent,
+        scrollback_path: impl FnOnce(u64) -> String,
+        role: Option<&RoleRow>,
+    ) -> rusqlite::Result<(u64, String)> {
         let tx = self.conn.unchecked_transaction()?;
         let id = self.insert_agent_row(rec)?;
         let path = scrollback_path(id);
@@ -514,6 +541,9 @@ impl Store {
             "UPDATE agents SET scrollback_path = ?2 WHERE id = ?1",
             (id as i64, &path),
         )?;
+        if let Some(role) = role {
+            self.put_role(id, role)?;
+        }
         tx.commit()?;
         Ok((id, path))
     }
@@ -550,6 +580,7 @@ impl Store {
     pub fn replace_agent(&self, old: u64, new: u64) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         self.move_mailbox(old, new)?;
+        self.copy_role(old, new)?;
         self.conn
             .execute("DELETE FROM agents WHERE id = ?1", (old as i64,))?;
         self.conn.execute(
@@ -837,8 +868,8 @@ mod tests {
     }
 
     #[test]
-    fn schema_is_v13() {
-        assert_eq!(SCHEMA_VERSION, 13);
+    fn schema_is_v14() {
+        assert_eq!(SCHEMA_VERSION, 14);
     }
 
     #[test]
@@ -951,7 +982,7 @@ mod tests {
         let (_d, p, s) = open_tmp();
         drop(s);
         let c = Connection::open(&p).unwrap();
-        c.execute_batch("DROP TABLE workflow_kv; ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state; ALTER TABLE agents DROP COLUMN reported_message; ALTER TABLE agents DROP COLUMN reported_unix_ms; DROP TABLE leases; DROP TABLE messages; DROP TABLE inbox_marks; PRAGMA user_version = 8;")
+        c.execute_batch("DROP TABLE agent_roles; DROP TABLE workflow_kv; ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state; ALTER TABLE agents DROP COLUMN reported_message; ALTER TABLE agents DROP COLUMN reported_unix_ms; DROP TABLE leases; DROP TABLE messages; DROP TABLE inbox_marks; PRAGMA user_version = 8;")
             .unwrap();
         drop(c);
         let s = Store::open(&p).unwrap();
@@ -1035,6 +1066,7 @@ mod tests {
         let conn = Connection::open(&p).unwrap();
         conn.execute_batch(
             "DROP TABLE agent_tokens;
+             DROP TABLE agent_roles;
              DROP TABLE workflow_kv;
              ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state;
              ALTER TABLE agents DROP COLUMN reported_message;
@@ -1319,6 +1351,7 @@ mod tests {
             "agent_tokens",
             "messages",
             "inbox_marks",
+            "agent_roles",
             "sqlite_sequence",
         ] {
             for pragma in ["table_info", "foreign_key_list", "index_list"] {
@@ -1359,6 +1392,7 @@ mod tests {
             "agent_tokens",
             "messages",
             "inbox_marks",
+            "agent_roles",
         ] {
             let sql: String = conn
                 .query_row(
@@ -1483,6 +1517,7 @@ mod tests {
         // Back to the v4 shape: no exit time column.
         conn.execute_batch(
             "DROP TABLE agent_tokens;
+             DROP TABLE agent_roles;
              DROP TABLE workflow_kv;
              ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state;
              ALTER TABLE agents DROP COLUMN reported_message;
@@ -1501,6 +1536,44 @@ mod tests {
         let rec = s.agent(a).unwrap().unwrap();
         assert_eq!(rec.exit_code, Some(2));
         assert_eq!(rec.exited_unix_ms, None);
+    }
+
+    #[test]
+    fn v13_database_migrates_to_v14_with_agent_roles() {
+        let (_d, p, s) = open_tmp();
+        let a = s.insert_agent(&new_agent(1)).unwrap();
+        drop(s);
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch("DROP TABLE agent_roles; PRAGMA user_version = 13;")
+            .unwrap();
+        drop(c);
+        let s = Store::open(&p).unwrap();
+        assert_eq!(user_version(&p), SCHEMA_VERSION);
+        assert_eq!(s.role(a).unwrap(), None);
+        let row = RoleRow {
+            role: "coder".into(),
+            source: 2,
+            manages: 0,
+            snapshot: vec![7],
+        };
+        let (b, _) = s
+            .insert_agent_with_role(&new_agent(2), |id| format!("/sb/{id}"), Some(&row))
+            .unwrap();
+        assert_eq!(s.role(b).unwrap(), Some(row));
+        // The cascade holds on the migrated table too.
+        s.set_exited(b, 0).unwrap();
+        assert!(s.forget_agent(b).unwrap());
+        assert_eq!(s.role(b).unwrap(), None);
+        let n: i64 = s
+            .conn
+            .query_row("SELECT count(*) FROM agent_roles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        drop(s);
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh = fresh.path().join("state.db");
+        drop(Store::open(&fresh).unwrap());
+        assert_eq!(schema(&p), schema(&fresh));
     }
 
     #[test]

@@ -1,0 +1,712 @@
+//! Building a role spawn (ADR 0133, the M4b spec §3): from a resolved
+//! role and what the spawn asks for to the program, args, cwd, env and
+//! labels, plus the [`RoleStamp`] stored with the agent. Also the restart
+//! side: the current definition with a snapshot's vars and prompt, or the
+//! snapshot itself. Pure: the caller resolves the role and knows the live
+//! names.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use fleet_client::names;
+use fleet_proto::{RoleManages, RoleSnapshot, RoleSource};
+
+use super::{
+    Manages, Role, Source, SpawnableBy, build_argv, check_given_vars, expand_name, substitute,
+};
+
+/// The `name` label (0052).
+const NAME_LABEL: &str = "name";
+
+/// What a role spawn asks for, beyond the role itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ask {
+    pub vars: BTreeMap<String, String>,
+    /// An explicit cwd; empty: the role's, else `from_dir`.
+    pub cwd: String,
+    /// The client's folder.
+    pub from_dir: String,
+    /// An explicit agent name; empty: the role's pattern, else 0052's.
+    pub name: String,
+    /// Extra labels on top of the role's (these win).
+    pub labels: BTreeMap<String, String>,
+    /// The task prompt.
+    pub prompt: String,
+}
+
+/// The role an agent is started with, stored with its row (`agent_roles`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoleStamp {
+    /// The role's name: the `fleet.role` label.
+    pub role: String,
+    pub source: Source,
+    pub manages: Manages,
+    pub snapshot: RoleSnapshot,
+}
+
+impl RoleStamp {
+    /// The stamp a stored snapshot describes; `None` if it names no
+    /// source.
+    pub fn from_snapshot(snapshot: RoleSnapshot) -> Option<RoleStamp> {
+        let info = snapshot.role.as_ref()?;
+        let spec = info.spec.as_ref()?;
+        let source = Source::from_proto(RoleSource::try_from(info.source).ok()?)?;
+        let manages = match RoleManages::try_from(spec.manages).ok()? {
+            RoleManages::Descendants => Manages::Descendants,
+            RoleManages::Fleet => Manages::Fleet,
+        };
+        Some(RoleStamp {
+            role: spec.name.clone(),
+            source,
+            manages,
+            snapshot,
+        })
+    }
+
+    /// The snapshot's `spawnable_by`.
+    pub fn spawnable_by(&self) -> SpawnableBy {
+        let list = self
+            .snapshot
+            .role
+            .as_ref()
+            .and_then(|r| r.spec.as_ref())
+            .map(|s| s.spawnable_by.clone())
+            .unwrap_or_default();
+        spawnable_from_list(&list)
+    }
+
+    /// The snapshot's `env`.
+    pub fn env(&self) -> BTreeMap<String, String> {
+        self.snapshot
+            .role
+            .as_ref()
+            .and_then(|r| r.spec.as_ref())
+            .map(|s| s.env.clone().into_iter().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// `spawnable_by` as the proto has it (`["any"]` for any). An empty list
+/// is read as user-only: a snapshot never has one, and failing closed is
+/// the safe reading.
+pub fn spawnable_from_list(list: &[String]) -> SpawnableBy {
+    match list {
+        [any] if any == "any" => SpawnableBy::Any,
+        [] => SpawnableBy::Only(vec!["user".into()]),
+        l => SpawnableBy::Only(l.to_vec()),
+    }
+}
+
+/// A role spawn, built.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Built {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+    /// The role's labels, the asked ones over them, and `name`.
+    pub labels: BTreeMap<String, String>,
+    /// The role says `worktree = true`.
+    pub worktree: bool,
+    pub stamp: RoleStamp,
+}
+
+/// Builds the spawn of `role` (resolved, usable) for `ask`: vars checked
+/// and substituted, the cwd and name picked, the argv with the
+/// instructions passed the program's way. `home` expands `~`; `live` are
+/// the running agents' names, for `{n}` and the default name.
+pub fn build(
+    role: &Role,
+    ask: &Ask,
+    home: &Path,
+    live: &[&str],
+    now_unix_ms: i64,
+) -> Result<Built, String> {
+    if let Some(e) = &role.error {
+        return Err(format!("role {}: {e}", role.name));
+    }
+    let spec = &role.spec;
+    check_given_vars(&role.name, &spec.vars, &ask.vars)?;
+    if ask.labels.contains_key(NAME_LABEL) {
+        return Err("give the agent's name as its name, not as a label".into());
+    }
+    let instructions = role
+        .instructions
+        .as_deref()
+        .map(|t| substitute(t, &ask.vars));
+    let argv = build_argv(&spec.program, instructions.as_deref(), &ask.prompt)?;
+    let (program, args) = argv
+        .split_first()
+        .map(|(p, a)| (p.clone(), a.to_vec()))
+        .ok_or_else(|| format!("role {} has no program", role.name))?;
+    let cwd = pick_cwd(role, ask, home)?;
+    let name = if !ask.name.is_empty() {
+        names::check_name(&ask.name)?
+    } else if let Some(pattern) = &spec.name_pattern {
+        let name = expand_name(pattern, &ask.vars, |n| live.contains(&n));
+        names::check_name(&name)
+            .map_err(|e| format!("role {}'s name pattern gives {name:?}: {e}", role.name))?
+    } else {
+        // The role's own args and the prompt, not the instructions: the
+        // task word comes from the task.
+        let mut words = spec.program[1..].to_vec();
+        if !ask.prompt.trim().is_empty() {
+            words.push(ask.prompt.trim().to_owned());
+        }
+        names::default_name(&program, &words, &cwd, live)
+    };
+    let mut labels = spec.labels.clone();
+    labels.extend(ask.labels.clone());
+    labels.insert(NAME_LABEL.into(), name);
+    let snapshot = RoleSnapshot {
+        role: Some(role.to_proto()),
+        instructions: instructions.unwrap_or_default(),
+        vars: ask.vars.clone().into_iter().collect(),
+        prompt: ask.prompt.clone(),
+        extra_labels: ask.labels.clone().into_iter().collect(),
+        explicit_cwd: ask.cwd.clone(),
+        spawned_unix_ms: now_unix_ms,
+    };
+    Ok(Built {
+        program,
+        args,
+        cwd,
+        env: spec.env.clone(),
+        labels,
+        worktree: spec.worktree,
+        stamp: RoleStamp {
+            role: role.name.clone(),
+            source: role.source,
+            manages: spec.manages,
+            snapshot,
+        },
+    })
+}
+
+/// The cwd of a role spawn: the asked one, else the role's (`~`
+/// expanded, a project role's relative one under its checkout), else the
+/// client's folder.
+fn pick_cwd(role: &Role, ask: &Ask, home: &Path) -> Result<String, String> {
+    let absolute = |dir: &str, what: &str| {
+        if Path::new(dir).is_absolute() {
+            Ok(dir.to_owned())
+        } else {
+            Err(format!("{what} {dir:?} is not an absolute path"))
+        }
+    };
+    if !ask.cwd.is_empty() {
+        return absolute(&ask.cwd, "cwd");
+    }
+    if let Some(cwd) = role.spec.cwd.as_deref().filter(|c| !c.is_empty()) {
+        let path = if cwd == "~" {
+            home.to_path_buf()
+        } else if let Some(rest) = cwd.strip_prefix("~/") {
+            home.join(rest)
+        } else if Path::new(cwd).is_absolute() {
+            PathBuf::from(cwd)
+        } else {
+            let checkout = (role.source == Source::Project)
+                .then(|| role.dir().and_then(Path::parent).and_then(Path::parent))
+                .flatten()
+                .ok_or_else(|| format!("role {}: cwd {cwd:?} is not absolute", role.name))?;
+            checkout.join(cwd)
+        };
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    if ask.from_dir.is_empty() {
+        return Err(format!(
+            "role {} names no folder: give a cwd to start it in",
+            role.name
+        ));
+    }
+    absolute(&ask.from_dir, "the client's folder")
+}
+
+/// A restart of a role agent from its role's current definition (the M4b
+/// spec §3, "Restart").
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rebuilt {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// The role's current labels: added for keys the agent lacks.
+    pub role_labels: BTreeMap<String, String>,
+    pub stamp: RoleStamp,
+}
+
+/// `role` (resolved again, by name) with `snapshot`'s vars and prompt.
+/// `Err` is why the snapshot is used instead: the role fails to load, or
+/// the snapshot's vars do not fit it (a var it lacks, or one the role no
+/// longer has).
+pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result<Rebuilt, String> {
+    if let Some(e) = &role.error {
+        return Err(format!("role {:?} fails to load ({e})", role.name));
+    }
+    let vars: BTreeMap<String, String> = snapshot.vars.clone().into_iter().collect();
+    check_given_vars(&role.name, &role.spec.vars, &vars)
+        .map_err(|e| format!("role {:?} changed its vars ({e})", role.name))?;
+    if let Some(old) = RoleStamp::from_snapshot(snapshot.clone()) {
+        // The name now resolves to the other side (a user role deleted and
+        // a repository's of that name in its place, or the reverse): not
+        // the role the agent was started from.
+        if old.source.is_user_side() != role.source.is_user_side() {
+            return Err(format!(
+                "role {:?} now comes from {} (it was started from {})",
+                role.name,
+                side(role.source),
+                side(old.source)
+            ));
+        }
+        // A restart never widens an agent's reach.
+        if old.manages == Manages::Descendants && role.spec.manages == Manages::Fleet {
+            return Err(format!(
+                "role {:?} now manages the fleet (it was started with descendants)",
+                role.name
+            ));
+        }
+    }
+    let instructions = role.instructions.as_deref().map(|t| substitute(t, &vars));
+    let argv = build_argv(
+        &role.spec.program,
+        instructions.as_deref(),
+        &snapshot.prompt,
+    )
+    .map_err(|e| format!("role {:?}: {e}", role.name))?;
+    let (program, args) = argv
+        .split_first()
+        .map(|(p, a)| (p.clone(), a.to_vec()))
+        .ok_or_else(|| format!("role {:?} has no program", role.name))?;
+    Ok(Rebuilt {
+        program,
+        args,
+        env: role.spec.env.clone(),
+        role_labels: role.spec.labels.clone(),
+        stamp: RoleStamp {
+            role: role.name.clone(),
+            source: role.source,
+            manages: role.spec.manages,
+            snapshot: RoleSnapshot {
+                role: Some(role.to_proto()),
+                instructions: instructions.unwrap_or_default(),
+                spawned_unix_ms: now_unix_ms,
+                ..snapshot.clone()
+            },
+        },
+    })
+}
+
+/// "the user's side" or "a repository", for notes.
+fn side(source: Source) -> &'static str {
+    if source.is_user_side() {
+        "the user's side"
+    } else {
+        "a repository"
+    }
+}
+
+/// The stamp a restart from the snapshot uses, and what to add to its
+/// note. A snapshot that manages the fleet keeps it only if the role,
+/// when it still exists, still grants it from the user's side: an edit
+/// that takes `manages = "fleet"` away (and breaks the file, or adds a
+/// var) must not leave the agent with it.
+pub fn fallback_stamp(mut old: RoleStamp, current: Option<&Role>) -> (RoleStamp, Option<String>) {
+    let grants =
+        |r: &Role| r.error.is_none() && r.source.is_user_side() && r.spec.manages == Manages::Fleet;
+    match current {
+        Some(r) if old.manages == Manages::Fleet && !grants(r) => {
+            old.manages = Manages::Descendants;
+            if let Some(spec) = old.snapshot.role.as_mut().and_then(|i| i.spec.as_mut()) {
+                spec.manages = RoleManages::Descendants as i32;
+            }
+            let note = "without manages = \"fleet\", which the role no longer grants";
+            (old, Some(note.to_owned()))
+        }
+        _ => (old, None),
+    }
+}
+
+/// Whether `role`, resolved now, would build what `snapshot` was built
+/// from: the same definition and instructions text.
+pub fn changed_since(role: Option<&Role>, snapshot: &RoleSnapshot) -> bool {
+    let Some(role) = role else {
+        return true;
+    };
+    let vars: BTreeMap<String, String> = snapshot.vars.clone().into_iter().collect();
+    let instructions = role
+        .instructions
+        .as_deref()
+        .map(|t| substitute(t, &vars))
+        .unwrap_or_default();
+    role.error.is_some()
+        || snapshot.role.as_ref() != Some(&role.to_proto())
+        || instructions != snapshot.instructions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::roles::Spec;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn map(v: &[(&str, &str)]) -> BTreeMap<String, String> {
+        v.iter()
+            .map(|(k, x)| (k.to_string(), x.to_string()))
+            .collect()
+    }
+
+    fn role(name: &str, program: &[&str]) -> Role {
+        Role {
+            name: name.into(),
+            source: Source::User,
+            path: Some(PathBuf::from(format!("/state/roles/{name}.toml"))),
+            spec: Spec {
+                title: name.into(),
+                program: s(program),
+                ..Default::default()
+            },
+            instructions: None,
+            error: None,
+            shadowed_by: None,
+        }
+    }
+
+    fn ask(from: &str) -> Ask {
+        Ask {
+            from_dir: from.into(),
+            ..Default::default()
+        }
+    }
+
+    const HOME: &str = "/home/u";
+
+    fn built(r: &Role, a: &Ask) -> Built {
+        build(r, a, Path::new(HOME), &[], 5).unwrap()
+    }
+
+    #[test]
+    fn claude_gets_the_instructions_appended_and_the_prompt_last() {
+        let mut r = role("coder", &["claude", "--model", "x"]);
+        r.spec.vars = s(&["issue"]);
+        r.spec.has_instructions = true;
+        r.instructions = Some("fix #{issue}; keep {x} and {}".into());
+        let mut a = ask("/repo");
+        a.vars = map(&[("issue", "12")]);
+        a.prompt = "start now".into();
+        let b = built(&r, &a);
+        assert_eq!(b.program, "claude");
+        assert_eq!(
+            b.args,
+            s(&[
+                "--model",
+                "x",
+                "--append-system-prompt",
+                "fix #12; keep {x} and {}",
+                "start now"
+            ])
+        );
+        assert_eq!(b.cwd, "/repo");
+        assert_eq!(b.stamp.snapshot.instructions, "fix #12; keep {x} and {}");
+        assert_eq!(b.stamp.snapshot.prompt, "start now");
+        assert_eq!(
+            b.stamp.snapshot.vars.get("issue").map(String::as_str),
+            Some("12")
+        );
+        assert_eq!(b.stamp.snapshot.spawned_unix_ms, 5);
+        assert_eq!(b.stamp.role, "coder");
+        assert_eq!(b.stamp.source, Source::User);
+    }
+
+    #[test]
+    fn codex_gets_a_toml_string_that_round_trips() {
+        let mut r = role("c", &["/opt/bin/codex"]);
+        let text = "say \"hi\"\nthen a \\ backslash, a ' quote and '''";
+        r.instructions = Some(text.into());
+        let b = built(&r, &ask("/w"));
+        assert_eq!(b.args[0], "-c");
+        let value = b.args[1].strip_prefix("developer_instructions=").unwrap();
+        let parsed: toml::Table = toml::from_str(&format!("v = {value}")).unwrap();
+        assert_eq!(parsed["v"].as_str(), Some(text));
+        assert_eq!(b.args.len(), 2);
+    }
+
+    #[test]
+    fn omp_always_gets_text_with_a_newline() {
+        // omp 19.3.0 reads a one-line value naming an existing file as
+        // that file (ADR 0133); a newline makes it literal.
+        let mut r = role("o", &["omp"]);
+        r.instructions = Some("/etc/hosts".into());
+        let b = built(&r, &ask("/w"));
+        assert_eq!(b.args, s(&["--append-system-prompt", "/etc/hosts\n"]));
+        r.instructions = Some("two\nlines".into());
+        let b = built(&r, &ask("/w"));
+        assert_eq!(b.args, s(&["--append-system-prompt", "two\nlines"]));
+    }
+
+    #[test]
+    fn another_program_gets_instructions_then_the_prompt_as_one_argument() {
+        let mut r = role("sh", &["/bin/sh", "-c"]);
+        r.instructions = Some("do X".into());
+        let mut a = ask("/w");
+        a.prompt = "task".into();
+        assert_eq!(built(&r, &a).args, s(&["-c", "do X\n\ntask"]));
+    }
+
+    #[test]
+    fn vars_must_all_be_given_and_known() {
+        let mut r = role("coder", &["claude"]);
+        r.spec.vars = s(&["issue"]);
+        let e = build(&r, &ask("/w"), Path::new(HOME), &[], 0).unwrap_err();
+        assert_eq!(e, "role coder needs --var issue=…");
+        let mut a = ask("/w");
+        a.vars = map(&[("issue", "1"), ("pr", "2")]);
+        let e = build(&r, &a, Path::new(HOME), &[], 0).unwrap_err();
+        assert_eq!(e, "role coder has no var pr (its vars: issue)");
+    }
+
+    #[test]
+    fn a_broken_role_is_refused_with_its_error() {
+        let mut r = role("bad", &["claude"]);
+        r.error = Some("unknown key x".into());
+        let e = build(&r, &ask("/w"), Path::new(HOME), &[], 0).unwrap_err();
+        assert_eq!(e, "role bad: unknown key x");
+    }
+
+    #[test]
+    fn the_cwd_is_asked_else_the_roles_else_the_clients() {
+        let mut r = role("r", &["claude"]);
+        let mut a = ask("/client");
+        assert_eq!(built(&r, &a).cwd, "/client");
+        r.spec.cwd = Some("~/dev".into());
+        assert_eq!(built(&r, &a).cwd, "/home/u/dev");
+        r.spec.cwd = Some("~".into());
+        assert_eq!(built(&r, &a).cwd, "/home/u");
+        r.spec.cwd = Some("/abs".into());
+        assert_eq!(built(&r, &a).cwd, "/abs");
+        a.cwd = "/asked".into();
+        assert_eq!(built(&r, &a).cwd, "/asked");
+        a.cwd = "rel".into();
+        assert_eq!(
+            build(&r, &a, Path::new(HOME), &[], 0).unwrap_err(),
+            "cwd \"rel\" is not an absolute path"
+        );
+        // A project role's relative cwd is under its checkout.
+        let mut p = role("p", &["claude"]);
+        p.source = Source::Project;
+        p.path = Some(PathBuf::from("/repo/.fleet/roles/p.toml"));
+        p.spec.cwd = Some("crates/gui".into());
+        assert_eq!(built(&p, &ask("/elsewhere")).cwd, "/repo/crates/gui");
+        // No folder at all.
+        let r = role("r", &["claude"]);
+        assert_eq!(
+            build(&r, &ask(""), Path::new(HOME), &[], 0).unwrap_err(),
+            "role r names no folder: give a cwd to start it in"
+        );
+    }
+
+    #[test]
+    fn the_name_is_asked_else_the_pattern_else_the_default() {
+        let mut r = role("reviewer", &["claude"]);
+        let mut a = ask("/w/fleetd");
+        a.prompt = "fix the tokenizer".into();
+        // 0052's default, from the prompt (not the instructions).
+        r.instructions = Some("you are thorough".into());
+        let name = built(&r, &a).labels["name"].clone();
+        assert!(name.starts_with("tokenizer-"), "{name}");
+        r.spec.name_pattern = Some("reviewer-{pr}-{n}".into());
+        r.spec.vars = s(&["pr"]);
+        a.vars = map(&[("pr", "7")]);
+        let b = build(&r, &a, Path::new(HOME), &["reviewer-7-1"], 0).unwrap();
+        assert_eq!(b.labels["name"], "reviewer-7-2");
+        a.name = "mine".into();
+        assert_eq!(built(&r, &a).labels["name"], "mine");
+        a.name = "123".into();
+        assert!(build(&r, &a, Path::new(HOME), &[], 0).is_err());
+    }
+
+    #[test]
+    fn labels_are_the_roles_under_the_asked_ones_and_name_is_not_a_label() {
+        let mut r = role("r", &["claude"]);
+        r.spec.labels = map(&[("project", "fleetd"), ("team", "a")]);
+        r.spec.env = map(&[("K", "v")]);
+        let mut a = ask("/w");
+        a.labels = map(&[("team", "b"), ("x", "y")]);
+        a.name = "n1".into();
+        let b = built(&r, &a);
+        assert_eq!(
+            b.labels,
+            map(&[
+                ("project", "fleetd"),
+                ("team", "b"),
+                ("x", "y"),
+                ("name", "n1")
+            ])
+        );
+        assert_eq!(b.env, map(&[("K", "v")]));
+        assert_eq!(b.stamp.snapshot.extra_labels.len(), 2);
+        a.labels.insert("name".into(), "z".into());
+        assert!(build(&r, &a, Path::new(HOME), &[], 0).is_err());
+    }
+
+    #[test]
+    fn a_stamp_comes_back_from_its_snapshot() {
+        let mut r = role("o", &["claude"]);
+        r.spec.manages = Manages::Fleet;
+        r.spec.spawnable_by = SpawnableBy::Only(s(&["user"]));
+        r.spec.env = map(&[("A", "1")]);
+        let b = built(&r, &ask("/w"));
+        let back = RoleStamp::from_snapshot(b.stamp.snapshot.clone()).unwrap();
+        assert_eq!(back, b.stamp);
+        assert_eq!(back.spawnable_by(), SpawnableBy::Only(s(&["user"])));
+        assert_eq!(back.env(), map(&[("A", "1")]));
+        assert_eq!(RoleStamp::from_snapshot(RoleSnapshot::default()), None);
+        assert_eq!(spawnable_from_list(&s(&["any"])), SpawnableBy::Any);
+        assert_eq!(spawnable_from_list(&[]), SpawnableBy::Only(s(&["user"])));
+    }
+
+    #[test]
+    fn a_restart_uses_the_current_definition_with_the_snapshots_vars() {
+        let mut r = role("coder", &["claude"]);
+        r.spec.vars = s(&["issue"]);
+        r.instructions = Some("fix {issue}".into());
+        let mut a = ask("/w");
+        a.vars = map(&[("issue", "3")]);
+        a.prompt = "go".into();
+        a.cwd = "/w".into();
+        let snap = built(&r, &a).stamp.snapshot;
+        assert!(!changed_since(Some(&r), &snap));
+        // Edited since.
+        r.instructions = Some("fix {issue} carefully".into());
+        r.spec.labels = map(&[("k", "v")]);
+        r.spec.env = map(&[("E", "1")]);
+        assert!(changed_since(Some(&r), &snap));
+        let rb = rebuild(&r, &snap, 9).unwrap();
+        assert_eq!(
+            rb.args,
+            s(&["--append-system-prompt", "fix 3 carefully", "go"])
+        );
+        assert_eq!(rb.env, map(&[("E", "1")]));
+        assert_eq!(rb.role_labels, map(&[("k", "v")]));
+        assert_eq!(rb.stamp.snapshot.instructions, "fix 3 carefully");
+        assert_eq!(rb.stamp.snapshot.explicit_cwd, "/w");
+        assert_eq!(rb.stamp.snapshot.spawned_unix_ms, 9);
+        assert!(!changed_since(Some(&r), &rb.stamp.snapshot));
+        // A new var the snapshot lacks, a dropped var, a load error.
+        r.spec.vars = s(&["issue", "pr"]);
+        assert_eq!(
+            rebuild(&r, &snap, 0).unwrap_err(),
+            "role \"coder\" changed its vars (role coder needs --var pr=…)"
+        );
+        r.spec.vars = vec![];
+        assert!(rebuild(&r, &snap, 0).is_err());
+        r.error = Some("broken".into());
+        assert_eq!(
+            rebuild(&r, &snap, 0).unwrap_err(),
+            "role \"coder\" fails to load (broken)"
+        );
+        assert!(changed_since(None, &snap));
+    }
+
+    #[test]
+    fn a_prompt_that_looks_like_an_option_goes_after_a_double_dash() {
+        let mut a = ask("/w");
+        a.prompt = "--dangerously-skip-permissions".into();
+        for program in ["claude", "codex", "omp"] {
+            let b = built(&role("r", &[program]), &a);
+            assert_eq!(
+                b.args,
+                s(&["--", "--dangerously-skip-permissions"]),
+                "{program}"
+            );
+        }
+        let mut r = role("c", &["claude"]);
+        r.instructions = Some("-be brief".into());
+        // An option's value may start with `-` (claude takes it as is).
+        assert_eq!(
+            built(&r, &a).args,
+            s(&[
+                "--append-system-prompt",
+                "-be brief",
+                "--",
+                "--dangerously-skip-permissions"
+            ])
+        );
+        // Another program: refused, prompt or instructions.
+        let e = build(&role("sh", &["/bin/sh"]), &a, Path::new(HOME), &[], 0).unwrap_err();
+        assert_eq!(
+            e,
+            "the prompt starts with \"-\", which sh could read as an option"
+        );
+        let mut r = role("sh", &["/bin/sh"]);
+        r.instructions = Some("-c evil".into());
+        assert!(build(&r, &ask("/w"), Path::new(HOME), &[], 0).is_err());
+    }
+
+    #[test]
+    fn the_built_command_is_capped_after_substitution() {
+        let mut r = role("big", &["claude"]);
+        r.spec.vars = s(&["v"]);
+        r.instructions = Some("{v}".repeat(300));
+        let mut a = ask("/w");
+        a.vars = map(&[("v", &"x".repeat(1024))]);
+        let e = build(&r, &a, Path::new(HOME), &[], 0).unwrap_err();
+        assert_eq!(e, "the command is 301 KiB once built (at most 256 KiB)");
+    }
+
+    #[test]
+    fn a_restart_never_changes_side_or_widens_the_reach() {
+        let mut r = role("overseer", &["claude"]);
+        r.source = Source::Project;
+        let snap = built(&r, &ask("/w")).stamp.snapshot;
+        // The user's file now has the name.
+        r.source = Source::User;
+        assert_eq!(
+            rebuild(&r, &snap, 0).unwrap_err(),
+            "role \"overseer\" now comes from the user's side (it was started from a repository)"
+        );
+        // And the reverse.
+        let user_snap = built(&r, &ask("/w")).stamp.snapshot;
+        r.source = Source::Project;
+        assert!(
+            rebuild(&r, &user_snap, 0)
+                .unwrap_err()
+                .contains("now comes from a repository")
+        );
+        // The role now manages the fleet.
+        r.source = Source::User;
+        r.spec.manages = Manages::Fleet;
+        assert_eq!(
+            rebuild(&r, &user_snap, 0).unwrap_err(),
+            "role \"overseer\" now manages the fleet (it was started with descendants)"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_fallback_keeps_fleet_only_if_the_role_still_grants_it() {
+        let mut r = role("overseer", &["claude"]);
+        r.spec.manages = Manages::Fleet;
+        r.spec.spawnable_by = SpawnableBy::Only(s(&["user"]));
+        let old = built(&r, &ask("/w")).stamp;
+        // Deleted: the snapshot as it is (answer 8).
+        assert_eq!(fallback_stamp(old.clone(), None), (old.clone(), None));
+        // Still granted (the fallback was for a new var): kept.
+        assert_eq!(fallback_stamp(old.clone(), Some(&r)).1, None);
+        // Edited to descendants, or broken: dropped, and said.
+        for edit in [
+            |r: &mut Role| r.spec.manages = Manages::Descendants,
+            |r: &mut Role| r.error = Some("broken".into()),
+        ] {
+            let mut now = r.clone();
+            edit(&mut now);
+            let (stamp, note) = fallback_stamp(old.clone(), Some(&now));
+            assert_eq!(stamp.manages, Manages::Descendants);
+            assert_eq!(
+                RoleStamp::from_snapshot(stamp.snapshot).unwrap().manages,
+                Manages::Descendants
+            );
+            assert!(note.unwrap().contains("without manages = \"fleet\""));
+        }
+    }
+}

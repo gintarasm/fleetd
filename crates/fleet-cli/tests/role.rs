@@ -223,3 +223,111 @@ fn role_show_prints_the_definition_and_unknown_is_exit_1() {
         "fleet: unknown role \"coder\" (fleet role list shows the roles)\n"
     );
 }
+
+// ---- fleet spawn --role, role show --agent (ADR 0133) ----
+
+const SLEEPER: &str = "program = [\"/bin/sh\", \"-c\", \"exec sleep 600\"]\n\
+                       vars = [\"issue\"]\ninstructions_text = \"fix #{issue}\"\n\
+                       name = \"sleeper-{issue}\"\n";
+
+fn ls(d: &Daemon) -> Vec<serde_json::Value> {
+    let out = d.fleet(Path::new("/"), &["ls", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn spawn_role_starts_the_role_and_show_agent_prints_its_snapshot() {
+    let d = Daemon::start();
+    std::fs::write(d.dir.path().join("roles/sleeper.toml"), SLEEPER).unwrap();
+    let out = d.fleet(
+        Path::new("/tmp"),
+        &["spawn", "--role", "sleeper", "--var", "issue=3", "do", "it"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let id = text(&out.stdout).trim().to_owned();
+    let agents = ls(&d);
+    let a = agents
+        .iter()
+        .find(|a| a["id"].as_u64() == id.parse().ok())
+        .expect("listed");
+    assert_eq!(a["labels"]["fleet.role"], "sleeper");
+    assert_eq!(a["labels"]["name"], "sleeper-3");
+    assert_eq!(a["args"][2], "fix #3\n\ndo it");
+
+    // By id and by name.
+    for who in [id.as_str(), "sleeper-3"] {
+        let out = d.fleet(Path::new("/"), &["role", "show", "--agent", who]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let s = text(&out.stdout);
+        assert!(s.starts_with("role:         sleeper\n"), "{s}");
+        assert!(s.contains("vars:         issue=3\n"), "{s}");
+        assert!(s.contains("prompt:       do it\n"), "{s}");
+        assert!(s.contains("changed:      no\n"), "{s}");
+        assert!(s.ends_with("instructions:\nfix #3\n"), "{s}");
+    }
+    let out = d.fleet(Path::new("/"), &["role", "show", "--agent", &id, "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["snapshot"]["vars"]["issue"], "3");
+    assert_eq!(v["changed_since"], false);
+
+    // Restarted from its snapshot once the role is gone: the note on
+    // stderr.
+    let out = d.fleet(Path::new("/"), &["kill", &id]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ls(&d)
+        .iter()
+        .any(|a| a["id"].as_u64() == id.parse().ok() && a["state"] == "running")
+    {
+        assert!(Instant::now() < deadline, "not exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(d.dir.path().join("roles/sleeper.toml")).unwrap();
+    let out = d.fleet(Path::new("/"), &["restart", &id]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stderr),
+        "fleet: role \"sleeper\" not found; restarted from its snapshot\n"
+    );
+}
+
+#[test]
+fn spawn_role_exit_codes() {
+    let d = Daemon::start();
+    std::fs::write(d.dir.path().join("roles/sleeper.toml"), SLEEPER).unwrap();
+    std::fs::write(
+        d.dir.path().join("roles/kid.toml"),
+        "program = [\"/bin/sh\"]\nspawnable_by = [\"overseer\"]\n",
+    )
+    .unwrap();
+    // --var without --role: usage.
+    let out = d.fleet(Path::new("/"), &["spawn", "--var", "a=1", "--", "sh"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    // Unknown role.
+    let out = d.fleet(Path::new("/"), &["spawn", "--role", "nope"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    // A missing var.
+    let out = d.fleet(Path::new("/"), &["spawn", "--role", "sleeper"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        text(&out.stderr),
+        "fleet: role sleeper needs --var issue=…\n"
+    );
+    // Not spawnable by the user.
+    let out = d.fleet(Path::new("/"), &["spawn", "--role", "kid"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    // No role on a plain agent.
+    let out = d.fleet(
+        Path::new("/tmp"),
+        &["spawn", "--", "/bin/sh", "-c", "exec sleep 600"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let id = text(&out.stdout).trim().to_owned();
+    let out = d.fleet(Path::new("/"), &["role", "show", "--agent", &id]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        text(&out.stderr),
+        format!("fleet: agent {id} has no role\n")
+    );
+}

@@ -13,6 +13,7 @@
 //! waiting for approval; the task is not aborted, so the workflow can roll
 //! back what it did.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -20,12 +21,15 @@ use std::time::Duration;
 
 use fleet_node::approval as node_approval;
 use fleet_node::lease::now_ms;
-use fleet_node::node::Node;
+use fleet_node::node::{Node, ROLE_LABEL};
 use fleet_node::primitives;
+use fleet_node::roles::RoleStamp;
 use fleet_node::scope::{Caller as NodeCaller, FORBIDDEN_PREFIX, Reach, forbidden};
+use fleet_proto::action_result::Outcome;
+use fleet_proto::param_value::Value;
 use fleet_proto::{
-    ActionList, ActionResult, AgentInfo, AgentState, Forgotten, Frame, Response, RunAction,
-    SpawnAgent, response,
+    ActionList, ActionResult, AgentInfo, AgentState, Forgotten, Frame, ParamValue, Response,
+    RunAction, SpawnAgent, StringList, StringMap, response,
 };
 use fleet_workflow::git_worktree::{GitWorktree, Settings, SettingsSource};
 use fleet_workflow::{
@@ -171,12 +175,104 @@ pub(super) fn start(s: Start, actions: &ConnActions, id: u64, req: RunAction) {
     let cancel = actions.cancel.clone();
     let closed = actions.closed.subscribe();
     tokio::spawn(async move {
-        let kind = run(&s, conn_slots, cancel, closed, req).await;
+        let kind = run(&s, conn_slots, cancel, closed, req, None).await;
         let frame = Frame::Response(Response {
             id,
             kind: Some(kind),
         });
         // A closed connection no longer wants the answer.
+        let _ = s.outbox.send(frame).await;
+    });
+}
+
+/// A role spawned through a workflow (a `worktree = true` role, ADR
+/// 0133): the host's spawn adds the role's env and stores its stamp.
+#[derive(Clone)]
+pub(super) struct RoleSpawn {
+    pub(super) stamp: RoleStamp,
+    pub(super) env: HashMap<String, String>,
+    /// The resolved cwd's folder under its checkout: the agent starts in
+    /// the same folder inside the new worktree (when it is there).
+    pub(super) subdir: PathBuf,
+}
+
+/// The `git-worktree.new-agent` call for a worktree role's built spawn:
+/// `slug` and `name` are the agent's name, `repo` its resolved cwd,
+/// `command` the built argv, and `labels` the rest of its labels.
+pub(super) fn new_agent_request(spawn: &SpawnAgent, base: &str, branch: &str) -> RunAction {
+    let name = spawn.labels.get("name").cloned().unwrap_or_default();
+    let labels: HashMap<String, String> = spawn
+        .labels
+        .iter()
+        .filter(|(k, _)| k.as_str() != "name")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let command = std::iter::once(spawn.program.clone())
+        .chain(spawn.args.iter().cloned())
+        .collect();
+    let mut params: Vec<(&str, Value)> = vec![
+        ("slug", Value::String(name.clone())),
+        ("name", Value::String(name)),
+        ("repo", Value::String(spawn.cwd.clone())),
+        ("command", Value::List(StringList { items: command })),
+        ("labels", Value::Map(StringMap { entries: labels })),
+    ];
+    if !base.is_empty() {
+        params.push(("base", Value::String(base.to_owned())));
+    }
+    if !branch.is_empty() {
+        params.push(("branch", Value::String(branch.to_owned())));
+    }
+    RunAction {
+        name: NEW_AGENT_ACTION.into(),
+        params: params
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), ParamValue { value: Some(v) }))
+            .collect(),
+        cwd: spawn.cwd.clone(),
+    }
+}
+
+/// The action a worktree role spawns through.
+const NEW_AGENT_ACTION: &str = "git-worktree.new-agent";
+
+/// [`start`] for a worktree role's spawn (request `id`, a `SpawnRole`): it
+/// answers `spawned` (or the error) on the outbox, or with `attach` hands
+/// the agent to the connection's loop to attach it first.
+pub(super) fn start_role(
+    s: Start,
+    actions: &ConnActions,
+    id: u64,
+    req: RunAction,
+    role: RoleSpawn,
+    attach: Option<mpsc::UnboundedSender<(u64, Box<AgentInfo>)>>,
+) {
+    let conn_slots = Arc::clone(&actions.slots);
+    let cancel = actions.cancel.clone();
+    let closed = actions.closed.subscribe();
+    tokio::spawn(async move {
+        let kind = match run(&s, conn_slots, cancel, closed, req, Some(role)).await {
+            response::Kind::ActionResult(r) => match r.outcome {
+                Some(Outcome::Spawned(sp)) => match (sp.agent, attach) {
+                    (Some(agent), Some(back)) => {
+                        // The loop answers once attached; if it is gone,
+                        // so is the client.
+                        let _ = back.send((id, Box::new(agent)));
+                        return;
+                    }
+                    (Some(agent), None) => response::Kind::Spawned(Box::new(agent)),
+                    (None, _) => error("the worktree spawn named no agent".into()),
+                },
+                Some(Outcome::Refused(r)) => error(r.reason),
+                Some(Outcome::Done(d)) => error(d.message),
+                _ => error("the worktree spawn started no agent".into()),
+            },
+            other => other,
+        };
+        let frame = Frame::Response(Response {
+            id,
+            kind: Some(kind),
+        });
         let _ = s.outbox.send(frame).await;
     });
 }
@@ -187,6 +283,7 @@ async fn run(
     cancel: CancelFlag,
     closed: watch::Receiver<()>,
     req: RunAction,
+    role: Option<RoleSpawn>,
 ) -> response::Kind {
     let registry = match s.shared.actions.registry() {
         Ok(r) => r,
@@ -209,6 +306,7 @@ async fn run(
             caller: s.caller,
             owned_prefix: w.owned_prefix.clone(),
             closed: closed.clone(),
+            role: role.clone(),
             storage: NodeStorage {
                 node: Arc::clone(&s.node),
                 shared: Arc::clone(&s.shared),
@@ -262,6 +360,8 @@ struct NodeHost {
     caller: NodeCaller,
     owned_prefix: Option<String>,
     closed: watch::Receiver<()>,
+    /// A role spawned through the workflow (ADR 0133).
+    role: Option<RoleSpawn>,
     storage: NodeStorage,
 }
 
@@ -318,11 +418,16 @@ impl NodeHost {
         let caller = self.caller;
         let spawn = req.clone();
         let owned = self.owned_prefix.clone();
+        let role = self.role.as_ref().map(|r| r.stamp.role.clone());
         let mut pending = blocking(&self.node, move |n| match &owned {
             Some(prefix) => n.precheck_spawn_for_workflow(caller, &spawn, prefix),
             None => n.precheck_spawn(caller, &spawn),
         })
         .await?;
+        if let Some(role) = role {
+            pending.labels.insert(ROLE_LABEL.into(), role.clone());
+            pending.role = role;
+        }
         let approvals = self.node.approvals();
         if approvals.list().iter().filter(|p| p.parent == a).count() >= MAX_PENDING_PER_AGENT {
             return Err(from_io(&forbidden(format!(
@@ -403,17 +508,29 @@ impl Host for NodeHost {
         }))
     }
 
-    fn spawn(&self, req: SpawnAgent) -> BoxFuture<'_, HostResult<AgentInfo>> {
+    fn spawn(&self, mut req: SpawnAgent) -> BoxFuture<'_, HostResult<AgentInfo>> {
         Box::pin(async move {
+            if let Some(role) = &self.role {
+                req.env.extend(role.env.clone());
+                let inside = Path::new(&req.cwd).join(&role.subdir);
+                if !role.subdir.as_os_str().is_empty() && inside.is_dir() {
+                    req.cwd = inside.to_string_lossy().into_owned();
+                }
+            }
             if let (NodeCaller::Agent(a), Some(timeout)) = (self.caller, self.node.spawn_approval())
             {
                 self.approve(a, &req, timeout).await?;
             }
             let caller = self.caller;
             let owned = self.owned_prefix.clone();
-            let info = admitted(&self.shared, &self.node, move |n| match &owned {
-                Some(prefix) => n.spawn_for_workflow(caller, req, prefix),
-                None => n.spawn_by(caller, req),
+            let stamp = self.role.as_ref().map(|r| r.stamp.clone());
+            let info = admitted(&self.shared, &self.node, move |n| match (&owned, &stamp) {
+                (Some(prefix), Some(stamp)) => {
+                    n.spawn_role_for_workflow(caller, req, prefix, stamp)
+                }
+                (Some(prefix), None) => n.spawn_for_workflow(caller, req, prefix),
+                (None, Some(stamp)) => n.spawn_role_by(caller, req, stamp),
+                (None, None) => n.spawn_by(caller, req),
             })
             .await?;
             info!(agent = info.id, "spawned by an action");

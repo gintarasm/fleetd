@@ -17,6 +17,7 @@ fleet-proto = { version = "0.1.0", path = "../fleet-proto" }
 fleet-term = { version = "0.1.0", path = "../fleet-term" }
 libc = "0.2.191"
 portable-pty = "0.9.0"
+prost = "0.14.6"
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"
@@ -27,6 +28,5 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 [dev-dependencies]
 fleet-node = { path = ".", features = ["test-hooks"] }
 libc = "0.2.191"
-prost = "0.14.6"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt", "time"] }
