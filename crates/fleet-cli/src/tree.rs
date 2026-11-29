@@ -23,6 +23,10 @@ pub struct Args {
     /// Only agents with this label k=v (repeatable); their ancestors stay
     #[arg(long = "label", value_name = "K=V")]
     pub labels: Vec<String>,
+    /// Only agents in this project (`fleet project ls`); their ancestors
+    /// stay
+    #[arg(long, value_name = "NAME")]
+    pub project: Option<String>,
 }
 
 pub fn run(client: &mut Connection, args: &Args, selector: &HashMap<String, String>) -> Result<()> {
@@ -33,7 +37,16 @@ pub fn run(client: &mut Connection, args: &Args, selector: &HashMap<String, Stri
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    let shown = select(&agents, args.all, selector);
+    let shown = match &args.project {
+        Some(name) => {
+            let ids: HashSet<u64> = crate::project::filter(client, agents.clone(), name)?
+                .iter()
+                .map(|a| a.id)
+                .collect();
+            select_where(&agents, args.all, selector, |a| ids.contains(&a.id))
+        }
+        None => select(&agents, args.all, selector),
+    };
     if args.json {
         println!(
             "{}",
@@ -55,13 +68,23 @@ fn ended(info: &AgentInfo) -> bool {
 /// are running (or, without `all`, ended with a running descendant), and
 /// every ancestor of one. Ordered by id, so siblings are too.
 pub fn select(agents: &[AgentInfo], all: bool, selector: &HashMap<String, String>) -> Selection {
+    select_where(agents, all, selector, |_| true)
+}
+
+/// [`select`], of the agents `also` keeps too (`--project`).
+pub fn select_where(
+    agents: &[AgentInfo],
+    all: bool,
+    selector: &HashMap<String, String>,
+    also: impl Fn(&AgentInfo) -> bool,
+) -> Selection {
     let mut sorted: Vec<&AgentInfo> = agents.iter().collect();
     sorted.sort_by_key(|a| a.id);
     let full = Tree::of(sorted.iter().copied());
     let by_id: HashMap<u64, &AgentInfo> = sorted.iter().map(|a| (a.id, *a)).collect();
     let mut keep: HashSet<u64> = HashSet::new();
     for a in &sorted {
-        let matches = selector.iter().all(|(k, v)| a.labels.get(k) == Some(v));
+        let matches = selector.iter().all(|(k, v)| a.labels.get(k) == Some(v)) && also(a);
         let wanted = all || !ended(a) || full.descendants(a.id).iter().any(|d| !ended(by_id[d]));
         if matches && wanted {
             keep.insert(a.id);

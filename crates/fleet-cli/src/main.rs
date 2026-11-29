@@ -8,6 +8,7 @@ mod history;
 mod lease;
 mod mailbox;
 mod node;
+mod project;
 mod report;
 mod role;
 mod search;
@@ -45,6 +46,7 @@ impl From<Priority> for AgentPriority {
 }
 
 use fleet_client::names::{self, NAME_LABEL};
+use fleet_client::projects::PROJECT_LABEL;
 use fleet_client::{Connection, Error, Restart, Result, TOO_OLD, restart_daemon};
 
 /// Pause between `fleet send`'s text and its `--enter` Return, long enough
@@ -114,6 +116,10 @@ enum Command {
         /// Only agents with this label k=v (repeatable)
         #[arg(long = "label", value_name = "K=V")]
         labels: Vec<String>,
+        /// Only agents in this project (`fleet project ls`): by their
+        /// `project` label, else their folder
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
     },
     /// Report this agent's own status (run inside an agent)
     Report(report::Args),
@@ -246,6 +252,8 @@ enum Command {
     /// Agents in git worktrees: new, ls, diff, archive, prune
     #[command(name = "wt", alias = "worktree")]
     Wt(wt::Args),
+    /// Projects: named sets of folders (ls, new, edit, rm)
+    Project(project::Args),
 }
 
 #[derive(Subcommand)]
@@ -540,12 +548,26 @@ fn run(cli: Cli) -> Result<u8> {
             command,
         } => {
             let (tc, tr) = crossterm::terminal::size().unwrap_or((80, 24));
+            let mut labels = parse_labels(&labels)?;
+            let here = std::env::current_dir().unwrap_or_default();
+            let explicit = cwd.as_ref().map_or(String::new(), |p| {
+                here.join(p).to_string_lossy().into_owned()
+            });
+            if let Some(p) = project::stamp_role(
+                &mut client,
+                &role,
+                &explicit,
+                &here.to_string_lossy(),
+                &labels,
+            ) {
+                labels.insert(PROJECT_LABEL.to_owned(), p);
+            }
             let a = role::SpawnArgs {
                 role,
                 vars,
                 cwd,
                 name,
-                labels: parse_labels(&labels)?,
+                labels,
                 prompt: command,
                 cols: cols.unwrap_or(u32::from(tc)),
                 rows: rows.unwrap_or(u32::from(tr)),
@@ -578,6 +600,9 @@ fn run(cli: Cli) -> Result<u8> {
             .into_owned();
             let name = spawn_name(&mut client, name, &labels, &program, &command, &cwd)?;
             labels.insert(NAME_LABEL.to_owned(), name);
+            if let Some(p) = project::stamp(&mut client, &labels, &cwd) {
+                labels.insert(PROJECT_LABEL.to_owned(), p);
+            }
             let spawn = SpawnAgent {
                 program,
                 args: command,
@@ -593,14 +618,33 @@ fn run(cli: Cli) -> Result<u8> {
                 _ => return Err(Error::Protocol("unexpected reply to spawn".into())),
             }
         }
-        Command::Ls { json, labels } => {
+        Command::Ls {
+            json,
+            labels,
+            project,
+        } => {
             let selector = parse_labels(&labels)?;
-            match client.call(request::Kind::List(ListAgents { selector }))? {
-                response::Kind::Agents(list) if json => print_json(&list.agents),
-                response::Kind::Agents(list) => print_table(&list.agents),
+            let mut agents = match client.call(request::Kind::List(ListAgents { selector }))? {
+                response::Kind::Agents(list) => list.agents,
                 _ => return Err(Error::Protocol("unexpected reply to list".into())),
+            };
+            if let Some(name) = project {
+                agents = match project::filter(&mut client, agents, &name) {
+                    Ok(a) => a,
+                    Err(e) if e.is_forbidden() => return Err(e),
+                    Err(e) => {
+                        eprintln!("fleet: {e}");
+                        return Ok(2);
+                    }
+                };
+            }
+            if json {
+                print_json(&agents);
+            } else {
+                print_table(&agents);
             }
         }
+        Command::Project(args) => return project::run(&mut client, args),
         Command::Report(args) => return report::run(&mut client, &args),
         Command::Action(args) => return action::run(&mut client, args),
         Command::Role(args) => return role::run(&mut client, args),
