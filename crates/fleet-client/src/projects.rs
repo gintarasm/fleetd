@@ -138,6 +138,27 @@ pub fn project_of_agent<'a>(agent: &AgentInfo, projects: &'a [Project]) -> Optio
     project_of(&agent.labels, &agent.cwd, main, projects)
 }
 
+/// Whether the user's spawn `agent` (as the daemon lists it) needs
+/// `project=` stamped, and which (ADR 0140): only an agent with no
+/// `project` label (none given, none from its role) and no `fleet.parent`
+/// (the daemon's view of a user spawn; an agent's child inherits its
+/// parent's project instead), placed by `real_cwd` (its cwd as a real
+/// path, when the client can resolve one; else its cwd) or its
+/// repository's main checkout. The CLI and the GUI both decide with this.
+pub fn stamp_for<'a>(
+    agent: &AgentInfo,
+    real_cwd: &str,
+    projects: &'a [Project],
+) -> Option<&'a str> {
+    if agent.labels.contains_key(PROJECT_LABEL)
+        || agent.labels.contains_key(crate::tree::PARENT_LABEL)
+    {
+        return None;
+    }
+    let main = agent.git.as_ref().map_or("", |g| g.main_checkout.as_str());
+    project_for_dir(real_cwd, main, projects)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +304,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(project_of_agent(&bare, &ps), Some("rent"));
+    }
+
+    #[test]
+    fn stamps_only_unlabelled_user_spawns() {
+        let ps = projects();
+        let mut a = AgentInfo {
+            cwd: "/link/rent".into(),
+            ..Default::default()
+        };
+        assert_eq!(stamp_for(&a, "/dev/rent", &ps), Some("rent"));
+        assert_eq!(stamp_for(&a, "/elsewhere", &ps), None);
+        a.git = Some(fleet_proto::GitInfo {
+            main_checkout: "/dev/fleetd".into(),
+            ..Default::default()
+        });
+        assert_eq!(stamp_for(&a, "/tmp/wt", &ps), Some("fleetd"));
+        let mut labelled = a.clone();
+        labelled.labels.insert("project".into(), "x".into());
+        assert_eq!(stamp_for(&labelled, "/dev/rent", &ps), None);
+        let mut child = a;
+        child.labels.insert("fleet.parent".into(), "3".into());
+        assert_eq!(stamp_for(&child, "/dev/rent", &ps), None);
     }
 
     #[test]
