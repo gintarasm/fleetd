@@ -24,8 +24,8 @@ use fleet_node::node::Node;
 use fleet_node::primitives;
 use fleet_node::scope::{Caller as NodeCaller, FORBIDDEN_PREFIX, Reach, forbidden};
 use fleet_proto::{
-    ActionList, ActionResult, AgentInfo, Forgotten, Frame, Response, RunAction, SpawnAgent,
-    response,
+    ActionList, ActionResult, AgentInfo, AgentState, Forgotten, Frame, Response, RunAction,
+    SpawnAgent, response,
 };
 use fleet_workflow::git_worktree::{GitWorktree, Settings, SettingsSource};
 use fleet_workflow::{
@@ -431,6 +431,31 @@ impl Host for NodeHost {
         Box::pin(blocking(&self.node, move |n| n.list_for(caller, &selector)))
     }
 
+    fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
+        // Unscoped on purpose (safety checks only), so stripped to what
+        // such a check needs: the `name` and the workflow's own labels.
+        let owned = self.owned_prefix.clone();
+        Box::pin(blocking(&self.node, move |n| {
+            Ok(n.list()?
+                .into_iter()
+                .filter(|a| a.state() == AgentState::Running)
+                .map(|a| AgentInfo {
+                    id: a.id,
+                    state: a.state,
+                    cwd: a.cwd,
+                    labels: a
+                        .labels
+                        .into_iter()
+                        .filter(|(k, _)| {
+                            k == "name" || owned.as_deref().is_some_and(|p| k.starts_with(p))
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect())
+        }))
+    }
+
     fn set_labels(
         &self,
         agent: u64,
@@ -586,6 +611,7 @@ mod tests {
             vec![
                 spec("echo", Both, &[("agent", ParamKind::ParamAgent)]),
                 spec("label", Both, &[("agent", ParamKind::ParamAgent)]),
+                spec("running", Both, &[]),
                 spec("mine", User, &[]),
                 spec("spawn", Both, &[("labels", ParamKind::ParamLabels)]),
                 spec("block", Both, &[]),
@@ -608,6 +634,19 @@ mod tests {
                         call.params.agent("agent"),
                         call.cwd
                     ))),
+                    "running" => {
+                        let mut all = host.running_agents().await?;
+                        all.sort_by_key(|a| a.id);
+                        let rows: Vec<String> = all
+                            .iter()
+                            .map(|a| {
+                                let mut keys: Vec<&String> = a.labels.keys().collect();
+                                keys.sort();
+                                format!("{}:{keys:?}", a.id)
+                            })
+                            .collect();
+                        Ok(done(rows.join(" ")))
+                    }
                     "label" => {
                         let agent = call.params.agent("agent").unwrap_or_default();
                         let set = [("t.seen".to_string(), "yes".to_string())].into();
@@ -992,6 +1031,35 @@ mod tests {
                 assert!(e.starts_with("forbidden:"), "{action} {target}: {e}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn running_agents_is_every_running_agent_with_only_name_and_owned_labels() {
+        // The archive safety check's view (ADR 0134): whatever the caller's
+        // scope, the user's root shell included, exited agents not.
+        let mut f = fixture(Quotas::default());
+        let a = f.node.spawn(sleeper(&[])).unwrap().id;
+        let shell = f
+            .node
+            .spawn(sleeper(&[
+                ("kind", "shell"),
+                ("name", "term"),
+                ("t.x", "1"),
+            ]))
+            .unwrap()
+            .id;
+        let gone = f
+            .node
+            .spawn(SpawnAgent {
+                args: vec!["-c".into(), "exit 0".into()],
+                ..sleeper(&[])
+            })
+            .unwrap()
+            .id;
+        wait_until(|| f.node.exit_code(gone).is_some()).await;
+        as_agent(&mut f, a);
+        let got = outcome(call(&mut f, 1, run_req("t.running", vec![])).await);
+        assert_eq!(got, done(format!("{a}:[] {shell}:[\"name\", \"t.x\"]")));
     }
 
     #[tokio::test]

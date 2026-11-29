@@ -1531,6 +1531,60 @@ mod tests {
         let ids: Vec<u64> = list.agents.iter().map(|a| a.id).collect();
         assert_eq!(ids, [theirs], "not itself, not the user's shell");
 
+        // Observe, attach, type into, resize and read the history of it.
+        for kind in [
+            request::Kind::Attach(fleet_proto::Attach {
+                agent_id: theirs,
+                observe: true,
+            }),
+            request::Kind::Attach(fleet_proto::Attach {
+                agent_id: theirs,
+                observe: false,
+            }),
+            request::Kind::Input(fleet_proto::SendInput {
+                agent_id: theirs,
+                data: b"\n".to_vec(),
+            }),
+            request::Kind::Resize(fleet_proto::Resize {
+                agent_id: theirs,
+                cols: 100,
+                rows: 30,
+            }),
+            request::Kind::ReadHistory(fleet_proto::ReadHistory {
+                agent_id: theirs,
+                ..Default::default()
+            }),
+        ] {
+            let got = answer(&mut conn, &mut rx, kind.clone()).await;
+            assert!(
+                !matches!(got, response::Kind::Error(_)),
+                "{kind:?}: {got:?}"
+            );
+        }
+        let detach = request::Kind::Detach(fleet_proto::Detach { agent_id: theirs });
+        answer(&mut conn, &mut rx, detach).await;
+        // None of it on the user's shell.
+        for kind in [
+            request::Kind::Attach(fleet_proto::Attach {
+                agent_id: shell,
+                observe: true,
+            }),
+            request::Kind::Input(fleet_proto::SendInput {
+                agent_id: shell,
+                data: b"x".to_vec(),
+            }),
+            request::Kind::ReadHistory(fleet_proto::ReadHistory {
+                agent_id: shell,
+                ..Default::default()
+            }),
+        ] {
+            let got = answer(&mut conn, &mut rx, kind.clone()).await;
+            assert!(
+                matches!(&got, response::Kind::Error(e) if e.message.contains("reach")),
+                "{kind:?}: {got:?}"
+            );
+        }
+
         let kill = |agent_id| request::Kind::Kill(fleet_proto::KillAgent { agent_id });
         let got = answer(&mut conn, &mut rx, kill(shell)).await;
         assert!(
@@ -1583,6 +1637,187 @@ mod tests {
         assert!(!matches!(got, response::Kind::Error(_)), "{got:?}");
         assert!(node.list().unwrap().iter().all(|a| a.id != new));
         exits.abort();
+        node.shutdown();
+    }
+
+    fn sh_agent(script: &str, labels: &[(&str, &str)]) -> SpawnAgent {
+        SpawnAgent {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The next frame on `rx` that `pick` accepts, within 30 s.
+    async fn next_event<T>(
+        rx: &mut mpsc::Receiver<Frame>,
+        mut pick: impl FnMut(&event::Kind) -> Option<T>,
+    ) -> T {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("no event in time")
+                .expect("forwarder ended");
+            if let Frame::Event(Event { kind: Some(k) }) = &frame
+                && let Some(t) = pick(k)
+            {
+                return t;
+            }
+        }
+    }
+
+    /// ADR 0134: the forwarders answer for a `Fleet` scope: activity,
+    /// reports and removals (a restart's too) of agents it did not spawn,
+    /// never of the user's root shells, a restarted one included.
+    #[tokio::test]
+    async fn a_fleet_connection_hears_of_any_agent_but_the_users_shells() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::open(dir.path()).unwrap());
+        let o = node.spawn(sh_agent("exec sleep 600", &[])).unwrap().id;
+        node.set_reach_for_test(o, Reach::Fleet);
+        let chatty = "while :; do echo x; sleep 0.05; done";
+        let shell = node
+            .spawn(sh_agent(chatty, &[("kind", "shell")]))
+            .unwrap()
+            .id;
+        let theirs = node.spawn(sh_agent(chatty, &[])).unwrap().id;
+        let quick = node.spawn(sh_agent("exit 0", &[])).unwrap().id;
+        let quick_shell = node
+            .spawn(sh_agent("exit 0", &[("kind", "shell")]))
+            .unwrap()
+            .id;
+        let scope = scope::Scope::new(&node, Caller::Agent(o), node.reach(o).unwrap());
+        scope.warm().await;
+
+        let (tx, mut activity) = mpsc::channel(OUTBOX_CAPACITY);
+        let act = tokio::spawn(forward_activity(node.activity_events(), tx, scope.clone()));
+        let (tx, mut reported) = mpsc::channel(16);
+        let rep = tokio::spawn(scope::forward_reported(
+            node.report_events(),
+            tx,
+            scope.clone(),
+        ));
+        let (tx, mut removed) = mpsc::channel(16);
+        let (local, _local_rx) = mpsc::unbounded_channel();
+        let rem = tokio::spawn(forward_removed(
+            node.removed_events(),
+            tx,
+            ConnId(1),
+            local,
+            scope.clone(),
+        ));
+
+        // Activity: the agent's, and never the shell's (as chatty).
+        let mut theirs_seen = 0;
+        while theirs_seen < 3 {
+            let id = next_event(&mut activity, |k| match k {
+                event::Kind::Activity(a) => Some(a.agent_id),
+                _ => None,
+            })
+            .await;
+            assert_ne!(id, shell, "the user's shell's activity");
+            theirs_seen += usize::from(id == theirs);
+        }
+
+        // Reports (a shell has none): an agent it did not spawn.
+        node.report(theirs, fleet_proto::ReportedState::ReportedWorking, "t")
+            .unwrap();
+        let id = next_event(&mut reported, |k| match k {
+            event::Kind::Reported(r) => Some(r.agent_id),
+            _ => None,
+        })
+        .await;
+        assert_eq!(id, theirs);
+
+        // Removals by restart: the shell's successor stays out of reach.
+        for id in [quick, quick_shell] {
+            wait_until(|| node.exit_code(id).is_some()).await;
+        }
+        let other = Some(ConnId(2));
+        let new_shell = node.restart(quick_shell, 80, 24, other).unwrap().info.id;
+        assert!(!scope.sees(new_shell).await, "a restarted root shell");
+        let new = node.restart(quick, 80, 24, other).unwrap().info.id;
+        let (gone, by) = next_event(&mut removed, |k| match k {
+            event::Kind::AgentRemoved(r) => Some((r.agent_id, r.replaced_by)),
+            _ => None,
+        })
+        .await;
+        assert_eq!((gone, by), (quick, Some(new)));
+        assert!(scope.sees(new).await);
+
+        for t in [act, rep, rem] {
+            t.abort();
+        }
+        node.shutdown();
+    }
+
+    /// ADR 0134: a `Fleet` agent's spawn is its child like any agent's:
+    /// `fleet.parent`, approval and quotas (checked before it is asked).
+    #[tokio::test]
+    async fn a_fleet_agents_spawn_is_its_child_and_waits_for_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let quotas = fleet_node::scope::Quotas {
+            spawn_approval: true,
+            max_children: 1,
+            ..Default::default()
+        };
+        let node = Arc::new(Node::open(dir.path()).unwrap().with_quotas(quotas));
+        let o = node.spawn(sh_agent("exec sleep 600", &[])).unwrap().id;
+        node.set_reach_for_test(o, Reach::Fleet);
+        let (mut conn, mut rx) = test_conn(Arc::clone(&node));
+        conn.caller = Caller::Agent(o);
+        conn.scope = scope::Scope::new(&node, conn.caller, node.reach(o).unwrap());
+        let (approved_tx, mut approved_rx) = mpsc::unbounded_channel();
+        conn.approved_tx = approved_tx;
+        let spawn = || request::Kind::Spawn(Box::new(sh_agent("exec sleep 600", &[("k", "v")])));
+        // Asks, is approved, then runs as the serve loop runs it.
+        let mut approved_spawn = async |id| {
+            assert!(
+                conn.handle(Request {
+                    id,
+                    kind: Some(spawn()),
+                })
+                .await
+            );
+            wait_until(|| !node.approvals().list().is_empty()).await;
+            let pending = node.approvals().list().remove(0);
+            node.approvals().decide(pending.id, true).unwrap();
+            let req = approved_rx.recv().await.unwrap();
+            conn.approved.insert(req.id);
+            assert!(conn.handle(req).await);
+            next_response(&mut rx).await.kind.unwrap()
+        };
+        let got = approved_spawn(1).await;
+        let response::Kind::Spawned(kid) = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(
+            kid.labels.get("fleet.parent").map(String::as_str),
+            Some(o.to_string().as_str())
+        );
+        assert_eq!(kid.labels.get("k").map(String::as_str), Some("v"));
+        // max_children = 1: the next one is refused by the quota, before
+        // it is asked.
+        drop(approved_spawn);
+        assert!(
+            conn.handle(Request {
+                id: 2,
+                kind: Some(spawn()),
+            })
+            .await
+        );
+        let got = next_response(&mut rx).await.kind.unwrap();
+        let response::Kind::Error(e) = got else {
+            panic!("{got:?}");
+        };
+        assert!(node.approvals().list().is_empty());
+        let e = e.message;
+        assert!(e.contains("max_children"), "{e}");
         node.shutdown();
     }
 

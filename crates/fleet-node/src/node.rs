@@ -85,7 +85,7 @@ use std::io;
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1756,6 +1756,10 @@ pub struct Node {
     approvals: Approvals,
     /// The inferred-`waiting` sweep (ADR 0088).
     sweeper: Arc<waiting::Sweeper>,
+    /// Bumped by every [`Node::set_labels`]: the user may add or drop
+    /// `kind=shell`, so whether an agent is a root shell can change. Scope
+    /// caches that depend on it re-read when it moves (ADR 0134).
+    labels_epoch: AtomicU64,
     /// Reaches set by tests ([`Node::set_reach_for_test`]) until roles are
     /// stored (M4b workstream B).
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1985,6 +1989,7 @@ impl Node {
                 notices.clone(),
             )),
             notices,
+            labels_epoch: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             reach_for_tests: Mutex::new(HashMap::new()),
         })
@@ -3061,7 +3066,16 @@ impl Node {
             labels.remove(key);
         }
         check_labels(&labels)?;
-        store.replace_labels(id, &labels).map_err(store_err)
+        store.replace_labels(id, &labels).map_err(store_err)?;
+        self.labels_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// How many times labels have changed since the node opened (see
+    /// `labels_epoch`): read it before a tree read to know the tree is at
+    /// least that fresh.
+    pub fn labels_epoch(&self) -> u64 {
+        self.labels_epoch.load(Ordering::SeqCst)
     }
 
     fn live(&self, id: u64) -> io::Result<LiveAgent> {

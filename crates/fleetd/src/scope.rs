@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fleet_node::node::Node;
@@ -77,12 +78,15 @@ fn forbidden(what: &str) -> String {
 /// with `manages = "fleet"` every agent but itself and the user's root
 /// shells. Shared by the request loop and the event forwarders.
 ///
-/// Answers are cached per agent id for the connection's life, both ways:
-/// an agent's `fleet.parent` never changes (agents cannot relabel, and a
-/// restart keeps the labels), so whether an id is in `D(a)` never changes
-/// either; nor does whether it is a root shell (fixed at spawn), and the
-/// reach is fixed for `a`'s life. A miss (an agent spawned since) re-reads
-/// the tree.
+/// Answers are cached per agent id, both ways, and the reach is fixed for
+/// `a`'s life. An agent's `fleet.parent` never changes (nobody may set
+/// `fleet.*`, and a restart keeps the labels), so whether an id is in
+/// `D(a)` never changes either. Whether an agent is a root shell can: the
+/// user's `SetLabels` may add or drop `kind=shell`. So a `Fleet` view also
+/// keeps the node's labels epoch of its last read and re-reads the tree
+/// when the epoch has moved. A miss (an agent spawned since) re-reads the
+/// tree, and "no" is cached only for agents the tree has, so an id asked
+/// about before it was spawned is not refused for good.
 #[derive(Clone)]
 pub(crate) struct Scope(Option<Arc<View>>);
 
@@ -91,6 +95,18 @@ pub(crate) struct View {
     agent: u64,
     reach: Reach,
     known: Mutex<HashMap<u64, bool>>,
+    /// [`Node::labels_epoch`] before the last tree read (`Fleet` only).
+    epoch: AtomicU64,
+}
+
+/// One read of the tree for a view.
+struct Read {
+    /// What the agent reaches.
+    mine: HashSet<u64>,
+    /// Every agent the tree has.
+    members: HashSet<u64>,
+    /// The labels epoch read before the tree.
+    epoch: u64,
 }
 
 impl Scope {
@@ -109,6 +125,7 @@ impl Scope {
                 agent,
                 reach,
                 known: Mutex::new(HashMap::new()),
+                epoch: AtomicU64::new(u64::MAX),
             })),
         })
     }
@@ -119,13 +136,27 @@ impl Scope {
     }
 
     /// What the agent reaches, read from the tree now.
-    fn read(view: &View) -> std::io::Result<HashSet<u64>> {
-        view.node
-            .tree()
-            .map(|t| t.reachable(view.agent, view.reach))
+    fn read(view: &View) -> std::io::Result<Read> {
+        let epoch = view.node.labels_epoch();
+        view.node.tree().map(|t| Read {
+            mine: t.reachable(view.agent, view.reach),
+            members: t.members().clone(),
+            epoch,
+        })
     }
 
+    /// The cached answer, unless a `Fleet` view's labels epoch has moved
+    /// since (a root shell may have been relabelled).
     fn cached(view: &View, id: u64) -> Option<bool> {
+        if view.reach == Reach::Fleet
+            && view.epoch.load(Ordering::SeqCst) != view.node.labels_epoch()
+        {
+            return None;
+        }
+        Self::cached_raw(view, id)
+    }
+
+    fn cached_raw(view: &View, id: u64) -> Option<bool> {
         view.known
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -133,22 +164,25 @@ impl Scope {
             .copied()
     }
 
-    /// Records a fresh read of the tree: what `a` reaches is in, `asked`
-    /// (if not in it) is out. A failed read leaves the cache alone and answers no.
-    fn learn(view: &View, mine: std::io::Result<HashSet<u64>>, asked: Option<u64>) -> bool {
-        let mine = match mine {
-            Ok(mine) => mine,
+    /// Records a fresh read of the tree: what `a` reaches is in, the rest
+    /// of the tree's agents are out, and an id the tree does not have (not
+    /// spawned yet, or forgotten) keeps what it had. Answers for `asked`. A
+    /// failed read leaves the cache alone and answers no.
+    fn learn(view: &View, read: std::io::Result<Read>, asked: Option<u64>) -> bool {
+        let read = match read {
+            Ok(read) => read,
             Err(e) => {
                 warn!(agent = view.agent, error = %e, "reading the agent tree failed");
                 return false;
             }
         };
         let mut known = view.known.lock().unwrap_or_else(|e| e.into_inner());
-        for &id in &mine {
-            known.insert(id, true);
+        for &id in &read.members {
+            known.insert(id, read.mine.contains(&id));
         }
+        view.epoch.store(read.epoch, Ordering::SeqCst);
         match asked {
-            Some(id) => *known.entry(id).or_insert(false),
+            Some(id) => known.get(&id).copied().unwrap_or(false),
             None => true,
         }
     }
@@ -198,7 +232,7 @@ impl Scope {
     pub(crate) fn sees_now_cached(&self, id: u64) -> bool {
         match &self.0 {
             None => true,
-            Some(view) => Self::cached(view, id).unwrap_or(false),
+            Some(view) => Self::cached_raw(view, id).unwrap_or(false),
         }
     }
 
@@ -581,6 +615,50 @@ mod tests {
             .forget(&[late], false, &Default::default(), None)
             .unwrap();
         assert!(scope.sees_now_cached(late));
+    }
+
+    #[tokio::test]
+    async fn a_relabelled_root_shell_changes_the_fleet_answer_at_once() {
+        let f = fixture();
+        let scope = scope_of(&f, f.o).await;
+        assert!(scope.sees(f.other).await);
+        assert!(!scope.sees(f.shell).await);
+        // The user makes `other` a root shell and `shell` an agent.
+        let shell: Vec<String> = vec!["kind".into()];
+        f.node
+            .set_labels(f.other, [("kind".into(), "shell".into())].into(), &[])
+            .unwrap();
+        f.node
+            .set_labels(f.shell, Default::default(), &shell)
+            .unwrap();
+        assert!(!scope.sees(f.other).await, "now a root shell");
+        assert!(!scope.sees_now(f.other));
+        assert!(scope.sees(f.shell).await, "no longer one");
+        let e = refusal(&scope, f.o, &Some(targeting(f.other).remove(3))).await;
+        assert!(e.is_some_and(|e| e.contains("reach")));
+        // Still the same answers on the next ask (cached again).
+        assert!(!scope.sees(f.other).await);
+        assert!(scope.sees(f.shell).await);
+    }
+
+    #[tokio::test]
+    async fn an_id_asked_about_before_its_spawn_is_not_refused_for_good() {
+        let f = fixture();
+        for a in [f.o, f.other] {
+            let scope = scope_of(&f, a).await;
+            let next = f.node.list().unwrap().iter().map(|x| x.id).max().unwrap() + 1;
+            for id in next..next + 3 {
+                assert!(!scope.sees(id).await, "{id} does not exist yet");
+                assert!(!scope.sees_now(id));
+            }
+            let kid = f.node.spawn_by(Caller::Agent(a), sleeper(&[])).unwrap().id;
+            assert!((next..next + 3).contains(&kid), "{kid}");
+            assert!(scope.sees(kid).await, "agent {a}: its new child {kid}");
+            assert_eq!(
+                refusal(&scope, a, &Some(targeting(kid).remove(3))).await,
+                None
+            );
+        }
     }
 
     #[tokio::test]

@@ -234,12 +234,9 @@ impl Node {
         selector: &HashMap<String, String>,
     ) -> io::Result<Vec<u64>> {
         let tree = self.tree()?;
-        // `--label` selects within the reach (ADR 0134); `--children` and a
-        // bare `--descendants` keep their literal meaning.
-        let reach = match caller {
-            Caller::Agent(a) if !selector.is_empty() => self.reach(a)?,
-            _ => Reach::Descendants,
-        };
+        // A selector only narrows: a broadcast stays in the caller's
+        // children or descendants, whatever its reach (ADR 0134). A
+        // `manages = "fleet"` agent writes to others by id.
         let mut ids: Vec<u64> = self
             .list()?
             .into_iter()
@@ -250,7 +247,7 @@ impl Node {
                 (Caller::User, Broadcast::Children) => tree.parent(info.id).is_none(),
                 (Caller::User, _) => true,
                 (Caller::Agent(a), Broadcast::Children) => tree.parent(info.id) == Some(a),
-                (Caller::Agent(a), _) => tree.reaches(a, reach, info.id),
+                (Caller::Agent(a), _) => tree.is_descendant(a, info.id),
             })
             .map(|info| info.id)
             .collect();

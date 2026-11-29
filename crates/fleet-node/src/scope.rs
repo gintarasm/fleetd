@@ -331,6 +331,11 @@ impl Tree {
         out
     }
 
+    /// Every agent in the tree, exited ones included.
+    pub fn members(&self) -> &HashSet<u64> {
+        &self.members
+    }
+
     /// What `a` reaches: `D(a)`, or for [`Reach::Fleet`] every agent
     /// except `a` itself and the user's root shells (ADR 0134).
     pub fn reachable(&self, a: u64, reach: Reach) -> HashSet<u64> {

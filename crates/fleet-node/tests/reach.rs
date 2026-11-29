@@ -1,6 +1,7 @@
 //! The `manages = "fleet"` reach in the node (ADR 0134, M4b spec §5):
-//! listing, forgetting, messaging, broadcasting and waiting reach every
-//! agent except the caller itself and the user's root shells.
+//! listing, forgetting, messaging by id and waiting reach every agent
+//! except the caller itself and the user's root shells; broadcasts stay in
+//! the caller's subtree.
 
 use std::collections::HashSet;
 use std::io;
@@ -185,7 +186,7 @@ fn a_fleet_agent_messages_every_agent_but_not_root_shells_or_itself() {
 }
 
 #[test]
-fn a_fleet_agents_label_broadcast_selects_within_the_reach() {
+fn a_fleet_agents_broadcast_stays_in_its_subtree() {
     let f = Fleet::new();
     let send = |caller, broadcast: Broadcast, sel: &[(&str, &str)]| {
         let req = SendMessage {
@@ -202,22 +203,16 @@ fn a_fleet_agents_label_broadcast_selects_within_the_reach() {
         io::Result::Ok(ids)
     };
     let o = Caller::Agent(f.o);
-    // `--label`: every running agent with it, never the user's shell.
-    assert_eq!(
-        send(o, Broadcast::Descendants, &[("project", "x")]).unwrap(),
-        [f.u, f.uc]
-    );
-    // `--children` and `--descendants` keep their literal meaning.
+    // A selector only narrows: `--label` reaches no agent outside D(o).
+    for b in [Broadcast::Descendants, Broadcast::Children] {
+        let e = send(o, b, &[("project", "x")]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{b:?}: {e}");
+    }
     assert_eq!(send(o, Broadcast::Children, &[]).unwrap(), [f.oc]);
     assert_eq!(send(o, Broadcast::Descendants, &[]).unwrap(), [f.oc]);
-    // A Descendants agent's label broadcast stays in its subtree.
-    let e = send(
-        Caller::Agent(f.oc),
-        Broadcast::Descendants,
-        &[("project", "x")],
-    )
-    .unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+    // By id, it writes to them.
+    let sent = f.node.send_message(o, &to(&[f.u, f.uc], "hi")).unwrap();
+    assert_eq!(sent.agent_ids, [f.u, f.uc]);
 }
 
 fn spec(targets: Option<Vec<u64>>) -> WaitSpec {
