@@ -132,6 +132,9 @@ pub(super) struct Prepared {
     pub(super) stamp: RoleStamp,
     /// Into a new worktree (the role's `worktree`, or the request's).
     pub(super) worktree: bool,
+    /// For a worktree spawn: the cwd's folder under its checkout, which
+    /// the agent starts in inside the new worktree too.
+    pub(super) subdir: std::path::PathBuf,
 }
 
 /// Resolves `r.role` from its lookup dir (the explicit cwd, else the
@@ -168,6 +171,7 @@ fn prepare(
         prompt: r.prompt.clone(),
     };
     let b = roles::build(role, &ask, &node.role_home(), &live, now_ms())?;
+    let subdir = checkout_subdir(&b.cwd);
     Ok(Prepared {
         spawn: SpawnAgent {
             program: b.program,
@@ -182,11 +186,31 @@ fn prepare(
         },
         stamp: b.stamp,
         worktree: b.worktree || r.new_worktree,
+        subdir,
     })
 }
 
 /// Whether two builds of a role spawn start the same thing: all but the
 /// name, whose `{n}` may have moved on while the spawn waited.
+/// `cwd` relative to the checkout it is in (empty at its root, or
+/// outside one).
+fn checkout_subdir(cwd: &str) -> std::path::PathBuf {
+    let cwd = Path::new(cwd);
+    roles::find_checkout(&RealFs, cwd)
+        .and_then(|root| cwd.strip_prefix(root).ok().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+/// What a role spawn is built as, for comparing after approval.
+fn expected(p: &Prepared) -> approval::ExpectedRole {
+    approval::ExpectedRole {
+        spawn: p.spawn.clone(),
+        source: p.stamp.source,
+        manages: p.stamp.manages,
+        worktree: p.worktree,
+    }
+}
+
 fn same_spawn(a: &SpawnAgent, b: &SpawnAgent) -> bool {
     let without_name = |s: &SpawnAgent| {
         let mut l = s.labels.clone();
@@ -220,6 +244,18 @@ impl Connection {
             Ok(Err(message)) => return self.respond(id, error(message)).await,
             Err(e) => return self.respond(id, error(e.to_string())).await,
         };
+        // Before anything else: a role that changed while its spawn waited
+        // is refused, never asked about again (or sent to a worktree).
+        if let Some(expected) = expected {
+            let now = self::expected(&p);
+            if !same_spawn(&expected.spawn, &now.spawn)
+                || (expected.source, expected.manages, expected.worktree)
+                    != (now.source, now.manages, now.worktree)
+            {
+                let message = "the role changed while waiting for approval".to_string();
+                return self.respond(id, error(message)).await;
+            }
+        }
         if p.worktree {
             self.spawn_role_in_worktree(id, &r, p);
             return true;
@@ -228,12 +264,6 @@ impl Connection {
             && !approved
         {
             return Box::pin(self.ask_role_approval(id, r, p, timeout)).await;
-        }
-        if let Some(expected) = expected
-            && !same_spawn(&expected, &p.spawn)
-        {
-            let message = "the role changed while waiting for approval".to_string();
-            return self.respond(id, error(message)).await;
         }
         let Some(_admitted) = self.shared.admit() else {
             return self.respond(id, restarting()).await;
@@ -262,6 +292,7 @@ impl Connection {
         timeout_secs: u32,
     ) -> bool {
         let caller = self.caller;
+        let asked_as = expected(&p);
         let (spawn, stamp) = (p.spawn.clone(), p.stamp);
         let pending = blocking(&self.node, move |n| {
             n.precheck_role_spawn(caller, &spawn, &stamp)
@@ -276,7 +307,7 @@ impl Connection {
                 id,
                 kind: Some(request::Kind::SpawnRole(Box::new(r))),
             },
-            expected: Some(Box::new(p.spawn)),
+            expected: Some(Box::new(asked_as)),
         };
         let started = approval::ask_pending(
             &self.node,
@@ -349,6 +380,7 @@ impl Connection {
         let role = action::RoleSpawn {
             stamp: p.stamp,
             env: p.spawn.env.clone(),
+            subdir: p.subdir.clone(),
         };
         let attach = p.spawn.attach.then(|| self.spawned_tx.clone());
         let run = action::new_agent_request(&p.spawn, &r.worktree_base, &r.worktree_branch);
@@ -816,7 +848,17 @@ mod tests {
         f.conn.caller = Caller::Agent(o);
         let (approved_tx, mut approved_rx) = mpsc::unbounded_channel();
         f.conn.approved_tx = approved_tx;
-        for (id, edit) in [(1, false), (2, true)] {
+        // 1: as asked; 2: the command changed; 3: only `worktree` changed
+        // (it must be refused, not sent on to ask again in the workflow).
+        for (id, edit) in [
+            (1, None),
+            (2, Some(r#"program = ["/bin/sh", "-c", "exec sleep 601"]"#)),
+            (
+                3,
+                Some("program = [\"/bin/sh\", \"-c\", \"exec sleep 600\"]\nworktree = true\n"),
+            ),
+        ] {
+            f.role("coder", SLEEP);
             let r = f.spawn_role("coder", &[]);
             assert!(
                 f.conn
@@ -833,8 +875,8 @@ mod tests {
                 Some("coder")
             );
             assert_eq!(pending.program, "/bin/sh");
-            if edit {
-                f.role("coder", r#"program = ["/bin/sh", "-c", "exec sleep 601"]"#);
+            if let Some(body) = edit {
+                f.role("coder", body);
             }
             f.node.approvals().decide(pending.id, true).unwrap();
             let approval::Approved { req, expected } = approved_rx.recv().await.unwrap();
@@ -845,11 +887,12 @@ mod tests {
             let r = next_response(&mut f.rx).await;
             assert_eq!(r.id, id);
             let kind = r.kind.unwrap();
-            if edit {
+            if edit.is_some() {
                 assert_eq!(
                     error_text(kind),
                     "the role changed while waiting for approval"
                 );
+                assert!(f.node.approvals().list().is_empty());
             } else {
                 assert_eq!(
                     spawned(kind).labels.get("fleet.role").map(String::as_str),
@@ -1041,5 +1084,68 @@ mod tests {
         let e = error_text(r.kind.unwrap());
         assert!(e.starts_with("forbidden: spawn not approved"), "{e}");
         assert!(!wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_project_role_starts_in_its_folder_inside_the_worktree() {
+        let mut f = fx(Quotas::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let main = worktree_fx(&f, &tmp);
+        let main_p = Path::new(&main);
+        std::fs::create_dir_all(main_p.join("crates/x")).unwrap();
+        std::fs::write(main_p.join("crates/x/f.txt"), "f\n").unwrap();
+        git(main_p, &["add", "-A"]);
+        git(main_p, &["commit", "-qm", "x"]);
+        std::fs::create_dir_all(main_p.join(".fleet/roles")).unwrap();
+        std::fs::write(
+            main_p.join(".fleet/roles/sub.toml"),
+            format!("{SLEEP}\nworktree = true\ncwd = \"crates/x\"\n"),
+        )
+        .unwrap();
+        let mut r = f.spawn_role("sub", &[]);
+        r.from_dir = main.clone();
+        r.name = "subby".into();
+        let a = spawned(f.call(1, request::Kind::SpawnRole(Box::new(r))).await);
+        assert_eq!(a.cwd, format!("{}/wt/subby/crates/x", tmp.display()));
+        assert_eq!(
+            a.labels.get("git.worktree"),
+            Some(&format!("{}/wt/subby", tmp.display()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_role_agent_restarts_in_its_worktree_with_its_role() {
+        let mut f = fx(Quotas::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let main = worktree_fx(&f, &tmp);
+        f.role("coder", &format!("{SLEEP}\nworktree = true\n"));
+        let mut r = f.spawn_role("coder", &[]);
+        r.cwd = main;
+        r.name = "again".into();
+        let a = spawned(f.call(1, request::Kind::SpawnRole(Box::new(r))).await);
+        f.node.kill(a.id).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while f.node.exit_code(a.id).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let req = request::Kind::Restart(RestartAgent {
+            agent_id: a.id,
+            ..Default::default()
+        });
+        let response::Kind::Restarted(r) = f.call(2, req).await else {
+            panic!("not restarted");
+        };
+        assert_eq!(r.note, "");
+        let b = r.agent.unwrap();
+        assert_eq!(b.cwd, a.cwd);
+        assert_eq!(b.labels.get("git.worktree"), a.labels.get("git.worktree"));
+        assert_eq!(
+            b.labels.get("fleet.role").map(String::as_str),
+            Some("coder")
+        );
+        assert!(f.node.role_snapshot(b.id).unwrap().is_some());
     }
 }

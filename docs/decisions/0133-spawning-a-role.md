@@ -30,6 +30,10 @@
   - Else 0052's `default_name`, over the role's own program arguments and the **prompt**. The instructions are left out, so the task word comes from the task, as the spec intends. The spec said "the built argv", which contains the instructions.
   - A `name` key in `SpawnRole.labels` is refused (`give the agent's name as its name, not as a label`).
 - **Labels:** the role's labels, then the request's on top, then `name`. Narrowing then runs unchanged. A role label that conflicts with an inherited one is refused by the existing `child_labels` check, which names the key. `fleet.role` is inserted **after** narrowing, so neither a role, a request nor a parent can set it. `PendingSpawn.labels` shows it too.
+- **Arguments:**
+  - **A task prompt that starts with `-`** must never be read as an option (`--dangerously-skip-permissions`). For claude, codex and omp it goes after `--`. All three were checked with the installed versions: claude 2.1.332 took `-p -- --version` as a prompt; codex 0.172.0 and omp 19.3.0 put the word after `--` in the first user message. claude also takes an option value that starts with `-` as the value. For any other program, where the instructions and the prompt are one positional, a leading `-` is refused.
+  - **The built argv is capped at 256 KiB** after var substitution (`roles::MAX_ARGV_BYTES`). Up to 16 vars of 1 KiB each, substituted many times over, could otherwise exceed `ARG_MAX` or the approval card's frame.
+- **`SetLabels` on a role agent** checks only the keys being set or removed, plus the count after the merge. The stored `fleet.*` keys (`fleet.role`, `fleet.parent`) are the core's and are not re-checked, so renaming and relabelling a role agent works (the GUI's Rename and Edit Labels, `fleet rename`, `NodeHost::set_labels`).
 - **Admission:** `SpawnRole` admits itself instead of in `handle`, as `RunAction` does. A plain role spawn takes the admission around the spawn itself. A worktree spawn's host calls are admitted one by one, so a long `git worktree add` never holds off a daemon restart.
 - **fleetd and fleet-client:** `fleetd` now has `fleet-client` as a normal dependency (spec §3 step 5, for `names::live_names`). It adds no crate to the binary. `prost` moves from fleet-node's dev-dependencies to its dependencies, to encode the snapshot. It is already linked through `fleet-proto`.
 
@@ -37,7 +41,7 @@
 
 - For an agent caller with `spawn_approval`, the role is resolved and built **before** asking, so the card shows the real command and `PendingSpawn.role`.
 - The approval task hands the request back to the loop **together with the build it was asked with** (`approval::Approved`). Nothing is held per connection, so a denied request leaves nothing behind.
-- After approval the role is resolved and built again. It must match the earlier build on program, args, cwd, env and every label except `name`, or the spawn is refused with `the role changed while waiting for approval`. `name` is left out because `{n}` may have moved on while the spawn waited, and that is not a change to the role.
+- After approval the role is resolved and built again. It must match the earlier build on program, args, cwd, env, every label except `name`, the source, `manages` and `worktree`, or the spawn is refused with `the role changed while waiting for approval`. This check comes first, so a role that became `worktree = true` while waiting is refused, not asked about a second time inside the workflow. `name` is left out because `{n}` may have moved on while the spawn waited, and that is not a change to the role.
 
 ### Worktree roles
 
@@ -48,6 +52,7 @@
   - `labels`: the rest of its labels;
   - `base` and `branch`: from the request.
 - The workflow does not change. `NodeHost` gains an optional `RoleSpawn` (stamp and env). Its `spawn` adds the role's env, puts the role on the approval card, and calls the `spawn_role_*` variant. Approval therefore happens once, inside the host, and a refusal rolls the worktree back as for any action.
+- **Folder:** the agent starts in the same folder inside the new worktree as the resolved cwd is under its checkout (a project role's `cwd = "crates/x"` starts in `<worktree>/crates/x`), when that folder exists there. Otherwise it starts at the worktree's root.
 - **Reply:** `spawned`. With `attach`, the action's task hands the agent back to the connection's loop, which attaches to it and answers `spawned_attached`. Output from before the attach arrives as the screen snapshot. If the attach fails (the agent already exited), the answer is `spawned`.
 - The workflow's spawn takes no `priority`, so `SpawnRole.priority` has no effect on a worktree spawn.
 
@@ -59,6 +64,9 @@
   - labels stay the agent's, plus the role's current labels for keys the agent lacks;
   - a new snapshot is stored. It is the snapshot with the role and the instructions taken from the current definition and a new `spawned_unix_ms`.
 - **Not found, a load error, or vars that do not fit:** the agent restarts **as it was**: its old program and args, with the snapshot's env re-applied, and the old snapshot is stored again. `Restarted.note` gives the reason, for example `role "coder" not found; restarted from its snapshot`. The CLI prints the note to stderr. Vars that do not fit means a var the current role needs that the snapshot lacks (answer 8), or a var the snapshot has that the role no longer declares. The second case is the builder's call: both mean the snapshot's vars no longer fit the definition, and in both the snapshot is what was started (and approved).
+- **A restart never changes the role's side or widens its reach.** If the name now resolves to the other side (a user role written where a project role was, or a user role deleted with a project role of that name left), or the role now says `manages = "fleet"` where the agent was started with descendants, the restart falls back to the snapshot and the note says why. Without this, a child an agent started from a repository's `overseer` would come back managing the fleet once the user wrote their own `overseer`, with that agent as its parent.
+- **A snapshot fallback keeps `manages = "fleet"` only while the role grants it.** If the role still exists but no longer grants it (it was edited to descendants, or it is broken), the agent restarts with descendants: the stored `manages` and the snapshot's are both changed. The note ends with `without manages = "fleet", which the role no longer grants`. A deleted role keeps its snapshot as it was, per answer 8.
+- **Only a root agent reaches the fleet.** `Node::reach` answers `Fleet` only for an agent with no `fleet.parent`, whatever its row says. `spawn_role_*` also refuses a role that manages the fleet when an agent spawns it. `spawnable_by = ["user"]` already prevents this, so these two checks hold even if an earlier one fails.
 - **`spawnable_by` is checked against the restarter,** with the definition the restart uses: the current one, or the snapshot's (an empty list in a snapshot is read as user-only, failing closed). The user cannot restart a role that does not list `"user"`, the same rule as for a spawn.
 
 ### `ShowRole { agent_id }`
@@ -87,11 +95,12 @@ Both programs were installed with npm into a scratch prefix (no sudo). They are 
 - With roles stored, every check of C's follows from `Node::reach`. An overseer spawned with `fleet spawn --role overseer` reaches the fleet, and a coder it spawns has the M3 reach.
 - Built-in and preset spawns through `SpawnRole` get `fleet.role` (answer 5). A preset's slug is the role name. A plain `Spawn` sets no role.
 - Workstream D reads `RoleSnapshot` through `ShowRole { agent_id }` and `Restarted.note`. The proto is A's, unchanged.
+- **CLI:** `Restarted.note` and the errors of `spawn --role` and `role show` are escaped as wave 1's `cell()` escapes, because they carry names and text a repository controls.
 - Tests:
-  - `roles::build`: argv for claude, codex (the TOML value round-trips through `toml`), omp (the newline) and other programs; vars, cwd, names, labels; the stamp from its snapshot; rebuild and `changed_since`.
-  - `store`: the one transaction, a failed insert, cascade and the restart copy, and the 13 → 14 migration with a schema comparison.
-  - `fleet-node/tests/role_agents.rs`: `fleet.role` and the row, reach, a failed spawn, `fleet.role` refused in `Spawn` and `SetLabels`, a narrowing conflict, `spawnable_by` by role and source, and restart from the current definition and from the snapshot (deleted, broken, new var) with its `spawnable_by`.
-  - `fleetd` `server::role`: spawn with vars, pattern and `{n}`; `show --agent` and `changed_since`; unknown role, missing var and broken role; agents' `spawnable_by`; approval with re-resolution; attach; the restart note; a preset; worktree spawns, attached and not, and rollback on a denied approval.
+  - `roles::build`: argv for claude, codex (the TOML value round-trips through `toml`), omp (the newline) and other programs; a prompt that starts with `-` (`--`, or refused); the argv cap; vars, cwd, names, labels; the stamp from its snapshot; rebuild, `changed_since`, the side and `manages` rules, and the fallback's `manages`.
+  - `store`: the one transaction, a failed insert, cascade and the restart copy, and the 13 → 14 migration with a schema comparison and the cascade on the migrated table.
+  - `fleet-node/tests/role_agents.rs`: `fleet.role` and the row, reach, a failed spawn, `fleet.role` refused in `Spawn` and `SetLabels`, a narrowing conflict, `spawnable_by` by role and source, and restart from the current definition and from the snapshot (deleted, broken, new var) with its `spawnable_by` (the snapshot's when the role is gone). Also: a user role that appears under a project role's name, a deleted user role with a project role of that name, the fallback dropping `manages = "fleet"`, an agent refused a fleet role, and rename and label on a role agent, both a root and a child.
+  - `fleetd` `server::role`: spawn with vars, pattern and `{n}`; `show --agent` and `changed_since`; unknown role, missing var and broken role; agents' `spawnable_by`; approval with re-resolution (the command changed, or only `worktree`); attach; the restart note; a preset; worktree spawns, attached and not, in a project role's relative folder, restarted in their worktree, and rollback on a denied approval.
   - `scope`: no agent sets or removes `fleet.role`.
   - `fleet-cli/tests/role.rs`: `spawn --role` and `role show --agent` end to end, the restart note, and exit codes 1, 2 and 3.
 - Perf not measured (`PERF_CI` off). Nothing runs at idle or at startup.

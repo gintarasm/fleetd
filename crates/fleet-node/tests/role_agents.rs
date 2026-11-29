@@ -354,3 +354,184 @@ fn a_restart_checks_spawnable_by_against_the_restarter() {
     assert!(out.note.is_some());
     node.shutdown();
 }
+
+// ---- review fixes (ADR 0133) ----
+
+/// [`built`], with project roles looked up from `lookup`.
+fn built_from(node: &Node, name: &str, ask: &Ask, lookup: &Path) -> (SpawnAgent, RoleStamp) {
+    let ctx = Context {
+        state_dir: node.state_dir(),
+        lookup_dir: Some(lookup),
+        program_dirs: &[],
+    };
+    let role = roles::resolve(&RealFs, &ctx, name).expect("the role resolves");
+    let b = roles::build(&role, ask, Path::new("/home"), &[], 1).unwrap();
+    let req = SpawnAgent {
+        program: b.program,
+        args: b.args,
+        cwd: b.cwd,
+        env: b.env.into_iter().collect(),
+        labels: b.labels.into_iter().collect::<Labels>(),
+        ..Default::default()
+    };
+    (req, b.stamp)
+}
+
+fn sleeper() -> SpawnAgent {
+    SpawnAgent {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "exec sleep 600".into()],
+        ..Default::default()
+    }
+}
+
+/// A checkout with project role `name`.
+fn repo_with(name: &str, body: &str) -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    std::fs::create_dir_all(repo.path().join(".fleet/roles")).unwrap();
+    std::fs::write(repo.path().join(format!(".fleet/roles/{name}.toml")), body).unwrap();
+    repo
+}
+
+#[test]
+fn a_restart_never_takes_a_user_role_that_appeared_under_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::open(dir.path()).unwrap();
+    let repo = repo_with("overseer", SLEEP);
+    let a = node.spawn(sleeper()).unwrap().id;
+    let mut ask = ask();
+    ask.from_dir = repo.path().to_string_lossy().into_owned();
+    let (req, stamp) = built_from(&node, "overseer", &ask, repo.path());
+    assert_eq!(stamp.source, Source::Project);
+    let c = node
+        .spawn_role_by(Caller::Agent(a), req, &stamp)
+        .unwrap()
+        .id;
+    kill_and_wait(&node, c);
+    // The user writes their own overseer, which manages the fleet.
+    write_role(
+        dir.path(),
+        "overseer",
+        &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+    );
+    let out = node.restart(c, 80, 24, None).unwrap();
+    let note = out.note.unwrap();
+    assert!(note.contains("now comes from the user's side"), "{note}");
+    let new = out.info.id;
+    assert_eq!(node.reach(new).unwrap(), Reach::Descendants);
+    assert_eq!(
+        node.role_of(new).unwrap(),
+        Some(("overseer".into(), Source::Project))
+    );
+    assert_eq!(
+        out.info.labels.get("fleet.parent").map(String::as_str),
+        Some(a.to_string().as_str())
+    );
+    node.shutdown();
+}
+
+#[test]
+fn a_restart_never_takes_a_project_role_in_place_of_a_deleted_user_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::open(dir.path()).unwrap();
+    let repo = repo_with("coder", &SLEEP.replace("600", "601"));
+    write_role(dir.path(), "coder", SLEEP);
+    let mut ask = ask();
+    ask.from_dir = repo.path().to_string_lossy().into_owned();
+    let (req, stamp) = built_from(&node, "coder", &ask, repo.path());
+    assert_eq!(stamp.source, Source::User);
+    let c = node.spawn_role_by(Caller::User, req, &stamp).unwrap().id;
+    kill_and_wait(&node, c);
+    std::fs::remove_file(dir.path().join("roles/coder.toml")).unwrap();
+    let out = node.restart(c, 80, 24, None).unwrap();
+    assert!(out.note.unwrap().contains("now comes from a repository"));
+    assert_eq!(out.info.args, ["-c", "exec sleep 600"].map(String::from));
+    assert_eq!(
+        node.role_of(out.info.id).unwrap(),
+        Some(("coder".into(), Source::User))
+    );
+    node.shutdown();
+}
+
+#[test]
+fn a_snapshot_fallback_drops_fleet_the_role_no_longer_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::open(dir.path()).unwrap();
+    write_role(
+        dir.path(),
+        "overseer",
+        &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+    );
+    let (req, stamp) = built(&node, "overseer", &ask());
+    let o = node.spawn_role_by(Caller::User, req, &stamp).unwrap().id;
+    assert_eq!(node.reach(o).unwrap(), Reach::Fleet);
+    kill_and_wait(&node, o);
+    // Edited to descendants, and a var added: the snapshot is used, but
+    // without the fleet.
+    write_role(
+        dir.path(),
+        "overseer",
+        &format!("{SLEEP}\nspawnable_by = [\"user\"]\nvars = [\"x\"]\n"),
+    );
+    let out = node.restart(o, 80, 24, None).unwrap();
+    let note = out.note.unwrap();
+    assert!(note.contains("without manages = \"fleet\""), "{note}");
+    assert_eq!(node.reach(out.info.id).unwrap(), Reach::Descendants);
+    node.shutdown();
+}
+
+#[test]
+fn an_agent_never_starts_a_role_that_manages_the_fleet() {
+    let dir = tempfile::tempdir().unwrap();
+    write_role(
+        dir.path(),
+        "overseer",
+        &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+    );
+    let node = Node::open(dir.path()).unwrap();
+    let a = node.spawn(sleeper()).unwrap().id;
+    let (req, stamp) = built(&node, "overseer", &ask());
+    let e = node
+        .spawn_role_by(Caller::Agent(a), req, &stamp)
+        .unwrap_err();
+    assert!(is_forbidden(&e), "{e}");
+    node.shutdown();
+}
+
+#[test]
+fn a_role_agent_can_be_renamed_and_labelled() {
+    let dir = tempfile::tempdir().unwrap();
+    write_role(dir.path(), "coder", SLEEP);
+    let node = Node::open(dir.path()).unwrap();
+    let (req, stamp) = built(&node, "coder", &ask());
+    let root = node.spawn_role_by(Caller::User, req, &stamp).unwrap().id;
+    let (req, stamp) = built(&node, "coder", &ask());
+    let child = node
+        .spawn_role_by(Caller::Agent(root), req, &stamp)
+        .unwrap()
+        .id;
+    for id in [root, child] {
+        let set: Labels = [
+            ("name".to_owned(), format!("renamed-{id}")),
+            ("team".to_owned(), "a".to_owned()),
+        ]
+        .into();
+        node.set_labels(id, set, &[]).unwrap();
+        node.set_labels(id, Labels::new(), &["team".to_owned()])
+            .unwrap();
+        let info = node
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == id)
+            .unwrap();
+        assert_eq!(info.labels.get("name"), Some(&format!("renamed-{id}")));
+        assert!(!info.labels.contains_key("team"));
+        assert_eq!(
+            info.labels.get(ROLE_LABEL).map(String::as_str),
+            Some("coder")
+        );
+    }
+    node.shutdown();
+}

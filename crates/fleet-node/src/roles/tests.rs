@@ -997,7 +997,7 @@ fn argv_per_program() {
     assert_eq!(instructions_style("codex"), Instructions::CodexDeveloper);
     assert_eq!(instructions_style("claude-x"), Instructions::FirstPrompt);
     assert_eq!(
-        build_argv(&s(&["claude", "--continue"]), Some("be brief"), " fix it "),
+        build_argv(&s(&["claude", "--continue"]), Some("be brief"), " fix it ").unwrap(),
         s(&[
             "claude",
             "--continue",
@@ -1007,25 +1007,28 @@ fn argv_per_program() {
         ])
     );
     assert_eq!(
-        build_argv(&s(&["omp"]), Some("-x looks like a flag"), ""),
+        build_argv(&s(&["omp"]), Some("-x looks like a flag"), "").unwrap(),
         s(&["omp", "--append-system-prompt", "-x looks like a flag\n"])
     );
     assert_eq!(
-        build_argv(&s(&["/bin/sh"]), Some("do X"), "task"),
+        build_argv(&s(&["/bin/sh"]), Some("do X"), "task").unwrap(),
         s(&["/bin/sh", "do X\n\ntask"])
     );
     assert_eq!(
-        build_argv(&s(&["/bin/sh"]), Some("do X"), ""),
+        build_argv(&s(&["/bin/sh"]), Some("do X"), "").unwrap(),
         s(&["/bin/sh", "do X"])
     );
     assert_eq!(
-        build_argv(&s(&["claude"]), None, "task"),
+        build_argv(&s(&["claude"]), None, "task").unwrap(),
         s(&["claude", "task"])
     );
-    assert_eq!(build_argv(&s(&["claude"]), Some("  "), ""), s(&["claude"]));
+    assert_eq!(
+        build_argv(&s(&["claude"]), Some("  "), "").unwrap(),
+        s(&["claude"])
+    );
     // codex: a TOML string that round-trips quotes, newlines and backslashes.
     let text = "say \"hi\"\nC:\\path 'q' \u{7f} ''' \"\"\"";
-    let argv = build_argv(&s(&["codex"]), Some(text), "go");
+    let argv = build_argv(&s(&["codex"]), Some(text), "go").unwrap();
     assert_eq!(argv[..2], s(&["codex", "-c"]));
     assert_eq!(argv[3], "go");
     let value = argv[2].strip_prefix("developer_instructions=").unwrap();

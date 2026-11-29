@@ -2402,18 +2402,26 @@ impl Node {
 
     /// How far agent `a`'s scope reaches (ADR 0134): its role's
     /// `manages` from its snapshot row (ADR 0133), fixed for its life;
-    /// [`Reach::Descendants`] for an agent without a role.
+    /// [`Reach::Descendants`] for an agent without a role, and for any
+    /// agent with a parent agent.
     pub fn reach(&self, a: u64) -> io::Result<Reach> {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(&reach) = lock(&self.reach_for_tests).get(&a) {
             return Ok(reach);
         }
-        let head = lock(&self.store).role_head(a).map_err(store_err)?;
-        Ok(match head {
-            Some((_, _, manages)) if manages == fleet_proto::RoleManages::Fleet as i32 => {
-                Reach::Fleet
-            }
-            _ => Reach::Descendants,
+        let store = lock(&self.store);
+        let head = store.role_head(a).map_err(store_err)?;
+        let fleet = matches!(head, Some((_, _, m)) if m == fleet_proto::RoleManages::Fleet as i32);
+        // Only a root agent (the user's) may reach the fleet: one with a
+        // parent agent never does, whatever its row says (ADR 0133).
+        let root = || -> io::Result<bool> {
+            let labels = store.labels(a).map_err(store_err)?.unwrap_or_default();
+            Ok(!labels.contains_key(scope::PARENT_LABEL))
+        };
+        Ok(if fleet && root()? {
+            Reach::Fleet
+        } else {
+            Reach::Descendants
         })
     }
 
@@ -3098,7 +3106,15 @@ impl Node {
         for key in remove {
             labels.remove(key);
         }
-        check_labels(&labels)?;
+        // Only the count: the stored `fleet.*` keys (`fleet.parent`,
+        // `fleet.role`) are the core's, and the keys set or removed were
+        // checked above.
+        if labels.len() > MAX_LABELS {
+            return Err(invalid(format!(
+                "{} labels (at most {MAX_LABELS})",
+                labels.len()
+            )));
+        }
         store.replace_labels(id, &labels).map_err(store_err)?;
         self.labels_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())

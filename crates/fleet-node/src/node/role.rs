@@ -32,6 +32,19 @@ pub(super) fn row(stamp: &RoleStamp) -> RoleRow {
     }
 }
 
+/// A role that manages the fleet is started by the user only (its
+/// `spawnable_by` is exactly `["user"]`); this holds it even if a check
+/// before it was wrong (ADR 0133).
+fn refuse_fleet_child(caller: Caller, stamp: &RoleStamp) -> io::Result<()> {
+    if matches!(caller, Caller::Agent(_)) && stamp.manages == roles::Manages::Fleet {
+        return Err(scope::forbidden(format!(
+            "role {} manages the fleet: only the user starts it",
+            stamp.role
+        )));
+    }
+    Ok(())
+}
+
 fn env_map(env: BTreeMap<String, String>) -> std::collections::HashMap<String, String> {
     env.into_iter().collect()
 }
@@ -130,6 +143,7 @@ impl Node {
         mut req: SpawnAgent,
         stamp: &RoleStamp,
     ) -> io::Result<AgentInfo> {
+        refuse_fleet_child(caller, stamp)?;
         check_labels(&req.labels)?;
         let _gate = self.admit_spawn(caller, Some(&mut req.labels), None)?;
         req.labels.insert(ROLE_LABEL.into(), stamp.role.clone());
@@ -145,6 +159,7 @@ impl Node {
         conn: ConnId,
         before_start: impl FnOnce(u64),
     ) -> io::Result<(AgentInfo, AttachOk, Subscription)> {
+        refuse_fleet_child(caller, stamp)?;
         check_labels(&req.labels)?;
         let _gate = self.admit_spawn(caller, Some(&mut req.labels), None)?;
         req.labels.insert(ROLE_LABEL.into(), stamp.role.clone());
@@ -164,6 +179,7 @@ impl Node {
         stamp: &RoleStamp,
     ) -> io::Result<AgentInfo> {
         scope::check_owned_prefix(owned)?;
+        refuse_fleet_child(caller, stamp)?;
         check_labels(&req.labels)?;
         let _gate = self.admit_spawn_owned(caller, Some(&mut req.labels), None, Some(owned))?;
         req.labels.insert(ROLE_LABEL.into(), stamp.role.clone());
@@ -224,10 +240,12 @@ impl Node {
                 self.may_spawn_role(caller, &old.role, old.source, &old.spawnable_by())?;
                 req.env = env_map(old.env());
                 req.labels.insert(ROLE_LABEL.into(), old.role.clone());
-                Ok(Some((
-                    old,
-                    Some(format!("{why}; restarted from its snapshot")),
-                )))
+                let (stamp, narrowed) = roles::fallback_stamp(old, current.as_ref());
+                let mut note = format!("{why}; restarted from its snapshot");
+                if let Some(n) = narrowed {
+                    note = format!("{note} {n}");
+                }
+                Ok(Some((stamp, Some(note))))
             }
         }
     }

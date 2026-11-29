@@ -126,20 +126,17 @@ fn spawn_request(a: SpawnArgs) -> Result<SpawnRole> {
     })
 }
 
-/// The exit code of a failed role command: 3 (from `main`) forbidden, 1
-/// an unknown role, else 2.
+/// The exit code of a failed role command: 3 forbidden, 1 an unknown
+/// role, else 2. The daemon's text names roles, vars and files a
+/// repository controls, so it is escaped before it reaches the terminal.
 fn exit_code(e: Error) -> Result<u8> {
-    match e {
-        e if e.is_forbidden() => Err(e),
-        Error::Server(m) if m.starts_with("unknown role ") => {
-            eprintln!("fleet: {m}");
-            Ok(1)
-        }
-        e => {
-            eprintln!("fleet: {e}");
-            Ok(2)
-        }
-    }
+    let code = match &e {
+        e if e.is_forbidden() => 3,
+        Error::Server(m) if m.starts_with("unknown role ") => 1,
+        _ => 2,
+    };
+    eprintln!("fleet: {}", cell(&e.to_string()));
+    Ok(code)
 }
 
 /// Runs `fleet role`; the exit code.
@@ -464,7 +461,7 @@ fn spawned_at(ms: i64) -> String {
 /// One line of repository-controlled text, safe to print: every control
 /// character escaped (a role file must not move the cursor, clear the
 /// screen or forge a line of the table).
-fn cell(s: &str) -> String {
+pub(crate) fn cell(s: &str) -> String {
     s.chars()
         .flat_map(|c| {
             let escaped: Vec<char> = if c.is_control() {

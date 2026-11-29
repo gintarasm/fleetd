@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{MAX_VAR_VALUE_BYTES, NAME_VAR, Source, SpawnableBy};
+use super::{MAX_ARGV_BYTES, MAX_VAR_VALUE_BYTES, NAME_VAR, Source, SpawnableBy};
 
 /// Replaces `{v}` for every `v` in `vars`, in one pass: any other `{…}`
 /// (a Rust snippet's `{}` or `{x}`) stays literal, and a value is never
@@ -176,15 +176,21 @@ pub fn instructions_style(program: &str) -> Instructions {
 /// The argv of a role spawn: `program`, the instruction arguments, then the
 /// task prompt as the last argument. For a program not in the table the
 /// instructions are the first prompt, with the task prompt after a blank
-/// line, as one argument. Blank instructions or prompt add nothing.
-pub fn build_argv(program: &[String], instructions: Option<&str>, prompt: &str) -> Vec<String> {
+/// line, as one argument. Blank instructions or prompt add nothing. A
+/// prompt starting with `-` goes after `--` (refused for a program not
+/// in the table), and the whole argv is at most [`MAX_ARGV_BYTES`].
+pub fn build_argv(
+    program: &[String],
+    instructions: Option<&str>,
+    prompt: &str,
+) -> Result<Vec<String>, String> {
     let mut argv = program.to_vec();
     let instructions = instructions.filter(|i| !i.trim().is_empty());
     let prompt = prompt.trim();
     let style = argv
         .first()
         .map_or(Instructions::FirstPrompt, |p| instructions_style(p));
-    match (instructions, style) {
+    let positional = match (instructions, style) {
         (Some(text), Instructions::AppendSystemPrompt) => {
             argv.push("--append-system-prompt".into());
             // omp (19.3.0) reads a one-line value that names an existing
@@ -196,6 +202,7 @@ pub fn build_argv(program: &[String], instructions: Option<&str>, prompt: &str) 
             } else {
                 argv.push(text.to_owned());
             }
+            prompt.to_owned()
         }
         (Some(text), Instructions::CodexDeveloper) => {
             argv.push("-c".into());
@@ -205,19 +212,35 @@ pub fn build_argv(program: &[String], instructions: Option<&str>, prompt: &str) 
                 "developer_instructions={}",
                 toml::Value::String(text.to_owned())
             ));
+            prompt.to_owned()
         }
-        (Some(text), Instructions::FirstPrompt) => {
-            argv.push(if prompt.is_empty() {
-                text.to_owned()
-            } else {
-                format!("{text}\n\n{prompt}")
-            });
-            return argv;
+        (Some(text), Instructions::FirstPrompt) if prompt.is_empty() => text.to_owned(),
+        (Some(text), Instructions::FirstPrompt) => format!("{text}\n\n{prompt}"),
+        (None, _) => prompt.to_owned(),
+    };
+    if !positional.is_empty() && positional.starts_with('-') {
+        // A prompt read as an option (`--dangerously-skip-permissions`)
+        // must never happen. claude, codex and omp take `--` before a
+        // positional (checked with 2.1.332, 0.172.0, 19.3.0); another
+        // program might not.
+        if style == Instructions::FirstPrompt {
+            return Err(format!(
+                "the prompt starts with \"-\", which {} could read as an option",
+                argv.first().map_or("the program", |p| base_name(p))
+            ));
         }
-        (None, _) => {}
+        argv.push("--".into());
     }
-    if !prompt.is_empty() {
-        argv.push(prompt.to_owned());
+    if !positional.is_empty() {
+        argv.push(positional);
     }
-    argv
+    let bytes: usize = argv.iter().map(|a| a.len() + 1).sum();
+    if bytes > MAX_ARGV_BYTES {
+        return Err(format!(
+            "the command is {} KiB once built (at most {} KiB)",
+            bytes.div_ceil(1024),
+            MAX_ARGV_BYTES / 1024
+        ));
+    }
+    Ok(argv)
 }

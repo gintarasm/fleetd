@@ -15,6 +15,7 @@ use std::time::Duration;
 use fleet_node::approval::{self, ApprovalEvent};
 use fleet_node::lease::now_ms;
 use fleet_node::node::Node;
+use fleet_node::roles::{Manages, Source};
 use fleet_node::scope::{Caller, forbidden};
 use fleet_proto::{
     Ack, DecideSpawn, Event, Frame, PendingSpawns, Request, Response, SpawnAgent, event, request,
@@ -39,7 +40,17 @@ fn error(message: String) -> response::Kind {
 /// was asked, so the role can be resolved again and compared.
 pub(crate) struct Approved {
     pub(crate) req: Request,
-    pub(crate) expected: Option<Box<SpawnAgent>>,
+    pub(crate) expected: Option<Box<ExpectedRole>>,
+}
+
+/// A role spawn as it was built when its approval was asked: what the
+/// rebuild after approval must match.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ExpectedRole {
+    pub(crate) spawn: SpawnAgent,
+    pub(crate) source: Source,
+    pub(crate) manages: Manages,
+    pub(crate) worktree: bool,
 }
 
 /// Asks the user to approve `req` (an agent's `Spawn`) and starts the task

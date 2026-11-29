@@ -134,7 +134,7 @@ pub fn build(
         .instructions
         .as_deref()
         .map(|t| substitute(t, &ask.vars));
-    let argv = build_argv(&spec.program, instructions.as_deref(), &ask.prompt);
+    let argv = build_argv(&spec.program, instructions.as_deref(), &ask.prompt)?;
     let (program, args) = argv
         .split_first()
         .map(|(p, a)| (p.clone(), a.to_vec()))
@@ -245,12 +245,33 @@ pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result
     let vars: BTreeMap<String, String> = snapshot.vars.clone().into_iter().collect();
     check_given_vars(&role.name, &role.spec.vars, &vars)
         .map_err(|e| format!("role {:?} changed its vars ({e})", role.name))?;
+    if let Some(old) = RoleStamp::from_snapshot(snapshot.clone()) {
+        // The name now resolves to the other side (a user role deleted and
+        // a repository's of that name in its place, or the reverse): not
+        // the role the agent was started from.
+        if old.source.is_user_side() != role.source.is_user_side() {
+            return Err(format!(
+                "role {:?} now comes from {} (it was started from {})",
+                role.name,
+                side(role.source),
+                side(old.source)
+            ));
+        }
+        // A restart never widens an agent's reach.
+        if old.manages == Manages::Descendants && role.spec.manages == Manages::Fleet {
+            return Err(format!(
+                "role {:?} now manages the fleet (it was started with descendants)",
+                role.name
+            ));
+        }
+    }
     let instructions = role.instructions.as_deref().map(|t| substitute(t, &vars));
     let argv = build_argv(
         &role.spec.program,
         instructions.as_deref(),
         &snapshot.prompt,
-    );
+    )
+    .map_err(|e| format!("role {:?}: {e}", role.name))?;
     let (program, args) = argv
         .split_first()
         .map(|(p, a)| (p.clone(), a.to_vec()))
@@ -272,6 +293,36 @@ pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result
             },
         },
     })
+}
+
+/// "the user's side" or "a repository", for notes.
+fn side(source: Source) -> &'static str {
+    if source.is_user_side() {
+        "the user's side"
+    } else {
+        "a repository"
+    }
+}
+
+/// The stamp a restart from the snapshot uses, and what to add to its
+/// note. A snapshot that manages the fleet keeps it only if the role,
+/// when it still exists, still grants it from the user's side: an edit
+/// that takes `manages = "fleet"` away (and breaks the file, or adds a
+/// var) must not leave the agent with it.
+pub fn fallback_stamp(mut old: RoleStamp, current: Option<&Role>) -> (RoleStamp, Option<String>) {
+    let grants =
+        |r: &Role| r.error.is_none() && r.source.is_user_side() && r.spec.manages == Manages::Fleet;
+    match current {
+        Some(r) if old.manages == Manages::Fleet && !grants(r) => {
+            old.manages = Manages::Descendants;
+            if let Some(spec) = old.snapshot.role.as_mut().and_then(|i| i.spec.as_mut()) {
+                spec.manages = RoleManages::Descendants as i32;
+            }
+            let note = "without manages = \"fleet\", which the role no longer grants";
+            (old, Some(note.to_owned()))
+        }
+        _ => (old, None),
+    }
 }
 
 /// Whether `role`, resolved now, would build what `snapshot` was built
@@ -556,5 +607,106 @@ mod tests {
             "role \"coder\" fails to load (broken)"
         );
         assert!(changed_since(None, &snap));
+    }
+
+    #[test]
+    fn a_prompt_that_looks_like_an_option_goes_after_a_double_dash() {
+        let mut a = ask("/w");
+        a.prompt = "--dangerously-skip-permissions".into();
+        for program in ["claude", "codex", "omp"] {
+            let b = built(&role("r", &[program]), &a);
+            assert_eq!(
+                b.args,
+                s(&["--", "--dangerously-skip-permissions"]),
+                "{program}"
+            );
+        }
+        let mut r = role("c", &["claude"]);
+        r.instructions = Some("-be brief".into());
+        // An option's value may start with `-` (claude takes it as is).
+        assert_eq!(
+            built(&r, &a).args,
+            s(&[
+                "--append-system-prompt",
+                "-be brief",
+                "--",
+                "--dangerously-skip-permissions"
+            ])
+        );
+        // Another program: refused, prompt or instructions.
+        let e = build(&role("sh", &["/bin/sh"]), &a, Path::new(HOME), &[], 0).unwrap_err();
+        assert_eq!(
+            e,
+            "the prompt starts with \"-\", which sh could read as an option"
+        );
+        let mut r = role("sh", &["/bin/sh"]);
+        r.instructions = Some("-c evil".into());
+        assert!(build(&r, &ask("/w"), Path::new(HOME), &[], 0).is_err());
+    }
+
+    #[test]
+    fn the_built_command_is_capped_after_substitution() {
+        let mut r = role("big", &["claude"]);
+        r.spec.vars = s(&["v"]);
+        r.instructions = Some("{v}".repeat(300));
+        let mut a = ask("/w");
+        a.vars = map(&[("v", &"x".repeat(1024))]);
+        let e = build(&r, &a, Path::new(HOME), &[], 0).unwrap_err();
+        assert_eq!(e, "the command is 301 KiB once built (at most 256 KiB)");
+    }
+
+    #[test]
+    fn a_restart_never_changes_side_or_widens_the_reach() {
+        let mut r = role("overseer", &["claude"]);
+        r.source = Source::Project;
+        let snap = built(&r, &ask("/w")).stamp.snapshot;
+        // The user's file now has the name.
+        r.source = Source::User;
+        assert_eq!(
+            rebuild(&r, &snap, 0).unwrap_err(),
+            "role \"overseer\" now comes from the user's side (it was started from a repository)"
+        );
+        // And the reverse.
+        let user_snap = built(&r, &ask("/w")).stamp.snapshot;
+        r.source = Source::Project;
+        assert!(
+            rebuild(&r, &user_snap, 0)
+                .unwrap_err()
+                .contains("now comes from a repository")
+        );
+        // The role now manages the fleet.
+        r.source = Source::User;
+        r.spec.manages = Manages::Fleet;
+        assert_eq!(
+            rebuild(&r, &user_snap, 0).unwrap_err(),
+            "role \"overseer\" now manages the fleet (it was started with descendants)"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_fallback_keeps_fleet_only_if_the_role_still_grants_it() {
+        let mut r = role("overseer", &["claude"]);
+        r.spec.manages = Manages::Fleet;
+        r.spec.spawnable_by = SpawnableBy::Only(s(&["user"]));
+        let old = built(&r, &ask("/w")).stamp;
+        // Deleted: the snapshot as it is (answer 8).
+        assert_eq!(fallback_stamp(old.clone(), None), (old.clone(), None));
+        // Still granted (the fallback was for a new var): kept.
+        assert_eq!(fallback_stamp(old.clone(), Some(&r)).1, None);
+        // Edited to descendants, or broken: dropped, and said.
+        for edit in [
+            |r: &mut Role| r.spec.manages = Manages::Descendants,
+            |r: &mut Role| r.error = Some("broken".into()),
+        ] {
+            let mut now = r.clone();
+            edit(&mut now);
+            let (stamp, note) = fallback_stamp(old.clone(), Some(&now));
+            assert_eq!(stamp.manages, Manages::Descendants);
+            assert_eq!(
+                RoleStamp::from_snapshot(stamp.snapshot).unwrap().manages,
+                Manages::Descendants
+            );
+            assert!(note.unwrap().contains("without manages = \"fleet\""));
+        }
     }
 }

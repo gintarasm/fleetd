@@ -571,7 +571,7 @@ struct Connection {
     approved: HashSet<u64>,
     /// Approved role spawns: what each was built as when it was asked
     /// (ADR 0133), taken by the request as it runs again.
-    role_expected: HashMap<u64, Box<SpawnAgent>>,
+    role_expected: HashMap<u64, Box<approval::ExpectedRole>>,
     /// Where a role spawned into a worktree, asked attached, comes back to
     /// be attached and answered (ADR 0133).
     spawned_tx: mpsc::UnboundedSender<(u64, Box<AgentInfo>)>,

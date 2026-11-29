@@ -191,6 +191,9 @@ pub(super) fn start(s: Start, actions: &ConnActions, id: u64, req: RunAction) {
 pub(super) struct RoleSpawn {
     pub(super) stamp: RoleStamp,
     pub(super) env: HashMap<String, String>,
+    /// The resolved cwd's folder under its checkout: the agent starts in
+    /// the same folder inside the new worktree (when it is there).
+    pub(super) subdir: PathBuf,
 }
 
 /// The `git-worktree.new-agent` call for a worktree role's built spawn:
@@ -509,6 +512,10 @@ impl Host for NodeHost {
         Box::pin(async move {
             if let Some(role) = &self.role {
                 req.env.extend(role.env.clone());
+                let inside = Path::new(&req.cwd).join(&role.subdir);
+                if !role.subdir.as_os_str().is_empty() && inside.is_dir() {
+                    req.cwd = inside.to_string_lossy().into_owned();
+                }
             }
             if let (NodeCaller::Agent(a), Some(timeout)) = (self.caller, self.node.spawn_approval())
             {

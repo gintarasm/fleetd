@@ -30,7 +30,8 @@ use fleet_proto::{RoleInfo, RoleList, RoleManages, RoleSource, RoleSpec};
 use toml::Table;
 
 pub use build::{
-    Ask, Built, Rebuilt, RoleStamp, build, changed_since, rebuild, spawnable_from_list,
+    Ask, Built, Rebuilt, RoleStamp, build, changed_since, fallback_stamp, rebuild,
+    spawnable_from_list,
 };
 pub use check::{check_role_name, slug};
 pub use fs::{FakeFs, RealFs, RoleFs};
@@ -59,6 +60,9 @@ pub const MAX_VAR_VALUE_BYTES: usize = 1024;
 pub const MAX_ENV: usize = 64;
 /// ...with values of at most this many bytes.
 pub const MAX_ENV_VALUE_BYTES: usize = 4 * 1024;
+/// A role spawn's built argv is at most this many bytes (well under
+/// `ARG_MAX` and the approval card's frame), after var substitution.
+pub const MAX_ARGV_BYTES: usize = 256 * 1024;
 /// `config.toml` is read up to this size.
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 /// Most folders walked up from the lookup dir to find a checkout.

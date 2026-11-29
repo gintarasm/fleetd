@@ -1560,6 +1560,15 @@ mod tests {
             .insert_agent_with_role(&new_agent(2), |id| format!("/sb/{id}"), Some(&row))
             .unwrap();
         assert_eq!(s.role(b).unwrap(), Some(row));
+        // The cascade holds on the migrated table too.
+        s.set_exited(b, 0).unwrap();
+        assert!(s.forget_agent(b).unwrap());
+        assert_eq!(s.role(b).unwrap(), None);
+        let n: i64 = s
+            .conn
+            .query_row("SELECT count(*) FROM agent_roles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
         drop(s);
         let fresh = tempfile::tempdir().unwrap();
         let fresh = fresh.path().join("state.db");

@@ -663,7 +663,7 @@ fn run(cli: Cli) -> Result<u8> {
                 response::Kind::Restarted(r) => {
                     // A role agent restarted from its snapshot (ADR 0133).
                     if !r.note.is_empty() {
-                        eprintln!("fleet: {}", r.note);
+                        eprintln!("fleet: {}", role::cell(&r.note));
                     }
                     r.agent
                         .ok_or_else(|| Error::Protocol("restart reply without agent".into()))?
