@@ -164,6 +164,7 @@ mod tests {
                 .collect(),
             asked_unix_ms: 0,
             expires_unix_ms: 300_000,
+            role: String::new(),
         };
         let names = HashMap::from([(7, "lead".to_owned())]);
         assert_eq!(

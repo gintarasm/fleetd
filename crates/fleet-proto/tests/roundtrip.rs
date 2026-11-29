@@ -255,6 +255,7 @@ fn roundtrip_every_kind() {
             old_id: 1,
             agent: Some(info()),
             attached: Some(attach_ok()),
+            note: String::new(),
         })),
         response::Kind::Forgotten(Forgotten {
             ids: vec![1],
@@ -510,4 +511,154 @@ fn node_primitives_roundtrip_in_their_block() {
     assert_eq!(field(request::Kind::Exec(Box::default())), 91);
     assert_eq!(field(request::Kind::ReadFile(ReadFile::default())), 92);
     assert_eq!(field(request::Kind::ListDir(ListDir::default())), 93);
+}
+
+#[test]
+fn roles_roundtrip_in_their_block() {
+    use fleet_proto::{
+        ListRoles, PendingSpawn, RoleDetail, RoleInfo, RoleList, RoleManages, RoleSnapshot,
+        RoleSource, RoleSpec, SaveRole, ShowRole, SpawnRole, show_role,
+    };
+    let spec = RoleSpec {
+        name: "coder".into(),
+        title: "coder".into(),
+        description: "writes code".into(),
+        program: vec!["claude".into()],
+        instructions_file: "coder.md".into(),
+        has_instructions: true,
+        cwd: "~/w".into(),
+        worktree: true,
+        labels: [("project".to_string(), "fleetd".to_string())].into(),
+        env: [("K".to_string(), "V".to_string())].into(),
+        name_pattern: "coder-{issue}".into(),
+        vars: vec!["issue".into()],
+        spawnable_by: vec!["user".into(), "overseer".into()],
+        manages: RoleManages::Fleet.into(),
+    };
+    let info = RoleInfo {
+        spec: Some(spec.clone()),
+        source: RoleSource::RoleProject.into(),
+        path: "/r/.fleet/roles/coder.toml".into(),
+        error: "bad".into(),
+        shadowed_by: RoleSource::RoleUser.into(),
+    };
+    let reqs = [
+        request::Kind::ListRoles(ListRoles {
+            from_dir: "/r".into(),
+        }),
+        request::Kind::ShowRole(Box::new(ShowRole {
+            target: Some(show_role::Target::Name("coder".into())),
+            from_dir: "/r".into(),
+        })),
+        request::Kind::ShowRole(Box::new(ShowRole {
+            target: Some(show_role::Target::AgentId(7)),
+            from_dir: String::new(),
+        })),
+        request::Kind::SaveRole(Box::new(SaveRole {
+            spec: Some(spec.clone()),
+            instructions: "be brief".into(),
+            replace: true,
+        })),
+        request::Kind::SpawnRole(Box::new(SpawnRole {
+            role: "coder".into(),
+            vars: [("issue".to_string(), "212".to_string())].into(),
+            cwd: "/r".into(),
+            from_dir: "/r".into(),
+            name: "n".into(),
+            labels: [("k".to_string(), "v".to_string())].into(),
+            prompt: "go".into(),
+            cols: 80,
+            rows: 24,
+            attach: true,
+            priority: fleet_proto::AgentPriority::Low.into(),
+            new_worktree: true,
+            worktree_base: "main".into(),
+            worktree_branch: "b".into(),
+        })),
+    ];
+    for (i, kind) in reqs.into_iter().enumerate() {
+        let f = Frame::Request(Request {
+            id: i as u64,
+            kind: Some(kind),
+        });
+        assert_eq!(roundtrip(f.clone()), f);
+    }
+    let resps = [
+        response::Kind::RoleList(Box::new(RoleList {
+            roles: vec![info.clone()],
+            checkout: "/r".into(),
+            presets_in_use: true,
+            errors: vec!["config.toml: bad".into()],
+        })),
+        response::Kind::RoleDetail(Box::new(RoleDetail {
+            role: Some(info.clone()),
+            instructions: "text".into(),
+            snapshot: Some(RoleSnapshot {
+                role: Some(info.clone()),
+                instructions: "text 212".into(),
+                vars: [("issue".to_string(), "212".to_string())].into(),
+                prompt: "go".into(),
+                extra_labels: [("k".to_string(), "v".to_string())].into(),
+                explicit_cwd: "/r".into(),
+                spawned_unix_ms: 1,
+            }),
+            changed_since: true,
+        })),
+        response::Kind::Restarted(Box::new(Restarted {
+            old_id: 1,
+            agent: Some(info_agent()),
+            attached: None,
+            note: "role \"coder\" not found; restarted from its snapshot".into(),
+        })),
+    ];
+    for (i, kind) in resps.into_iter().enumerate() {
+        let f = Frame::Response(Response {
+            id: i as u64,
+            kind: Some(kind),
+        });
+        assert_eq!(roundtrip(f.clone()), f);
+    }
+    let pending = Frame::Event(Event {
+        kind: Some(event::Kind::SpawnPending(Box::new(PendingSpawn {
+            id: 1,
+            role: "coder".into(),
+            ..Default::default()
+        }))),
+    });
+    assert_eq!(roundtrip(pending.clone()), pending);
+    // The wire numbers are the M4b block (115-124).
+    use prost::Message as _;
+    let req_field = |kind| {
+        let b = Request {
+            id: 0,
+            kind: Some(kind),
+        }
+        .encode_to_vec();
+        (u32::from(b[0] & 0x7f) | u32::from(b[1]) << 7) >> 3
+    };
+    assert_eq!(
+        req_field(request::Kind::ListRoles(ListRoles::default())),
+        115
+    );
+    assert_eq!(req_field(request::Kind::ShowRole(Box::default())), 116);
+    assert_eq!(req_field(request::Kind::SaveRole(Box::default())), 117);
+    assert_eq!(req_field(request::Kind::SpawnRole(Box::default())), 118);
+    let resp_field = |kind| {
+        let b = Response {
+            id: 0,
+            kind: Some(kind),
+        }
+        .encode_to_vec();
+        (u32::from(b[0] & 0x7f) | u32::from(b[1]) << 7) >> 3
+    };
+    assert_eq!(resp_field(response::Kind::RoleList(Box::default())), 115);
+    assert_eq!(resp_field(response::Kind::RoleDetail(Box::default())), 116);
+}
+
+fn info_agent() -> AgentInfo {
+    AgentInfo {
+        id: 2,
+        program: "claude".into(),
+        ..Default::default()
+    }
 }

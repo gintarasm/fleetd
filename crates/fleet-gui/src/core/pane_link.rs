@@ -1138,6 +1138,7 @@ mod tests {
                         rows: 24,
                         ..Default::default()
                     }),
+                    note: String::new(),
                 }))),
             },
         );

@@ -9,6 +9,7 @@ mod lease;
 mod mailbox;
 mod node;
 mod report;
+mod role;
 mod search;
 mod skill;
 mod tree;
@@ -219,6 +220,8 @@ enum Command {
     Wait(mailbox::WaitArgs),
     /// List and run workflow actions
     Action(action::Args),
+    /// List and show roles (reusable agent templates)
+    Role(role::Args),
     /// Agents in git worktrees: new, ls, diff, archive, prune
     #[command(name = "wt", alias = "worktree")]
     Wt(wt::Args),
@@ -547,6 +550,7 @@ fn run(cli: Cli) -> Result<u8> {
         }
         Command::Report(args) => return report::run(&mut client, &args),
         Command::Action(args) => return action::run(&mut client, args),
+        Command::Role(args) => return role::run(&mut client, args),
         Command::Wt(args) => return wt::run(&mut client, args),
         Command::Answer(args) => return answer::run(&mut client, &args),
         Command::Pending(args) => return approval::list(&mut client, &args),
