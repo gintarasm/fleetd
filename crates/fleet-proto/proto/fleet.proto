@@ -244,6 +244,11 @@ message GitInfo {
   // The checked-out branch, else (`detached`) the commit's short hash.
   string branch = 3;
   bool detached = 4;
+  // The absolute path of the repository's main checkout (the folder
+  // holding the shared `.git`), for a main checkout its own top folder;
+  // empty when the repository is bare. Clients place a linked worktree in
+  // its repository's project by it (ADR 0140).
+  string main_checkout = 5;
 }
 
 // With `observe`, a read-only attach (ADR 0022): it never takes or changes
@@ -727,9 +732,14 @@ message ActionResult {
     ActionSpawned spawned = 2;
     View view = 3;
     ActionRefused refused = 4;
+    ActionData data = 5;
   }
 }
 message ActionDone { string message = 1; }
+// Structured data for clients to read (ADR 0141): a JSON document whose
+// schema the workflow defines (`projects.ls`: `{"projects":[…]}`). The CLI
+// pretty-prints it; clients that know the action parse it.
+message ActionData { string json = 1; }
 message ActionSpawned { AgentInfo agent = 1; string message = 2; }
 // A refusal the user can override: resend the call with `retry` merged
 // into its params (e.g. `force = true`). Clients show `reason` and an

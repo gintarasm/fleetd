@@ -32,6 +32,7 @@ use fleet_proto::{
     RunAction, SpawnAgent, StringList, StringMap, response,
 };
 use fleet_workflow::git_worktree::{GitWorktree, Settings, SettingsSource};
+use fleet_workflow::projects::Projects;
 use fleet_workflow::{
     ActionError, BoxFuture, Caller, CancelFlag, DirEntry, DirListing, EntryKind, ExecOutput,
     ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, ReadFileRequest, Registry,
@@ -56,7 +57,10 @@ fn builtin_workflows(config: &Path) -> Vec<Arc<dyn Workflow>> {
         config: std::fs::read_to_string(&config).ok(),
         home: std::env::var("HOME").unwrap_or_default(),
     });
-    vec![Arc::new(GitWorktree::new(settings))]
+    vec![
+        Arc::new(GitWorktree::new(settings)),
+        Arc::new(Projects::on_this_host()),
+    ]
 }
 
 /// The daemon's workflows: the registry (built lazily) and the daemon-wide

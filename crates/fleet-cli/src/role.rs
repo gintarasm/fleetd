@@ -77,9 +77,13 @@ pub fn spawn(client: &mut Connection, a: SpawnArgs) -> Result<u8> {
             .call(request::Kind::SpawnRole(Box::new(req)))
             .map_err(too_old)?
         {
-            response::Kind::Spawned(info) => Ok(info.id),
+            response::Kind::Spawned(info) => Ok(info),
             _ => Err(Error::Protocol("unexpected reply to spawn".into())),
         }
+    });
+    let outcome = outcome.map(|info| {
+        crate::project::stamp_spawned(client, &info);
+        info.id
     });
     match outcome {
         Ok(id) => {

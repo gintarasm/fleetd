@@ -181,6 +181,7 @@ fn in_repo(mut r: AgentRow, repo: &str, worktree: &str, branch: &str) -> AgentRo
         worktree: worktree.into(),
         branch: branch.into(),
         detached: false,
+        main_checkout: String::new(),
     });
     r
 }

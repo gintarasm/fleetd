@@ -269,6 +269,10 @@ impl DiffPane {
                 self.show_text(t.title.clone(), text_lines(&t.text), cx);
                 return;
             }
+            Ok(Some(Outcome::Data(d))) if file.is_none() => {
+                self.show_text(String::new(), text_lines(&d.json), cx);
+                return;
+            }
             Ok(Some(Outcome::Refused(r))) => Err(r.reason),
             Ok(Some(Outcome::Done(d))) => Err(d.message),
             Ok(_) => Err("the diff action answered something else".to_owned()),
