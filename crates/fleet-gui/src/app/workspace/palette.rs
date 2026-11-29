@@ -49,6 +49,13 @@ impl Workspace {
         if self.has_modal() {
             return;
         }
+        // "New <role>…" rows are the focused pane's folder's roles (ADR
+        // 0135), listed again now; the list reaches the open palette
+        // through `follow_roles`.
+        self.palette_dir = {
+            let app = self.app.read(cx);
+            app.start_dir(app.focused())
+        };
         let (entries, items) = self.palette_rows(window, cx);
         let recents = self.palette_recents.clone();
         let palette =
@@ -56,13 +63,7 @@ impl Workspace {
         let sub = cx.subscribe_in(&palette, window, Self::palette_event);
         palette.read(cx).focus(window, cx);
         self.modal = Some(Modal::Palette(palette, entries, sub));
-        // "New <role>…" rows: listed again from the focused pane's folder
-        // (ADR 0135); the list reaches the open palette through
-        // `follow_roles`.
-        let dir = {
-            let app = self.app.read(cx);
-            app.start_dir(app.focused())
-        };
+        let dir = self.palette_dir.clone();
         self.app.update(cx, |a, cx| a.fetch_roles(&dir, cx));
         cx.notify();
     }
@@ -76,7 +77,8 @@ impl Workspace {
     ) -> (Vec<Entry>, Vec<crate::core::picker::PickerItem>) {
         let state = self.palette_state(cx);
         let app = self.app.read(cx);
-        let roles = app.roles().usable();
+        let (listed, _) = app.roles_in(&self.palette_dir);
+        let roles = listed.usable();
         let mut rows = palette_items(
             |c| command_shortcut(c, window),
             &state,
@@ -236,21 +238,30 @@ impl Workspace {
             Entry::Changes(id) => self.show_changes(id, window, cx),
             Entry::Folder(dir) => self.spawn_default_in(dir, window, cx),
             Entry::Role(name) => {
-                let local = self.app.read(cx).roles().get(&name).cloned();
-                match local {
+                // The sheet opens on the folder the palette's list came
+                // from, so it lists (and spawns) the same role.
+                let dir = self.palette_dir.clone();
+                let (listed, _) = self.app.read(cx).roles_in(&dir);
+                match listed.get(&name).cloned() {
                     // A preset of an old daemon fills the command.
                     Some(role) if role.local => {
-                        self.open_new_agent_with(Prefill::command_of(&role), window, cx);
+                        let p = Prefill {
+                            lookup_dir: Some(dir),
+                            ..Prefill::command_of(&role)
+                        };
+                        self.open_new_agent_with(p, window, cx);
                     }
-                    _ => self.open_new_agent_with(
-                        Prefill::role(RolePrefill {
-                            name,
-                            focus_var: true,
-                            ..Default::default()
-                        }),
-                        window,
-                        cx,
-                    ),
+                    _ => {
+                        let p = Prefill {
+                            lookup_dir: (!dir.is_empty()).then_some(dir),
+                            ..Prefill::role(RolePrefill {
+                                name,
+                                focus_var: true,
+                                ..Default::default()
+                            })
+                        };
+                        self.open_new_agent_with(p, window, cx);
+                    }
                 }
             }
         }
@@ -380,8 +391,9 @@ impl Workspace {
         let names = self.app.read(cx).live_names();
         let taken: Vec<&str> = names.iter().map(String::as_str).collect();
         let start = {
-            let app = self.app.read(cx);
-            let Some(role) = app.roles().usable().get(index).copied() else {
+            // The list the chooser's rows were made from: its folder's.
+            let (listed, _) = self.app.read(cx).roles_in(&dir);
+            let Some(role) = listed.usable().get(index).copied() else {
                 return;
             };
             chooser_start(role, &dir, &taken)

@@ -34,7 +34,6 @@ use crate::core::icons::Icon;
 use crate::core::kill::{AgentButtons, agent_buttons};
 use crate::core::layout::MAX_PANES;
 use crate::core::question::open_question;
-use crate::core::roles::role_of;
 use crate::core::row_preview::{preview_line, row_meta};
 use crate::core::session::AgentRow;
 use crate::core::sidebar::ended;
@@ -133,6 +132,8 @@ pub struct SidebarData<'a> {
     pub pending: &'a [PendingSpawn],
     /// New children's highlight strength, 0 to 1 (ADR 0079).
     pub fresh: &'a HashMap<u64, f32>,
+    /// Each agent's role chip text (ADR 0135).
+    pub role_chips: &'a HashMap<u64, SharedString>,
 }
 
 /// A tab's title: the agent's name (ADR 0052), else its OSC title if a
@@ -621,7 +622,7 @@ fn render_tab(
                 .child(head_text(preview)),
         );
     let chips = label_chips(&row.info);
-    let role = role_of(&row.info).map(str::to_owned);
+    let role = data.role_chips.get(&id).cloned();
     let line3 = (!chips.is_empty() || role.is_some()).then(|| {
         div()
             .flex()
@@ -771,19 +772,20 @@ fn chip(
 }
 
 /// An agent's role (its `fleet.role`, ADR 0135) as a chip, in the accent
-/// and apart from the user's label chips; a click filters by it.
+/// and apart from the user's label chips; a click filters by it. The text
+/// is made when the list changes ([`AppState::role_chips`]); the tooltip
+/// only on hover.
 fn role_chip(
     id: u64,
-    role: String,
+    role: SharedString,
     theme: &Theme,
     cx: &Context<Workspace>,
 ) -> impl IntoElement + use<> {
-    let tip = SharedString::from(format!("role {role}"));
     let tip_theme = *theme;
-    let selector = format!("tab-{id}-role");
+    let tip_role = role.clone();
     div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
+        .id(("tab-role", id))
+        .debug_selector(move || format!("tab-{id}-role"))
         .px(px(space::XS))
         .rounded(px(radius::SM))
         .border_1()
@@ -794,14 +796,15 @@ fn role_chip(
         .max_w(px(chrome::SIDEBAR_WIDTH / 2.0))
         .truncate()
         .cursor_pointer()
-        .child(SharedString::from(role.clone()))
+        .child(role.clone())
         .on_click(cx.listener(move |this, _, _, cx| {
             this.filter_by_role(&role, cx);
             cx.stop_propagation();
         }))
         .tooltip(move |_, cx| {
+            let text = SharedString::from(format!("role {tip_role}"));
             cx.new(|_| Tooltip {
-                text: tip.clone(),
+                text,
                 theme: tip_theme,
             })
             .into()

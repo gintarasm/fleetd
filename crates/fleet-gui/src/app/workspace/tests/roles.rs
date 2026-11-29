@@ -62,12 +62,12 @@ fn roles_are_not_listed_at_launch(cx: &mut TestAppContext) {
     let mut s = setup(cx, &fake, dir.path());
     agents(&mut s, &fake, vec![row(7, "/w/fleetd", 1)]);
     assert!(role_lists(&fake).is_empty(), "the cold-start gate");
-    assert!(!s.app.read_with(s.cx, |a, _| a.roles_listed()));
+    assert!(!s.app.read_with(s.cx, |a, _| a.roles_seq() > 0));
     // The first use asks, from the sheet's folder.
     s.cx.simulate_keystrokes("cmd-n");
     s.cx.run_until_parked();
     assert_eq!(role_lists(&fake), ["/w/fleetd"]);
-    assert!(s.app.read_with(s.cx, |a, _| a.roles_listed()));
+    assert!(s.app.read_with(s.cx, |a, _| a.roles_seq() > 0));
 }
 
 #[gpui::test]
@@ -305,4 +305,245 @@ fn save_as_role_writes_a_user_role_and_asks_before_replacing(cx: &mut TestAppCon
     let notice = s.app.read_with(s.cx, |a, _| a.notice().map(str::to_owned));
     assert!(notice.unwrap().contains("build"));
     assert!(drawn(&mut s, "toast-show-settings"));
+}
+
+fn can_spawn(s: &mut Setup<'_>) -> bool {
+    s.ws.read_with(s.cx, |w, cx| w.sheet().unwrap().read(cx).can_spawn())
+}
+
+fn unavailable(s: &mut Setup<'_>) -> Option<bool> {
+    s.ws.read_with(s.cx, |w, cx| {
+        w.sheet()
+            .unwrap()
+            .read(cx)
+            .role
+            .as_ref()
+            .map(|r| r.unavailable)
+    })
+}
+
+/// Waits out the sheet's folder debounce.
+fn folder_still(s: &mut Setup<'_>) {
+    s.cx.executor().advance_clock(Duration::from_millis(500));
+    s.cx.run_until_parked();
+}
+
+/// `/w/a` has the project role coder; `/w/b` does not.
+fn two_folders(fake: &Fake) {
+    let mut by_dir = fake.roles_by_dir.lock().unwrap();
+    by_dir.insert("/w/a".into(), fixture());
+    let mut b = fixture();
+    b.roles.retain(|r| r.spec.as_ref().unwrap().name != "coder");
+    by_dir.insert("/w/b".into(), b);
+}
+
+#[gpui::test]
+fn each_view_shows_the_roles_of_its_own_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    two_folders(&fake);
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![row(7, "/w/a", 1), row(8, "/w/b", 2)]);
+    // The palette on /w/a's agent lists coder.
+    click(&mut s, "tab-7");
+    s.cx.simulate_keystrokes("cmd-p");
+    s.cx.run_until_parked();
+    let keys = s.ws.read_with(s.cx, |w, cx| {
+        let p = w.palette().expect("open").read(cx);
+        p.picker()
+            .items()
+            .iter()
+            .map(|i| i.key.clone())
+            .collect::<Vec<_>>()
+    });
+    assert!(keys.contains(&"role:coder".to_owned()));
+    s.cx.simulate_keystrokes("escape");
+    // A chooser on /w/b's agent does not, and a later list from /w/a
+    // (another view) does not change its rows.
+    click(&mut s, "tab-8");
+    s.cx.simulate_keystrokes("cmd-d");
+    s.cx.run_until_parked();
+    let chooser_titles = |s: &mut Setup<'_>| {
+        s.ws.read_with(s.cx, |w, cx| {
+            let pane = w.choosers.keys().copied().next().expect("a chooser");
+            let c = w.chooser(pane).unwrap().read(cx);
+            c.chooser()
+                .rows()
+                .iter()
+                .map(|r| r.title.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(chooser_titles(&mut s)[3..], ["overseer", "Claude"]);
+    s.app.update(s.cx, |a, cx| a.fetch_roles("/w/a", cx));
+    s.cx.run_until_parked();
+    assert_eq!(chooser_titles(&mut s)[3..], ["overseer", "Claude"]);
+    s.cx.simulate_keystrokes("escape");
+
+    // The palette's "New coder…" opens the sheet on /w/a, where the role
+    // is, and spawns from there.
+    click(&mut s, "tab-7");
+    s.cx.simulate_keystrokes("cmd-p");
+    s.cx.run_until_parked();
+    s.cx.simulate_input("new coder");
+    s.cx.simulate_keystrokes("enter");
+    s.cx.run_until_parked();
+    assert_eq!(selected_role(&mut s).as_deref(), Some("coder"));
+    assert_eq!(sheet_text(&mut s, |sh| sh.dir.clone()), "/w/a");
+    s.cx.simulate_input("5");
+    s.cx.simulate_keystrokes("enter");
+    let req = role_spawns(&fake).pop().expect("a role spawn");
+    assert_eq!(req.role, "coder");
+    assert_eq!(req.from_dir, "/w/a");
+}
+
+#[gpui::test]
+fn a_selected_role_survives_a_folder_without_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    two_folders(&fake);
+    let mut s = setup(cx, &fake, dir.path());
+    s.cx.simulate_keystrokes("cmd-n");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/a");
+    folder_still(&mut s);
+    click(&mut s, "role-1");
+    assert_eq!(selected_role(&mut s).as_deref(), Some("coder"));
+    s.cx.simulate_input("212");
+    assert!(can_spawn(&mut s));
+    // Another folder (or a half-typed path) without the role: it stays,
+    // its value too, but cannot be spawned from there.
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/b");
+    folder_still(&mut s);
+    assert_eq!(selected_role(&mut s).as_deref(), Some("coder"));
+    assert_eq!(unavailable(&mut s), Some(true));
+    assert!(!can_spawn(&mut s));
+    assert!(drawn(&mut s, "sheet-note"));
+    s.cx.simulate_keystrokes("enter");
+    assert!(role_spawns(&fake).is_empty());
+    // Back where it is listed: available again, the value kept.
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/a");
+    folder_still(&mut s);
+    assert_eq!(unavailable(&mut s), Some(false));
+    assert_eq!(
+        var_field(&mut s, 0).read_with(s.cx, |f, _| f.text().to_owned()),
+        "212"
+    );
+    assert!(can_spawn(&mut s));
+}
+
+#[gpui::test]
+fn a_roles_own_folder_replaces_only_a_default_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut list = fixture();
+    list.roles[2].spec.as_mut().unwrap().cwd = "/w/coder-home".into();
+    *fake.roles.lock().unwrap() = Some(list);
+    *fake.snapshot.lock().unwrap() = Some(RoleSnapshot {
+        role: Some(info("coder", RoleSource::RoleProject, &["issue"])),
+        vars: HashMap::from([("issue".to_owned(), "1".to_owned())]),
+        explicit_cwd: "/w/given".into(),
+        ..Default::default()
+    });
+    let mut s = setup(cx, &fake, dir.path());
+    // A default folder (the most recent one): the role's own replaces it.
+    agents(&mut s, &fake, vec![row(7, "/w/recent", 1)]);
+    s.cx.simulate_keystrokes("cmd-n");
+    s.cx.run_until_parked();
+    click(&mut s, "role-1");
+    assert_eq!(sheet_text(&mut s, |sh| sh.dir.clone()), "");
+    s.cx.simulate_keystrokes("escape");
+    // A given folder (Duplicate's explicit cwd) stays.
+    let mut agent = named(3, "coder-otter", &[("fleet.role", "coder")]);
+    agent.info.cwd = "/w/given".into();
+    agents(&mut s, &fake, vec![agent]);
+    pick_row(&mut s, 3, RowMenuItem::Duplicate);
+    assert_eq!(selected_role(&mut s).as_deref(), Some("coder"));
+    assert_eq!(sheet_text(&mut s, |sh| sh.dir.clone()), "/w/given");
+    s.cx.simulate_keystrokes("escape");
+    // The chooser's folder stays too, with vars as without.
+    agents(&mut s, &fake, vec![row(7, "/w/recent", 1)]);
+    click(&mut s, "tab-7");
+    s.cx.simulate_keystrokes("cmd-d");
+    s.cx.run_until_parked();
+    s.cx.simulate_keystrokes("5");
+    s.cx.run_until_parked();
+    assert_eq!(selected_role(&mut s).as_deref(), Some("coder"));
+    assert_eq!(sheet_text(&mut s, |sh| sh.dir.clone()), "/w/recent");
+}
+
+#[gpui::test]
+fn a_failed_list_falls_back_to_the_presets_with_a_note(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    *fake.roles_error.lock().unwrap() = Some("connection refused".into());
+    let config = GuiConfig {
+        presets: Some(vec![Preset {
+            name: "Claude".into(),
+            command: vec!["claude".into()],
+            labels: Default::default(),
+        }]),
+        ..GuiConfig::default()
+    };
+    let mut s = setup_with(cx, &fake, dir.path(), config);
+    let mut agent = named(3, "coder-otter", &[("fleet.role", "coder")]);
+    agent.info.program = "claude".into();
+    agents(&mut s, &fake, vec![agent]);
+    *fake.snapshot.lock().unwrap() = Some(RoleSnapshot {
+        role: Some(info("coder", RoleSource::RoleProject, &[])),
+        ..Default::default()
+    });
+    // Duplicate's role cannot be found: the command, with a note.
+    pick_row(&mut s, 3, RowMenuItem::Duplicate);
+    assert_eq!(selected_role(&mut s), None);
+    assert!(drawn(&mut s, "roles-note"));
+    assert!(drawn(&mut s, "sheet-note"));
+    assert_eq!(sheet_text(&mut s, |sh| sh.command.clone()), "claude");
+    // The presets are the buttons.
+    assert!(drawn(&mut s, "role-0"));
+}
+
+#[gpui::test]
+fn a_worktree_role_locks_new_worktree_without_a_slug(cx: &mut TestAppContext) {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let repo_dir = repo.path().to_string_lossy().into_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut list = fixture();
+    list.roles[3].spec.as_mut().unwrap().worktree = true;
+    *fake.roles.lock().unwrap() = Some(list);
+    let mut s = setup(cx, &fake, dir.path());
+    s.app.update(s.cx, |a, _| {
+        a.set_actions(crate::core::worktree::Actions::Listed(vec![
+            fleet_proto::ActionSpec {
+                name: crate::core::worktree::NEW_AGENT.into(),
+                ..Default::default()
+            },
+        ]))
+    });
+    s.cx.simulate_keystrokes("cmd-n");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), &repo_dir);
+    folder_still(&mut s);
+    assert!(!drawn(&mut s, "worktree-slug"), "unchecked");
+    click(&mut s, "new-worktree");
+    assert!(drawn(&mut s, "worktree-slug"), "a plain spawn has a Slug");
+    // Unchecked again: the role checks it.
+    click(&mut s, "new-worktree");
+    click(&mut s, "role-2");
+    assert_eq!(selected_role(&mut s).as_deref(), Some("claude"));
+    let locked =
+        s.ws.read_with(s.cx, |w, cx| w.sheet().unwrap().read(cx).worktree_locked());
+    assert!(locked);
+    // Checked and locked: a click does not uncheck it. (No Slug: the
+    // daemon names the worktree after the agent.)
+    click(&mut s, "new-worktree");
+    assert!(drawn(&mut s, "new-worktree"));
+    assert!(s.ws.read_with(s.cx, |w, cx| w.sheet().unwrap().read(cx).worktree_locked()));
+    assert!(
+        !s.ws
+            .read_with(s.cx, |w, cx| w.sheet().unwrap().read(cx).shows_slug())
+    );
+    s.cx.simulate_keystrokes("enter");
+    let req = role_spawns(&fake).pop().expect("a role spawn");
+    assert!(req.new_worktree);
 }

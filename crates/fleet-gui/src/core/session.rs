@@ -1975,6 +1975,26 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_note_on_the_control_connection_is_a_notice() {
+        let (r, events) = reader();
+        r.apply(vec![Frame::Response(Response {
+            id: 1,
+            kind: Some(response::Kind::Restarted(Box::new(
+                fleet_proto::Restarted {
+                    old_id: 3,
+                    note: "role \"coder\" not found; restarted from its snapshot".into(),
+                    ..Default::default()
+                },
+            ))),
+        })]);
+        assert!(
+            drain(&events)
+                .iter()
+                .any(|e| matches!(e, UiEvent::Notice(n) if n.contains("snapshot")))
+        );
+    }
+
+    #[test]
     fn forgotten_with_refused_ids_is_an_error() {
         let (r, events) = reader();
         let forgotten = |ids: Vec<u64>, refused: Vec<u64>| {

@@ -264,6 +264,8 @@ pub struct Workspace {
     choosers: HashMap<PaneId, (Entity<SplitChooserView>, String, Subscription)>,
     /// [`AppState::roles_generation`] the open views last got.
     roles_seen: u64,
+    /// The folder the open palette's "New <role>…" rows were listed from.
+    palette_dir: String,
     /// Some pane view may still hold a chooser (the per-frame sync is
     /// skipped otherwise).
     choosers_drawn: bool,
@@ -421,6 +423,7 @@ impl Workspace {
             choosers: HashMap::new(),
             choosers_drawn: false,
             roles_seen: 0,
+            palette_dir: String::new(),
             agent_mru: AgentMru::default(),
             epoch,
             pane_focus: HashMap::new(),

@@ -212,22 +212,25 @@ impl Workspace {
             _ => self.drop_modal(cx),
         }
         let app = self.app.read(cx);
-        // Settings › Agents: a default folder beats the recent one.
-        if prefill.dir.is_none() && !app.config.default_dir.is_empty() {
-            prefill.dir = Some(app.config.default_dir.clone());
+        // Settings › Agents: a default folder beats the recent one (a
+        // default: a role's own folder still replaces it).
+        if prefill.dir.is_none()
+            && prefill.lookup_dir.is_none()
+            && !app.config.default_dir.is_empty()
+        {
+            prefill.lookup_dir = Some(app.config.default_dir.clone());
         }
         let dirs = app.dir_choices();
         let folder = prefill
             .dir
             .clone()
+            .or_else(|| prefill.lookup_dir.clone())
             .unwrap_or_else(|| dirs.first().cloned().unwrap_or_default());
-        let listed = app.roles_listed();
         let setup = SheetSetup {
             default_command: app.config.default_command.clone(),
             dirs,
             recent_commands: app.recent_commands(),
-            roles: app.roles().clone(),
-            roles_generation: app.roles_generation(),
+            roles_seq: app.roles_seq(),
             prefill,
             worktree: self.worktree_setup(cx),
         };
@@ -235,12 +238,12 @@ impl Workspace {
         let taken = app.live_names();
         let sheet = cx.new(|cx| NewAgentSheet::new(setup, &target, taken, cx));
         let sub = cx.subscribe_in(&sheet, window, Self::sheet_event);
-        // The roles as last listed show at once (a pending role is picked
-        // from them); the fresh list follows.
-        if listed {
-            let roles = self.app.read(cx).roles().clone();
-            let generation = self.app.read(cx).roles_generation();
-            sheet.update(cx, |s, cx| s.set_roles(roles, generation, true, window, cx));
+        // The folder's roles as last listed show at once (a waiting role
+        // is picked from them only if they have it); the fresh list
+        // follows through `follow_roles`.
+        let (roles, seq) = self.app.read(cx).roles_in(&folder);
+        if seq > 0 {
+            sheet.update(cx, |s, cx| s.set_roles(roles, seq, window, cx));
         }
         sheet.read(cx).focus(window, cx);
         self.modal = Some(Modal::NewAgent(sheet, sub));
@@ -278,7 +281,7 @@ impl Workspace {
                     return;
                 }
                 let draft = match snap {
-                    Ok(Some(snap)) => SaveDraft::from_snapshot(&snap),
+                    Ok(Some(snap)) => SaveDraft::from_snapshot(&snap, &info.cwd),
                     // No snapshot (an old daemon, or none stored): its argv.
                     Ok(None) | Err(_) => SaveDraft::from_agent(&info),
                 };
@@ -360,18 +363,18 @@ impl Workspace {
     /// A newer list of roles reached [`AppState`]: the open New agent
     /// sheet, the split choosers and the palette show it.
     pub(super) fn follow_roles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let app = self.app.read(cx);
-        let generation = app.roles_generation();
+        let generation = self.app.read(cx).roles_generation();
         if generation == self.roles_seen {
             return;
         }
         self.roles_seen = generation;
-        let roles = app.roles().clone();
-        let listed = app.roles_listed();
+        // Each view gets the list of its own folder.
         if let Some(sheet) = self.sheet().cloned() {
-            sheet.update(cx, |s, cx| {
-                s.set_roles(roles, generation, listed, window, cx)
-            });
+            let dir = sheet.read(cx).roles_dir().to_owned();
+            let (roles, seq) = self.app.read(cx).roles_in(&dir);
+            if seq > 0 {
+                sheet.update(cx, |s, cx| s.set_roles(roles, seq, window, cx));
+            }
         }
         self.refresh_choosers(cx);
         self.refresh_palette_roles(window, cx);

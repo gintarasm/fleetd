@@ -321,6 +321,7 @@ impl Render for Workspace {
             selected: self.row_selection.ids(),
             pending,
             fresh: &fresh,
+            role_chips: app.role_chips(),
         };
         #[cfg(test)]
         {

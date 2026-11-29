@@ -230,6 +230,11 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// The folder Settings › Roles lists the roles from.
+    pub fn roles_dir(&self) -> &str {
+        &self.roles_dir
+    }
+
     /// Settings › Roles lists the roles of another folder.
     pub fn pick_roles_dir(&mut self, dir: String, cx: &mut Context<Self>) {
         self.roles_dir = dir;
@@ -699,8 +704,9 @@ impl SettingsWindow {
     /// load error in red under its row, a shadowed role dimmed.
     fn roles(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let app = self.app.read(cx);
-        let roles = app.roles().clone();
-        let listed = app.roles_listed();
+        // The picked folder's list, shared (an `Arc`), not copied.
+        let (roles, seq) = app.roles_in(&self.roles_dir);
+        let listed = seq > 0;
         let local = *app.target() == Target::Local;
         let roles_folder = app.state_dir().join("roles");
         let home = app.home.clone();
@@ -749,6 +755,16 @@ impl SettingsWindow {
                 "This fleetd is too old for roles: the New agent sheet offers the GUI's own presets",
                 theme,
             ));
+        }
+        if let Some(n) = &roles.note {
+            list = list.child(
+                div()
+                    .debug_selector(|| "settings-roles-note".to_owned())
+                    .px(px(space::SM))
+                    .type_style(text::CALLOUT)
+                    .text_color(theme.secondary)
+                    .child(SharedString::from(n.clone())),
+            );
         }
         for e in &roles.errors {
             list = list.child(

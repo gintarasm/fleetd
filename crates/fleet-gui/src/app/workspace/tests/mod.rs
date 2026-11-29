@@ -115,6 +115,10 @@ struct Fake {
     pending: Mutex<Vec<fleet_proto::PendingSpawn>>,
     /// What `ListRoles` answers; unset: an old daemon ("empty request").
     roles: Mutex<Option<fleet_proto::RoleList>>,
+    /// What `ListRoles` answers from these folders, over `roles`.
+    roles_by_dir: Mutex<HashMap<String, fleet_proto::RoleList>>,
+    /// `ListRoles` fails with this.
+    roles_error: Mutex<Option<String>>,
     /// What `ShowRole { agent_id }` answers.
     snapshot: Mutex<Option<fleet_proto::RoleSnapshot>>,
     /// What the next `SaveRole`s answer (empty: Ok).
@@ -194,9 +198,14 @@ impl SessionApi for Fake {
     }
 
     fn list_roles(&self, from_dir: String) -> crate::app::app_state::RolesJob {
+        let by_dir = self.roles_by_dir.lock().unwrap().get(&from_dir).cloned();
         self.calls.lock().unwrap().push(Call::ListRoles(from_dir));
-        let roles = self.roles.lock().unwrap().clone();
+        let roles = by_dir.or_else(|| self.roles.lock().unwrap().clone());
+        let error = self.roles_error.lock().unwrap().clone();
         Box::new(move || {
+            if let Some(e) = error {
+                return Err(e);
+            }
             Ok(match roles {
                 Some(l) => crate::core::session::RolesReply::Listed(l),
                 None => crate::core::session::RolesReply::Unsupported,

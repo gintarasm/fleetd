@@ -374,7 +374,7 @@ fn snapshot() -> RoleSnapshot {
 
 #[test]
 fn save_as_role_from_a_snapshot_is_a_copy() {
-    let d = SaveDraft::from_snapshot(&snapshot());
+    let d = SaveDraft::from_snapshot(&snapshot(), "/w/fleetd");
     assert_eq!(d.name, "coder-copy");
     assert_eq!(d.description, "Codes");
     assert_eq!(d.command, "claude");
@@ -391,6 +391,33 @@ fn save_as_role_from_a_snapshot_is_a_copy() {
     assert!(s.worktree);
     assert_eq!(s.spawnable_by, ["user", "overseer"]);
     assert_eq!(s.cwd, "~/src");
+}
+
+#[test]
+fn a_project_roles_relative_folder_is_made_absolute_for_a_user_copy() {
+    let mut snap = snapshot();
+    {
+        let info = snap.role.as_mut().unwrap();
+        info.path = "/w/fleetd/.fleet/roles/coder.toml".into();
+        info.spec.as_mut().unwrap().cwd = "crates/fleet-gui".into();
+    }
+    let d = SaveDraft::from_snapshot(&snap, "/w/fleetd/crates");
+    assert_eq!(d.folder, "/w/fleetd/crates/fleet-gui");
+    assert!(d.use_folder);
+    assert_eq!(
+        d.request(false).unwrap().spec.unwrap().cwd,
+        "/w/fleetd/crates/fleet-gui"
+    );
+    // No file to tell the checkout by: the agent's folder, unticked.
+    snap.role.as_mut().unwrap().path.clear();
+    let d = SaveDraft::from_snapshot(&snap, "/w/fleetd/crates");
+    assert_eq!(d.folder, "/w/fleetd/crates");
+    assert!(!d.use_folder);
+    assert_eq!(d.request(false).unwrap().spec.unwrap().cwd, "");
+    // An explicit folder wins.
+    snap.explicit_cwd = "/elsewhere".into();
+    let d = SaveDraft::from_snapshot(&snap, "/w");
+    assert_eq!((d.folder.as_str(), d.use_folder), ("/elsewhere", true));
 }
 
 #[test]

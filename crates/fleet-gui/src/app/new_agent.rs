@@ -11,6 +11,8 @@
 //! through that action instead. With a daemon from before roles, the
 //! buttons are the GUI's own presets (ADR 0084), which fill the command.
 
+use std::sync::Arc;
+
 use fleet_client::names::NAME_LABEL;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, KeyDownEvent,
@@ -65,6 +67,16 @@ pub enum SheetEvent {
 /// The folder is still this long before its project roles are listed.
 const FOLDER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// Where the keyboard goes when a role is selected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caret {
+    /// Its first var field (or the prompt without vars).
+    Var,
+    Prompt,
+    /// Where it is (a newer list reselected the role).
+    Stay,
+}
+
 /// The Directory field's placeholder without a role's folder.
 const DIR_PLACEHOLDER: &str = "Directory on the fleetd host";
 
@@ -72,6 +84,10 @@ const DIR_PLACEHOLDER: &str = "Directory on the fleetd host";
 /// leaves the name to the role's pattern or the daemon).
 pub(crate) struct RoleFields {
     pub(crate) selection: RoleSelection,
+    /// The latest list from the sheet's folder does not have it (a
+    /// partly typed path, another checkout): the fields stay, Spawn waits,
+    /// and a later list that has it takes it back.
+    pub(crate) unavailable: bool,
     pub(crate) vars: Vec<Entity<TextField>>,
     pub(crate) name: Entity<TextField>,
     _observers: Vec<Subscription>,
@@ -146,11 +162,13 @@ pub struct NewAgentSheet {
     pub(crate) dirs: Vec<String>,
     /// The recent commands, most recent first.
     pub(crate) commands: Vec<String>,
-    /// The roles the buttons offer, as last listed.
-    pub(crate) roles: Roles,
-    /// [`AppState::roles_generation`](super::app_state::AppState) of
-    /// `roles` (the workspace pushes newer lists).
-    pub(crate) roles_generation: u64,
+    /// The roles the buttons offer: the list from `asked_dir`.
+    pub(crate) roles: Arc<Roles>,
+    /// [`ListedRoles::seq`] of `roles` (0: none yet).
+    roles_seq: u64,
+    /// [`AppState::roles_seq`](super::app_state::AppState) when the sheet
+    /// opened: a list above it is fresh, not the cache's.
+    opened_seq: u64,
     /// The selected role, if any: Spawn sends `SpawnRole`.
     pub(crate) role: Option<RoleFields>,
     /// A role to select once the roles are listed (palette, chooser,
@@ -159,9 +177,14 @@ pub struct NewAgentSheet {
     /// A note above the buttons (a role that no longer resolves).
     pub(crate) note: Option<String>,
     /// The Directory field's text as opened: a role's own folder replaces
-    /// it while untouched, and project roles are looked up from it.
+    /// it while untouched (unless it was given, `dir_explicit`), and
+    /// project roles are looked up from it while the field is blank.
     default_dir: String,
-    /// The folder the roles were last asked for from.
+    /// The folder was given (Duplicate, the split chooser), not a default:
+    /// a selected role's own folder does not replace it.
+    dir_explicit: bool,
+    /// The folder whose role list the sheet shows (asked for when the
+    /// field was last still).
     asked_dir: String,
     /// Asks for the roles of a changed folder once it is still.
     folder_task: Option<gpui::Task<()>>,
@@ -185,10 +208,9 @@ pub struct SheetSetup {
     /// `prefill` names one.
     pub dirs: Vec<String>,
     pub recent_commands: Vec<String>,
-    /// The roles as last listed (`roles_generation` of them), maybe none
-    /// yet: the workspace pushes the list that is being asked for.
-    pub roles: Roles,
-    pub roles_generation: u64,
+    /// [`AppState::roles_seq`](super::app_state::AppState) now: lists
+    /// above it are fresh. The workspace pushes the folder's lists.
+    pub roles_seq: u64,
     pub prefill: Prefill,
     /// "New worktree" is offered (the daemon has the action), checked
     /// when `Some(true)` (remembered for the target).
@@ -209,14 +231,15 @@ impl NewAgentSheet {
             default_command,
             dirs,
             recent_commands,
-            roles,
-            roles_generation,
+            roles_seq,
             prefill,
             worktree,
         } = setup;
+        let dir_explicit = prefill.dir.is_some();
         let first = prefill
             .dir
             .clone()
+            .or_else(|| prefill.lookup_dir.clone())
             .unwrap_or_else(|| dirs.first().cloned().unwrap_or_default());
         let command = prefill
             .command
@@ -315,13 +338,15 @@ impl NewAgentSheet {
             draft,
             dirs,
             commands: recent_commands,
-            roles,
-            roles_generation,
+            roles: Arc::new(Roles::default()),
+            roles_seq: 0,
+            opened_seq: roles_seq,
             role: None,
             pending_role: prefill.role,
             note: None,
             asked_dir: default_dir.clone(),
             default_dir,
+            dir_explicit,
             folder_task: None,
             folder_pending: String::new(),
             home: std::env::var_os("HOME")
@@ -360,6 +385,12 @@ impl NewAgentSheet {
         self.selected_role().is_some_and(|r| r.spec.worktree)
     }
 
+    /// The worktree fields include Slug: not for a role, whose worktree
+    /// fleetd names after the agent.
+    pub fn shows_slug(&self) -> bool {
+        self.role.is_none()
+    }
+
     /// "New worktree" is shown and checked: the spawn makes a worktree.
     pub fn in_worktree(&self) -> bool {
         self.worktree
@@ -395,34 +426,32 @@ impl NewAgentSheet {
         self.role.as_ref().map(|r| &r.selection.role)
     }
 
-    /// The roles to offer as buttons: the usable ones.
-    fn buttons(&self) -> Vec<Role> {
-        self.roles.usable().into_iter().cloned().collect()
+    /// The folder whose role list the sheet shows: the workspace pushes
+    /// that folder's lists ([`NewAgentSheet::set_roles`]).
+    pub fn roles_dir(&self) -> &str {
+        &self.asked_dir
     }
 
-    /// A newer list of roles (`listed`: the daemon answered for this
-    /// session). A role waiting to be selected is selected now, or, when it
-    /// no longer resolves, the command prefill stays with a note. A
-    /// selected role takes its new definition, or is left if it is gone.
+    /// A list of roles from [`NewAgentSheet::roles_dir`] (`seq`: its
+    /// [`ListedRoles::seq`]). A selected role takes its new definition;
+    /// one the list lacks stays selected but unavailable until a list has
+    /// it again. A role waiting to be selected is decided by the first
+    /// fresh list (newer than the sheet): selected if it has the role,
+    /// else the command prefill stays, with a note.
     pub fn set_roles(
         &mut self,
-        roles: Roles,
-        generation: u64,
-        listed: bool,
+        roles: Arc<Roles>,
+        seq: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.roles = roles;
-        self.roles_generation = generation;
-        if !listed {
-            cx.notify();
+        if seq == self.roles_seq && Arc::ptr_eq(&roles, &self.roles) {
             return;
         }
-        if let Some(sel) = self
-            .role
-            .as_ref()
-            .map(|r| r.selection.role.name().to_owned())
-        {
+        let fresh = seq > self.opened_seq;
+        self.roles = roles;
+        self.roles_seq = seq;
+        if let Some(sel) = self.selected_role().map(|r| r.name().to_owned()) {
             match self.roles.get(&sel).cloned() {
                 // The same vars: the new definition, the fields as they are.
                 Some(role)
@@ -432,25 +461,51 @@ impl NewAgentSheet {
                 {
                     if let Some(r) = &mut self.role {
                         r.selection.role = role;
+                        r.unavailable = false;
                     }
+                    self.note = None;
                 }
                 // Other vars: new fields, the values of the same names kept.
                 Some(role) => {
                     let keep = self.typed(&role, cx);
-                    self.select(role, &keep, window, cx);
+                    self.select(role, &keep, Caret::Stay, window, cx);
                 }
                 None => {
-                    self.role = None;
-                    self.note = Some(format!("role {sel:?} is no longer listed here"));
+                    if let Some(r) = &mut self.role {
+                        r.unavailable = true;
+                    }
+                    self.note = Some(format!("role {sel:?} is not listed from this folder"));
                 }
             }
         }
-        if let Some(p) = self.pending_role.take() {
-            match self.roles.get(&p.name).cloned() {
-                Some(role) if !role.local => self.select(role, &p, window, cx),
-                Some(role) => self.apply_command(&role, window, cx),
-                None => self.note = Some(Prefill::note(&p.name)),
+        // A waiting role (Duplicate, the palette, the chooser) is decided by
+        // a list asked for after the sheet opened, never by the cache.
+        let found = self
+            .pending_role
+            .as_ref()
+            .filter(|_| fresh)
+            .map(|p| self.roles.get(&p.name).cloned());
+        match found {
+            Some(Some(role)) => {
+                let p = self.pending_role.take().unwrap_or_default();
+                if role.local {
+                    self.apply_command(&role, window, cx);
+                } else {
+                    // The chooser and the palette: its first var; a
+                    // Duplicate (vars filled in): the prompt.
+                    let caret = if p.focus_var {
+                        Caret::Var
+                    } else {
+                        Caret::Prompt
+                    };
+                    self.select(role, &p, caret, window, cx);
+                }
             }
+            Some(None) => {
+                let p = self.pending_role.take().unwrap_or_default();
+                self.note = Some(Prefill::note(&p.name));
+            }
+            None => {}
         }
         cx.notify();
     }
@@ -458,7 +513,7 @@ impl NewAgentSheet {
     /// A role button's click: the role is selected (a preset of an old
     /// daemon fills the command instead).
     pub fn click_role(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(role) = self.buttons().into_iter().nth(index) else {
+        let Some(role) = self.roles.usable().get(index).map(|r| (*r).clone()) else {
             return;
         };
         if role.local {
@@ -468,7 +523,7 @@ impl NewAgentSheet {
         // What was typed stays: the prompt, the extra labels, and the
         // values of vars of the same name.
         let keep = self.typed(&role, cx);
-        self.select(role, &keep, window, cx);
+        self.select(role, &keep, Caret::Var, window, cx);
     }
 
     /// What is typed now, as a prefill for `role`: the prompt, the extra
@@ -487,9 +542,16 @@ impl NewAgentSheet {
         }
     }
 
-    /// Selects `role` with `p`'s vars, prompt and labels; the caret goes
-    /// to its first var field (or the prompt).
-    fn select(&mut self, role: Role, p: &RolePrefill, window: &mut Window, cx: &mut Context<Self>) {
+    /// Selects `role` with `p`'s vars, prompt and labels; `caret` says
+    /// where the keyboard goes.
+    fn select(
+        &mut self,
+        role: Role,
+        p: &RolePrefill,
+        caret: Caret,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.note = None;
         let selection = RoleSelection::new(role, &p.vars);
         let vars: Vec<Entity<TextField>> = selection
@@ -523,10 +585,11 @@ impl NewAgentSheet {
                 })
             })
             .collect();
-        // The role's own folder, unless one was typed or prefilled.
+        // The role's own folder replaces only a default one: not a folder
+        // that was given (Duplicate, the split chooser) or typed.
         let role_dir = selection.role.spec.cwd.clone();
         let dir_text = self.dir.read(cx).text().to_owned();
-        if !role_dir.is_empty() && dir_text == self.default_dir {
+        if !role_dir.is_empty() && !self.dir_explicit && dir_text == self.default_dir {
             self.dir.update(cx, |f, cx| f.set_text(String::new(), cx));
         }
         let placeholder = if role_dir.is_empty() {
@@ -542,12 +605,17 @@ impl NewAgentSheet {
         self.labels.update(cx, |f, cx| f.set_text(labels, cx));
         self.role = Some(RoleFields {
             selection,
+            unavailable: false,
             vars,
             name,
             _observers: observers,
         });
         self.error = None;
-        self.focus(window, cx);
+        match caret {
+            Caret::Var => self.focus(window, cx),
+            Caret::Prompt => window.focus(self.prompt.read(cx).focus_handle()),
+            Caret::Stay => {}
+        }
         cx.notify();
     }
 
@@ -584,9 +652,12 @@ impl NewAgentSheet {
         }
     }
 
-    /// Spawn is enabled: no role, or every var of the role filled in.
+    /// Spawn is enabled: no role, or a role listed from this folder with
+    /// every var filled in.
     pub fn can_spawn(&self) -> bool {
-        self.role.as_ref().is_none_or(|r| r.selection.complete())
+        self.role
+            .as_ref()
+            .is_none_or(|r| !r.unavailable && r.selection.complete())
     }
 
     /// The folder changed: once it is still, ask for its roles (project
@@ -658,8 +729,15 @@ impl NewAgentSheet {
             )),
             _ => None,
         };
+        if r.unavailable {
+            return Err(format!(
+                "role {:?} is not listed from this folder",
+                r.selection.role.name()
+            ));
+        }
         let dir = self.dir.read(cx).text().to_owned();
-        let lookup = self.default_dir.clone();
+        // The folder the role was listed from.
+        let lookup = self.asked_dir.clone();
         sheet_request(
             &r.selection,
             RoleSheetFields {
@@ -802,8 +880,7 @@ impl NewAgentSheet {
         let w = self.worktree.as_ref().filter(|w| w.in_checkout)?;
         let locked = self.worktree_locked();
         let on = w.on || locked;
-        // A role spawn's worktree is named after the agent: no Slug.
-        let role = self.role.is_some();
+        let role = !self.shows_slug();
         let checkbox = tab_stop(div().id("new-worktree"), theme)
             .debug_selector(|| "new-worktree".to_owned())
             .flex()
@@ -835,7 +912,9 @@ impl NewAgentSheet {
                     .flex()
                     .flex_row()
                     .gap(px(space::SM))
-                    .children((!role).then(|| field("Slug", &w.slug)))
+                    .children((!role).then(|| {
+                        field("Slug", &w.slug).debug_selector(|| "worktree-slug".to_owned())
+                    }))
                     .child(field("Branch", &w.branch))
                     .child(field("Base", &w.base)),
             );
@@ -874,8 +953,10 @@ impl Render for NewAgentSheet {
                 },
             ))
         });
-        let buttons = self.buttons();
-        let selected = self.selected_role().map(|r| r.name().to_owned());
+        // Borrowed, not cloned, each frame (the list is an `Arc`).
+        let roles = Arc::clone(&self.roles);
+        let buttons = roles.usable();
+        let selected = self.selected_role().map(|r| r.name());
         let role_buttons = (!buttons.is_empty()).then(|| {
             div()
                 .debug_selector(|| "roles".to_owned())
@@ -884,19 +965,25 @@ impl Render for NewAgentSheet {
                 .flex_wrap()
                 .gap(px(space::XS))
                 .children(buttons.iter().enumerate().map(|(i, r)| {
-                    let kind = if selected.as_deref() == Some(r.name()) {
+                    let kind = if selected == Some(r.name()) {
                         ButtonKind::Primary
                     } else {
                         ButtonKind::Secondary
                     };
-                    let tip: SharedString = r.tooltip().into();
+                    let tip_roles = Arc::clone(&roles);
                     tab_stop(
                         button(("role", i), r.title().to_owned(), &theme, kind, true),
                         &theme,
                     )
                     .debug_selector(move || format!("role-{i}"))
+                    // Made on hover only.
                     .tooltip(move |_, cx| {
-                        let text = tip.clone();
+                        let text: SharedString = tip_roles
+                            .usable()
+                            .get(i)
+                            .map(|r| r.tooltip())
+                            .unwrap_or_default()
+                            .into();
                         cx.new(|_| Tooltip { text, theme }).into()
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -911,6 +998,13 @@ impl Render for NewAgentSheet {
             .children(self.note.clone().map(|n| {
                 div()
                     .debug_selector(|| "sheet-note".to_owned())
+                    .type_style(text::SUBHEADLINE)
+                    .text_color(theme.secondary)
+                    .child(SharedString::from(n))
+            }))
+            .children(self.roles.note.clone().map(|n| {
+                div()
+                    .debug_selector(|| "roles-note".to_owned())
                     .type_style(text::SUBHEADLINE)
                     .text_color(theme.secondary)
                     .child(SharedString::from(n))

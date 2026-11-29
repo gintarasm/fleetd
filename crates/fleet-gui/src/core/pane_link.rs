@@ -482,6 +482,15 @@ fn apply_response(
             model.on_lost();
             true
         }
+        // Spawned but not attached (fleetd could not attach a role's agent
+        // for us, ADR 0133): the pane attaches to it itself.
+        (Some(Pending::Launch(_)), Some(response::Kind::Spawned(info))) => {
+            sh.agent = Some(info.id);
+            sh.before_launch = None;
+            drop(sh);
+            let _ = out.send(Outgoing::Attach(info.id));
+            false
+        }
         (Some(Pending::Launch(verb)), Some(response::Kind::Error(e))) => {
             // Back to the agent the pane showed before.
             let restore = sh.agent.is_none() && sh.before_launch.is_some();
@@ -1044,6 +1053,58 @@ mod tests {
         assert!(
             matches!(reqs.as_slice(), [request::Kind::Spawn(_)]),
             "{reqs:?}"
+        );
+    }
+
+    #[test]
+    fn a_launch_answered_spawned_attaches_to_the_new_agent() {
+        let l = link();
+        let mut w = Writer::new(Arc::clone(&l));
+        let (sender, mut srv) = connected();
+        w.handle(Outgoing::Connected(sender));
+        w.handle(Outgoing::SpawnRole(fleet_proto::SpawnRole {
+            role: "coder".into(),
+            attach: true,
+            ..Default::default()
+        }));
+        let _ = srv.requests(SHORT);
+        let id = lock(&l.shared).pending.back().unwrap().0;
+        let (tx, rx) = mpsc::channel();
+        let mut m = PaneModel::new(DEFAULT_PALETTE_FOR_TEST);
+        let reply = Response {
+            id,
+            kind: Some(response::Kind::Spawned(Box::new(AgentInfo {
+                id: 42,
+                ..Default::default()
+            }))),
+        };
+        apply_response(&l, &tx, &mut m, reply);
+        assert_eq!(lock(&l.shared).agent, Some(42));
+        assert!(lock(&l.shared).before_launch.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Outgoing::Attach(42))));
+    }
+
+    #[test]
+    fn a_restart_note_is_a_notice() {
+        let (ctx, events) = Ctx::for_test_with_events();
+        let l = link_with(ctx);
+        let (tx, _rx) = mpsc::channel();
+        let mut m = PaneModel::new(DEFAULT_PALETTE_FOR_TEST);
+        let reply = Response {
+            id: 7,
+            kind: Some(response::Kind::Restarted(Box::new(Restarted {
+                old_id: 1,
+                agent: None,
+                attached: None,
+                note: "role \"coder\" not found; restarted from its snapshot".into(),
+            }))),
+        };
+        apply_response(&l, &tx, &mut m, reply);
+        let got: Vec<UiEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            got.iter()
+                .any(|e| matches!(e, UiEvent::Notice(n) if n.contains("snapshot"))),
+            "{got:?}"
         );
     }
 

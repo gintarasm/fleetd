@@ -367,13 +367,25 @@ fn roles_section_lists_roles_with_their_load_errors(cx: &mut TestAppContext) {
         roles: vec![overseer, broken, role("claude", RoleSource::RoleBuiltin)],
         ..Default::default()
     };
-    s.app
-        .update(cx, |a, cx| a.set_roles(Roles::from_list(list), cx));
     show(cx, &s, "settings-tab-Roles");
     let section = s.settings.read_with(cx, |w, _| w.section()).unwrap();
     assert_eq!(section, Section::Roles);
+    // No daemon to list them: the GUI's presets, with a note saying why.
+    {
+        let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("settings-roles-note").is_some());
+    }
+    let dir = s
+        .settings
+        .read_with(cx, |w, _| w.roles_dir().to_owned())
+        .unwrap();
+    s.app.update(cx, |a, cx| {
+        a.set_roles_for(&dir, Roles::from_list(list), cx)
+    });
     let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
     vcx.run_until_parked();
+    assert!(vcx.debug_bounds("settings-roles-note").is_none());
     assert!(vcx.debug_bounds("settings-roles").is_some());
     assert!(vcx.debug_bounds("role-fleet-0").is_some());
     assert!(vcx.debug_bounds("role-error-1").is_some());

@@ -100,7 +100,9 @@ impl Workspace {
     /// roles as last listed.
     fn chooser_rows(&self, dir: &str, off_screen: usize, cx: &App) -> Vec<ChoiceRow> {
         let app = self.app.read(cx);
-        let roles = app.roles().usable();
+        // The roles listed from this chooser's folder.
+        let (listed, _) = app.roles_in(dir);
+        let roles = listed.usable();
         choice_rows(
             &app.config.default_command,
             dir,

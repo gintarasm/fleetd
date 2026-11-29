@@ -234,6 +234,9 @@ pub struct Roles {
     pub errors: Vec<String>,
     /// The daemon is too old for roles: these are the GUI's presets.
     pub fallback: bool,
+    /// Why these are not the daemon's roles (the list failed), shown in
+    /// the sheet and Settings.
+    pub note: Option<String>,
 }
 
 impl Roles {
@@ -244,6 +247,7 @@ impl Roles {
             presets_in_use: list.presets_in_use,
             errors: list.errors,
             fallback: false,
+            note: None,
         }
     }
 
@@ -254,6 +258,17 @@ impl Roles {
             roles: presets.iter().map(Role::from_preset).collect(),
             fallback: true,
             ..Roles::default()
+        }
+    }
+
+    /// `ListRoles` failed (not an old daemon): the GUI's own presets, as
+    /// for an old daemon, with a note saying why.
+    pub fn unlisted(presets: &[Preset], error: &str) -> Roles {
+        Roles {
+            note: Some(format!(
+                "cannot list the roles ({error}); showing the GUI's presets"
+            )),
+            ..Roles::fallback(presets)
         }
     }
 
@@ -560,12 +575,14 @@ impl SaveDraft {
     /// An agent with a role: the definition it was spawned with, under
     /// `<role>-copy`. Its instructions are the text as passed (vars
     /// substituted), so the copy declares no vars and no name pattern.
-    pub fn from_snapshot(snap: &RoleSnapshot) -> SaveDraft {
-        let spec = snap
-            .role
-            .as_ref()
-            .and_then(|r| r.spec.clone())
-            .unwrap_or_default();
+    ///
+    /// A user role's `cwd` must be absolute or `~/…`: a project role's
+    /// checkout-relative `cwd` is made absolute from its file's checkout
+    /// (`<checkout>/.fleet/roles/x.toml`). When that cannot be told, the
+    /// folder is the agent's (`agent_cwd`), left unticked.
+    pub fn from_snapshot(snap: &RoleSnapshot, agent_cwd: &str) -> SaveDraft {
+        let info = snap.role.clone().unwrap_or_default();
+        let spec = info.spec.clone().unwrap_or_default();
         let mut labels: BTreeMap<String, String> = spec
             .labels
             .iter()
@@ -576,10 +593,24 @@ impl SaveDraft {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
-        let folder = if snap.explicit_cwd.is_empty() {
-            spec.cwd.clone()
+        let usable = |d: &str| d.starts_with('/') || d == "~" || d.starts_with("~/");
+        let folder = if !snap.explicit_cwd.is_empty() {
+            Some(snap.explicit_cwd.clone())
+        } else if spec.cwd.is_empty() || usable(&spec.cwd) {
+            Some(spec.cwd.clone())
         } else {
-            snap.explicit_cwd.clone()
+            // Relative: to the checkout of the role's file.
+            Path::new(&info.path)
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .filter(|c| c.is_absolute() && info.source() == RoleSource::RoleProject)
+                .map(|c| c.join(&spec.cwd).to_string_lossy().into_owned())
+        };
+        let (folder, use_folder) = match folder {
+            Some(f) if f.is_empty() => (agent_cwd.to_owned(), false),
+            Some(f) if usable(&f) => (f, true),
+            _ => (agent_cwd.to_owned(), false),
         };
         let name: String = format!("{}-copy", spec.name).chars().take(64).collect();
         SaveDraft {
@@ -587,7 +618,7 @@ impl SaveDraft {
             description: spec.description.clone(),
             command: shell_words::join(&spec.program),
             instructions: snap.instructions.clone(),
-            use_folder: !folder.is_empty(),
+            use_folder,
             folder,
             labels: labels_text(labels.iter()),
             base: Some(spec),
@@ -812,8 +843,14 @@ pub fn name_source(command: &str, prompt: &str) -> String {
 pub struct Prefill {
     /// The Command field; `None`: the default command.
     pub command: Option<String>,
-    /// The Directory field; `None`: the default folder.
+    /// The Directory field, given: a selected role's own folder does not
+    /// replace it. `None`: [`Prefill::lookup_dir`], else the default
+    /// folder.
     pub dir: Option<String>,
+    /// The Directory field as a default (the palette's folder, Settings'
+    /// default folder): roles are listed from it, and a selected role's
+    /// own folder replaces it.
+    pub lookup_dir: Option<String>,
     /// The Labels field.
     pub labels: String,
     /// A role to select once the roles are listed; if it no longer
@@ -827,9 +864,8 @@ impl Prefill {
     pub fn command_of(role: &Role) -> Prefill {
         Prefill {
             command: Some(role.command_line()),
-            dir: None,
             labels: role.labels_text(),
-            role: None,
+            ..Prefill::default()
         }
     }
 
@@ -851,7 +887,7 @@ impl Prefill {
             command: Some(shell_words::join(&words)),
             dir: (!info.cwd.is_empty()).then(|| info.cwd.clone()),
             labels: labels_text(info.labels.iter()),
-            role: None,
+            ..Prefill::default()
         }
     }
 

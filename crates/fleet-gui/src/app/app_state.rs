@@ -57,6 +57,17 @@ use crate::core::titlebar::{UpdateButton, update_button};
 use crate::core::worktree::{Actions, can_show_changes, refresh_on};
 use crate::core::zoom::{FontZoom, Zoom};
 
+/// At most this many folders' role lists are kept.
+const MAX_ROLE_LISTS: usize = 32;
+
+/// The roles as listed from one folder (ADR 0135).
+#[derive(Clone, Debug)]
+pub struct ListedRoles {
+    pub roles: Arc<Roles>,
+    /// [`AppState::roles_seq`] when it arrived.
+    pub seq: u64,
+}
+
 /// Saved state is written once it has been still this long.
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -529,14 +540,21 @@ pub struct AppState {
     /// The presets found on `PATH` for this target, once asked for
     /// (`[gui] presets` unset; ADR 0084).
     detected_presets: Option<(Target, Vec<Preset>)>,
-    /// The daemon's roles as last listed for this session (ADR 0135):
-    /// fetched when the sheet, the split chooser, the palette or Settings
-    /// opens, never at launch.
-    roles: Option<Roles>,
-    /// Bumped when [`AppState::roles`] changes: views showing roles follow.
+    /// The daemon's roles as last listed for this session, by the folder
+    /// they were listed from (ADR 0135: project roles are that folder's
+    /// checkout's): fetched when the sheet, the split chooser, the palette
+    /// or Settings opens, never at launch.
+    roles: HashMap<String, ListedRoles>,
+    /// [`AppState::role_chips`].
+    role_chips: HashMap<u64, gpui::SharedString>,
+    /// Lists that arrived this session.
+    roles_seq: u64,
+    /// Bumped when a list arrives: views showing roles follow.
     roles_generation: u64,
-    /// The latest roles request; an older reply is dropped.
-    roles_asked: u64,
+    /// Requests asked so far, and each folder's latest (an older reply
+    /// is dropped).
+    roles_asks: u64,
+    roles_asked: HashMap<String, u64>,
     /// When the control connection retries, while it is down.
     reconnect_at: Option<Instant>,
     /// A newer fleetd binary is on disk (see [`AppState::refresh_update_available`]).
@@ -609,9 +627,12 @@ impl AppState {
             celebrating: None,
             pane_sync: PaneSync::default(),
             detected_presets: None,
-            roles: None,
+            roles: HashMap::new(),
+            role_chips: HashMap::new(),
+            roles_seq: 0,
             roles_generation: 0,
-            roles_asked: 0,
+            roles_asks: 0,
+            roles_asked: HashMap::new(),
             reconnect_at: None,
             update_available: false,
             updating: false,
@@ -622,6 +643,7 @@ impl AppState {
             actions: Actions::Unknown,
             _events: events,
         };
+        s.refresh_role_chips();
         for pane in s.tabs.panes() {
             let agent = s.tabs.agent(pane);
             s.open(pane, agent, cx);
@@ -679,9 +701,9 @@ impl AppState {
         self.diff_panes.clear();
         self.actions = Actions::Unknown;
         // Roles are the daemon's (ADR 0135): the new target lists its own.
-        if self.roles.take().is_some() {
-            self.roles_generation += 1;
-        }
+        self.roles.clear();
+        self.roles_asked.clear();
+        self.roles_generation += 1;
         // The old session closed the peek's connection with the rest.
         self.peek = None;
         self.graph_panel = None;
@@ -711,6 +733,7 @@ impl AppState {
         self.update_available = self.session.update_available();
         self.updating = false;
         self.agents = self.session.agents();
+        self.refresh_role_chips();
         for pane in self.tabs.panes() {
             let agent = self.tabs.agent(pane);
             self.open(pane, agent, cx);
@@ -962,6 +985,7 @@ impl AppState {
                     // once a second.
                     let quiet = only_activity_changed(&self.agents, &rows);
                     let before = std::mem::replace(&mut self.agents, rows);
+                    self.refresh_role_chips();
                     if self.live {
                         let exited = feedback::newly_exited(&before, &self.agents);
                         self.show_exits(exited, cx);
@@ -1227,6 +1251,7 @@ impl AppState {
     pub fn sync_agents(&mut self) {
         if self.live && self.session.listed() {
             self.agents = self.session.agents();
+            self.refresh_role_chips();
             super::bench::agents_listed();
         }
     }
@@ -2137,37 +2162,68 @@ impl AppState {
         }
     }
 
-    /// The roles as last listed (empty until the first list arrives).
-    pub fn roles(&self) -> &Roles {
-        static NONE: std::sync::OnceLock<Roles> = std::sync::OnceLock::new();
-        self.roles
-            .as_ref()
-            .unwrap_or_else(|| NONE.get_or_init(Roles::default))
+    /// The roles as last listed from `dir` (its project roles are its
+    /// checkout's), if they were.
+    pub fn roles_for(&self, dir: &str) -> Option<&ListedRoles> {
+        self.roles.get(dir.trim())
     }
 
-    /// The roles were listed for this session.
-    pub fn roles_listed(&self) -> bool {
-        self.roles.is_some()
+    /// Each agent's role chip text (its `fleet.role`, ADR 0135), made when
+    /// the list changes, not per frame.
+    pub fn role_chips(&self) -> &HashMap<u64, gpui::SharedString> {
+        &self.role_chips
     }
 
-    /// Bumped each time the roles change.
+    fn refresh_role_chips(&mut self) {
+        self.role_chips = self
+            .agents
+            .iter()
+            .filter_map(|r| {
+                crate::core::roles::role_of(&r.info)
+                    .map(|role| (r.info.id, gpui::SharedString::from(role.to_owned())))
+            })
+            .collect();
+    }
+
+    /// The roles as last listed from `dir`, or none yet (empty), and the
+    /// list's [`ListedRoles::seq`] (0: none).
+    pub fn roles_in(&self, dir: &str) -> (Arc<Roles>, u64) {
+        match self.roles_for(dir) {
+            Some(l) => (Arc::clone(&l.roles), l.seq),
+            None => {
+                static NONE: std::sync::OnceLock<Arc<Roles>> = std::sync::OnceLock::new();
+                (Arc::clone(NONE.get_or_init(Arc::default)), 0)
+            }
+        }
+    }
+
+    /// How many role lists arrived this session: a list whose
+    /// [`ListedRoles::seq`] is above a view's count arrived after it opened.
+    pub fn roles_seq(&self) -> u64 {
+        self.roles_seq
+    }
+
+    /// Bumped each time a list changes: views showing roles follow.
     pub fn roles_generation(&self) -> u64 {
         self.roles_generation
     }
 
-    /// Lists the roles again, from `from_dir` (where project roles are
-    /// looked up; `""` for none). Cheap, so every opening of a view that
-    /// shows roles asks (a hand edit shows at the next open); never at
-    /// launch. A daemon from before roles gives the GUI's own presets.
-    pub fn fetch_roles(&mut self, from_dir: &str, cx: &mut Context<Self>) {
-        let job = self.session.list_roles(self.expand(from_dir));
+    /// Lists the roles again from `dir` (where project roles are looked
+    /// up; `""` for none), each folder's list kept apart. Cheap, so every
+    /// opening of a view that shows roles asks (a hand edit shows at the
+    /// next open); never at launch. A daemon from before roles gives the
+    /// GUI's own presets; a failure too, with a note.
+    pub fn fetch_roles(&mut self, dir: &str, cx: &mut Context<Self>) {
+        let key = dir.trim().to_owned();
+        let job = self.session.list_roles(self.expand(&key));
         let epoch = self.session_epoch;
-        self.roles_asked += 1;
-        let asked = self.roles_asked;
+        self.roles_asks += 1;
+        let asked = self.roles_asks;
+        self.roles_asked.insert(key.clone(), asked);
         cx.spawn(async move |this, cx| {
             let listed = cx.background_executor().spawn(async move { job() }).await;
             let _ = this.update(cx, |s, cx| {
-                if s.session_epoch != epoch || s.roles_asked != asked {
+                if s.session_epoch != epoch || s.roles_asked.get(&key) != Some(&asked) {
                     return;
                 }
                 let roles = match listed {
@@ -2175,22 +2231,41 @@ impl AppState {
                     Ok(RolesReply::Unsupported) => Roles::fallback(&s.local_presets()),
                     Err(e) => {
                         eprintln!("fleet-gui: cannot list roles: {e}");
-                        return;
+                        Roles::unlisted(&s.local_presets(), &e)
                     }
                 };
-                s.set_roles(roles, cx);
+                s.set_roles_for(&key, roles, cx);
             });
         })
         .detach();
     }
 
-    /// Sets the roles as listed.
-    pub fn set_roles(&mut self, roles: Roles, cx: &mut Context<Self>) {
-        if self.roles.as_ref() != Some(&roles) {
-            self.roles = Some(roles);
-            self.roles_generation += 1;
-            cx.notify();
+    /// Sets the roles as listed from `dir`.
+    pub fn set_roles_for(&mut self, dir: &str, roles: Roles, cx: &mut Context<Self>) {
+        // A handful of folders per session; a runaway list starts over.
+        if self.roles.len() >= MAX_ROLE_LISTS {
+            self.roles.clear();
         }
+        self.roles_seq += 1;
+        let seq = self.roles_seq;
+        let key = dir.trim().to_owned();
+        let same = self.roles.get(&key).is_some_and(|l| *l.roles == roles);
+        match self.roles.get_mut(&key) {
+            // The same list: only its arrival is newer.
+            Some(l) if same => l.seq = seq,
+            _ => {
+                self.roles.insert(
+                    key,
+                    ListedRoles {
+                        roles: Arc::new(roles),
+                        seq,
+                    },
+                );
+            }
+        }
+        // A view waiting for a fresh list follows even an unchanged one.
+        self.roles_generation += 1;
+        cx.notify();
     }
 
     /// Spawns a role into the focused pane at its size (ADR 0135), as
