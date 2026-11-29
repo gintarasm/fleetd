@@ -95,6 +95,16 @@ impl Host for FakeHost {
             .collect();
         ready(Ok(agents))
     }
+    fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
+        self.record("running".into());
+        let agents = self
+            .agents
+            .iter()
+            .filter(|a| a.state() == AgentState::Running)
+            .cloned()
+            .collect();
+        ready(Ok(agents))
+    }
     fn set_labels(
         &self,
         agent: u64,

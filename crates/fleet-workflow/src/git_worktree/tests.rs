@@ -681,6 +681,32 @@ async fn archive_is_always_refused_with_a_running_agent_inside() {
 }
 
 #[tokio::test]
+async fn archive_is_refused_with_anyone_running_inside_even_outside_the_callers_scope() {
+    // ADR 0134: the user's terminal (or another's agent) sits in the
+    // worktree; the caller cannot list it, but the check sees it.
+    let r = Repos::new();
+    let f = flow(&r, false);
+    for caller in [Caller::Agent(50), Caller::User] {
+        let host = LocalHost::new(caller);
+        let slug = match caller {
+            Caller::User => "user-shell",
+            Caller::Agent(_) => "agent-shell",
+        };
+        let a = ended(&r, &f, &host, slug).await;
+        host.add_outside(&format!("{}/src", a.cwd), &[("name", "secret-shell")]);
+        let (reason, retry) = refusal(run(&f, &host, "archive", by_agent(&a)).await.unwrap());
+        assert!(reason.contains("running inside"), "{reason}");
+        assert!(!reason.contains("secret-shell"), "not named: {reason}");
+        assert!(retry.is_empty(), "no override: {retry:?}");
+        assert!(exists(&a.cwd));
+        // An agent outside the worktree does not hold it.
+        host.outside.lock().unwrap()[0].cwd = r.main.clone();
+        done_message(run(&f, &host, "archive", by_agent(&a)).await.unwrap());
+        assert!(!exists(&a.cwd));
+    }
+}
+
+#[tokio::test]
 async fn archive_refuses_uncommitted_and_untracked_work_unless_forced() {
     let r = Repos::new();
     let f = flow(&r, false);

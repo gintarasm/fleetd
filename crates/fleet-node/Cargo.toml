@@ -6,6 +6,10 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+# Test-only setters (`Node::set_reach_for_test`); never in a release build.
+test-hooks = []
+
 [dependencies]
 bytes = "1.12.1"
 fleet-client = { version = "0.1.0", path = "../fleet-client" }
@@ -21,6 +25,7 @@ tokio = { version = "1.54.1", features = ["rt", "sync"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+fleet-node = { path = ".", features = ["test-hooks"] }
 libc = "0.2.191"
 prost = "0.14.6"
 tempfile = "3.27.0"

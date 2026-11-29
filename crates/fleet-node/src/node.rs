@@ -61,7 +61,7 @@ use crate::host::{AdoptSpec, AgentHost, TerminalHandle};
 use crate::lease::{Leases, load_average, now_ms};
 use crate::mailbox::Notice;
 use crate::pty::{AgentId, AgentInput, CommandSpec, OutputSink, PtyHost};
-use crate::scope::{self, Caller, Member, Quotas, Tree};
+use crate::scope::{self, Caller, Member, Quotas, Reach, Tree};
 
 mod mailbox;
 mod waiting;
@@ -85,7 +85,7 @@ use std::io;
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1756,6 +1756,14 @@ pub struct Node {
     approvals: Approvals,
     /// The inferred-`waiting` sweep (ADR 0088).
     sweeper: Arc<waiting::Sweeper>,
+    /// Bumped by every [`Node::set_labels`]: the user may add or drop
+    /// `kind=shell`, so whether an agent is a root shell can change. Scope
+    /// caches that depend on it re-read when it moves (ADR 0134).
+    labels_epoch: AtomicU64,
+    /// Reaches set by tests ([`Node::set_reach_for_test`]) until roles are
+    /// stored (M4b workstream B).
+    #[cfg(any(test, feature = "test-hooks"))]
+    reach_for_tests: Mutex<HashMap<u64, Reach>>,
 }
 
 impl Drop for Node {
@@ -1981,6 +1989,9 @@ impl Node {
                 notices.clone(),
             )),
             notices,
+            labels_epoch: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            reach_for_tests: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2379,12 +2390,32 @@ impl Node {
         ))
     }
 
+    /// How far agent `a`'s scope reaches (ADR 0134): its role's
+    /// `manages`, fixed for its life; [`Reach::Descendants`] for an agent
+    /// without a role. Roles are not stored yet (M4b workstream B), so
+    /// every agent has the M3 reach.
+    pub fn reach(&self, a: u64) -> io::Result<Reach> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(&reach) = lock(&self.reach_for_tests).get(&a) {
+            return Ok(reach);
+        }
+        let _ = a;
+        Ok(Reach::Descendants)
+    }
+
+    /// Gives agent `a` `reach`, for tests, until roles are stored.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_reach_for_test(&self, a: u64, reach: Reach) {
+        lock(&self.reach_for_tests).insert(a, reach);
+    }
+
     /// The agents `caller` may see whose labels contain every `selector`
-    /// pair: all of them for the user, an agent's descendants for an agent.
+    /// pair: all of them for the user, what an agent reaches for an agent.
     pub fn list_for(&self, caller: Caller, selector: &Labels) -> io::Result<Vec<AgentInfo>> {
         let mut agents = self.list_matching(selector)?;
         if let Caller::Agent(a) = caller {
-            let mine = self.tree()?.descendants(a);
+            let reach = self.reach(a)?;
+            let mine = self.tree()?.reachable(a, reach);
             agents.retain(|info| mine.contains(&info.id));
         }
         Ok(agents)
@@ -2972,7 +3003,7 @@ impl Node {
     }
 
     /// [`Node::forget`] by `caller`: an agent's `exited_only` forgets only
-    /// its own exited descendants. (Explicit ids are checked against its
+    /// the exited agents it reaches. (Explicit ids are checked against its
     /// scope by the caller of this.)
     pub fn forget_by(
         &self,
@@ -2991,7 +3022,8 @@ impl Node {
         if !ids.is_empty() {
             return self.forget(ids, true, selector, origin);
         }
-        let mine = self.tree()?.descendants(a);
+        let reach = self.reach(a)?;
+        let mine = self.tree()?.reachable(a, reach);
         let targets: Vec<u64> = self
             .list_matching(selector)?
             .into_iter()
@@ -3034,7 +3066,16 @@ impl Node {
             labels.remove(key);
         }
         check_labels(&labels)?;
-        store.replace_labels(id, &labels).map_err(store_err)
+        store.replace_labels(id, &labels).map_err(store_err)?;
+        self.labels_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// How many times labels have changed since the node opened (see
+    /// `labels_epoch`): read it before a tree read to know the tree is at
+    /// least that fresh.
+    pub fn labels_epoch(&self) -> u64 {
+        self.labels_epoch.load(Ordering::SeqCst)
     }
 
     fn live(&self, id: u64) -> io::Result<LiveAgent> {
