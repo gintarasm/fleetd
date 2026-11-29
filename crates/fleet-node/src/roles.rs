@@ -344,14 +344,29 @@ pub fn project_dir(checkout: &Path) -> PathBuf {
 /// Every role from every source, checked, with shadowing marked.
 pub fn list(fs: &dyn RoleFs, ctx: &Context) -> Listing {
     let mut out = Listing::default();
-    read_dir_roles(fs, &user_dir(ctx.state_dir), Source::User, &mut out);
+    let user = user_dir(ctx.state_dir);
+    let user_ok = read_dir_roles(fs, &user, &user, Source::User, &mut out);
     let presets = read_presets(fs, ctx.state_dir, &mut out);
     if !out.presets_in_use {
         read_builtins(fs, ctx.program_dirs, &mut out);
     }
     out.roles.extend(presets);
     if let Some(checkout) = ctx.lookup_dir.and_then(|d| find_checkout(fs, d)) {
-        read_dir_roles(fs, &project_dir(&checkout), Source::Project, &mut out);
+        if user_ok {
+            // Confined to the checkout: `.fleet/roles` may not link out.
+            read_dir_roles(
+                fs,
+                &project_dir(&checkout),
+                &checkout,
+                Source::Project,
+                &mut out,
+            );
+        } else {
+            // Fail closed: with the user's roles unknown, a project role
+            // could take one of their names.
+            out.errors
+                .push("project roles not read: the user roles folder could not be read".into());
+        }
         out.checkout = Some(checkout);
     }
     mark_shadowed(&mut out.roles);
@@ -391,13 +406,23 @@ fn mark_shadowed(roles: &mut [Role]) {
 }
 
 /// The `*.toml` roles of `dir` (a missing folder has none).
-fn read_dir_roles(fs: &dyn RoleFs, dir: &Path, source: Source, out: &mut Listing) {
+///
+/// Every file read must be inside `confine`. `false` when the folder is
+/// there but could not be read (or has too many entries): its roles are
+/// unknown.
+fn read_dir_roles(
+    fs: &dyn RoleFs,
+    dir: &Path,
+    confine: &Path,
+    source: Source,
+    out: &mut Listing,
+) -> bool {
     let names = match fs.list(dir, MAX_DIR_ENTRIES) {
         Ok(n) => n,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
         Err(e) => {
             out.errors.push(format!("{}: {e}", dir.display()));
-            return;
+            return false;
         }
     };
     if names.len() > MAX_DIR_ENTRIES {
@@ -405,7 +430,7 @@ fn read_dir_roles(fs: &dyn RoleFs, dir: &Path, source: Source, out: &mut Listing
             "{}: more than {MAX_DIR_ENTRIES} entries; its roles are skipped",
             dir.display()
         ));
-        return;
+        return false;
     }
     let mut stems: Vec<&str> = names
         .iter()
@@ -414,12 +439,13 @@ fn read_dir_roles(fs: &dyn RoleFs, dir: &Path, source: Source, out: &mut Listing
         .collect();
     stems.sort_unstable();
     for stem in stems {
-        out.roles.push(load_file(fs, dir, stem, source));
+        out.roles.push(load_file(fs, dir, confine, stem, source));
     }
+    true
 }
 
 /// One role file.
-fn load_file(fs: &dyn RoleFs, dir: &Path, name: &str, source: Source) -> Role {
+fn load_file(fs: &dyn RoleFs, dir: &Path, confine: &Path, name: &str, source: Source) -> Role {
     let path = dir.join(format!("{name}.toml"));
     let mut role = Role {
         name: name.to_owned(),
@@ -433,7 +459,7 @@ fn load_file(fs: &dyn RoleFs, dir: &Path, name: &str, source: Source) -> Role {
         error: None,
         shadowed_by: None,
     };
-    let text = match fs.read(&path, MAX_FILE_BYTES as u64) {
+    let text = match fs.read(&path, MAX_FILE_BYTES as u64, Some(confine)) {
         Ok(b) if b.len() > MAX_FILE_BYTES => {
             role.error = Some(format!("role file is over {} KiB", MAX_FILE_BYTES / 1024));
             return role;
@@ -450,7 +476,8 @@ fn load_file(fs: &dyn RoleFs, dir: &Path, name: &str, source: Source) -> Role {
             return role;
         }
     };
-    let read = |file: &str| fs.read(&dir.join(file), MAX_INSTRUCTIONS_BYTES as u64);
+    // Instructions stay in the role file's folder, links or not.
+    let read = |file: &str| fs.read(&dir.join(file), MAX_INSTRUCTIONS_BYTES as u64, Some(dir));
     let parsed = check::parse_role(name, source, &text, &read);
     role.spec = parsed.spec;
     role.instructions = parsed.instructions;
@@ -483,7 +510,8 @@ fn read_builtins(fs: &dyn RoleFs, dirs: &[PathBuf], out: &mut Listing) {
 /// there, even when it is broken: the user meant to replace the built-ins.
 fn read_presets(fs: &dyn RoleFs, state_dir: &Path, out: &mut Listing) -> Vec<Role> {
     let path = state_dir.join("config.toml");
-    let text = match fs.read(&path, MAX_CONFIG_BYTES as u64) {
+    // The user's own file: a dotfiles symlink is fine.
+    let text = match fs.read(&path, MAX_CONFIG_BYTES as u64, None) {
         Ok(b) if b.len() > MAX_CONFIG_BYTES => {
             out.errors.push(format!(
                 "config.toml is over {} KiB; presets not read",

@@ -159,11 +159,11 @@ pub(crate) fn render_list(l: &RoleList, color: bool) -> String {
         .map(|r| {
             let s = r.spec.as_ref().unwrap_or(&empty);
             let mut desc = if r.error.is_empty() {
-                s.description.clone()
+                cell(&s.description)
             } else if color {
-                format!("\x1b[31merror: {}\x1b[0m", r.error)
+                format!("\x1b[31merror: {}\x1b[0m", cell(&r.error))
             } else {
-                format!("error: {}", r.error)
+                format!("error: {}", cell(&r.error))
             };
             if r.shadowed_by != 0 {
                 let by = format!("(shadowed by {})", source_name(r.shadowed_by));
@@ -174,13 +174,13 @@ pub(crate) fn render_list(l: &RoleList, color: bool) -> String {
                 };
             }
             [
-                s.name.clone(),
+                cell(&s.name),
                 source_name(r.source).to_owned(),
-                s.program.join(" "),
+                cell(&s.program.join(" ")),
                 if s.vars.is_empty() {
                     "-".to_owned()
                 } else {
-                    s.vars.join(",")
+                    cell(&s.vars.join(","))
                 },
                 desc,
             ]
@@ -206,10 +206,13 @@ pub(crate) fn render_list(l: &RoleList, color: bool) -> String {
     if l.checkout.is_empty() {
         out.push_str("project roles: none (not in a git checkout)\n");
     } else {
-        out.push_str(&format!("project roles: {}/.fleet/roles\n", l.checkout));
+        out.push_str(&format!(
+            "project roles: {}/.fleet/roles\n",
+            cell(&l.checkout)
+        ));
     }
     for e in &l.errors {
-        out.push_str(&format!("error: {e}\n"));
+        out.push_str(&format!("error: {}\n", cell(e)));
     }
     out
 }
@@ -222,7 +225,7 @@ fn render_detail(d: &RoleDetail) -> String {
     let mut out = String::new();
     let mut field = |k: &str, v: &str| {
         if !v.is_empty() {
-            out.push_str(&format!("{k:<13} {v}\n"));
+            out.push_str(&format!("{k:<13} {}\n", cell(v)));
         }
     };
     field("name:", &s.name);
@@ -262,13 +265,44 @@ fn render_detail(d: &RoleDetail) -> String {
         } else {
             s.instructions_file.clone()
         };
-        out.push_str(&format!("instructions ({from}):\n"));
-        out.push_str(&d.instructions);
+        out.push_str(&format!("instructions ({}):\n", cell(&from)));
+        out.push_str(&block(&d.instructions));
         if !d.instructions.ends_with('\n') {
             out.push('\n');
         }
     }
     out
+}
+
+/// One line of repository-controlled text, safe to print: every control
+/// character escaped (a role file must not move the cursor, clear the
+/// screen or forge a line of the table).
+fn cell(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let escaped: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            escaped
+        })
+        .collect()
+}
+
+/// Multi-line text (instructions), safe to print: newlines and tabs kept,
+/// other control characters escaped.
+fn block(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let escaped: Vec<char> = if c.is_control() && c != '\n' && c != '\t' {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            escaped
+        })
+        .collect()
 }
 
 fn pairs(m: &std::collections::HashMap<String, String>) -> String {
@@ -409,6 +443,32 @@ mod tests {
              manages:      descendants\n\
              instructions (coder.md):\n\
              Fix {issue}.\n"
+        );
+    }
+
+    #[test]
+    fn repository_text_is_escaped() {
+        let mut r = info("x\x1b[2Jy", RoleSource::RoleProject);
+        r.error = "bad\nfake row".into();
+        r.spec.as_mut().unwrap().has_instructions = true;
+        let l = RoleList {
+            roles: vec![r.clone()],
+            ..Default::default()
+        };
+        let out = render_list(&l, false);
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(out.contains("x\\u{1b}[2Jy"), "{out:?}");
+        assert!(out.contains("error: bad\\nfake row"), "{out:?}");
+        let d = RoleDetail {
+            role: Some(r),
+            instructions: "line 1\n\tline 2 \x07\x1b]0;t\x07".into(),
+            ..Default::default()
+        };
+        let out = render_detail(&d);
+        assert!(!out.contains('\x1b') && !out.contains('\x07'), "{out:?}");
+        assert!(
+            out.ends_with("line 1\n\tline 2 \\u{7}\\u{1b}]0;t\\u{7}\n"),
+            "{out:?}"
         );
     }
 

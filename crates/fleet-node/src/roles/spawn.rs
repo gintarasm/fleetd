@@ -71,21 +71,26 @@ pub fn check_given_vars(
     Ok(())
 }
 
-/// The agent's name from `pattern`: the vars substituted, then `{n}` the
-/// smallest number from 1 that `taken` says is free. Without `{n}` the
-/// name is as substituted.
+/// The agent's name from `pattern`: the vars substituted, and each `{n}`
+/// of the pattern itself (never one inside a var's value) the smallest
+/// number from 1 that `taken` says is free. Without `{n}` the name is as
+/// substituted.
 pub fn expand_name(
     pattern: &str,
     vars: &BTreeMap<String, String>,
     taken: impl Fn(&str) -> bool,
 ) -> String {
-    let base = substitute(pattern, vars);
     let placeholder = format!("{{{NAME_VAR}}}");
-    if !base.contains(&placeholder) {
-        return base;
+    // Substituted piece by piece, so a value's `{n}` stays literal.
+    let pieces: Vec<String> = pattern
+        .split(placeholder.as_str())
+        .map(|p| substitute(p, vars))
+        .collect();
+    if pieces.len() == 1 {
+        return pieces.into_iter().next().unwrap_or_default();
     }
     (1u64..)
-        .map(|n| base.replace(&placeholder, &n.to_string()))
+        .map(|n| pieces.join(&n.to_string()))
         .find(|name| !taken(name))
         .expect("a free number")
 }

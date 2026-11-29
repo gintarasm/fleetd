@@ -10,7 +10,13 @@ pub trait RoleFs {
     /// The bytes of the regular file at `path`, at most `cap + 1` of them
     /// (so the caller can tell a file over the cap). Not a regular file
     /// (a folder, a FIFO, a device) is an error, never a wait.
-    fn read(&self, path: &Path, cap: u64) -> io::Result<Vec<u8>>;
+    ///
+    /// With `confine`, the file must be inside that folder: a symlink as
+    /// the last component is refused, and the file actually opened (after
+    /// any symlinked folder on the way) must be under `confine`'s real
+    /// path. A repository's role cannot read `~/.aws/credentials` through
+    /// a link.
+    fn read(&self, path: &Path, cap: u64, confine: Option<&Path>) -> io::Result<Vec<u8>>;
     /// The entry names in the folder `dir`, at most `cap + 1` of them;
     /// `NotFound` when it does not exist.
     fn list(&self, dir: &Path, cap: usize) -> io::Result<Vec<String>>;
@@ -26,18 +32,39 @@ pub trait RoleFs {
 pub struct RealFs;
 
 impl RoleFs for RealFs {
-    fn read(&self, path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    fn read(&self, path: &Path, cap: u64, confine: Option<&Path>) -> io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         // Non-blocking: opening a FIFO for reading would wait for a writer.
+        let mut flags = libc::O_NONBLOCK;
+        if confine.is_some() {
+            flags |= libc::O_NOFOLLOW;
+        }
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)?;
+            .custom_flags(flags)
+            .open(path)
+            .map_err(|e| {
+                // O_NOFOLLOW on a symlink: ELOOP (EMLINK on some BSDs).
+                if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::EMLINK)) {
+                    escapes("a symlink")
+                } else {
+                    e
+                }
+            })?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a regular file",
             ));
+        }
+        if let Some(root) = confine {
+            // The path of the file opened, not of the name asked for: no
+            // race with a folder swapped for a link after a check.
+            let opened = fd_path(&file)?;
+            let root = std::fs::canonicalize(root)?;
+            if !opened.starts_with(&root) {
+                return Err(escapes("outside its folder (through a symlink)"));
+            }
         }
         let mut out = Vec::new();
         file.take(cap + 1).read_to_end(&mut out)?;
@@ -62,6 +89,32 @@ impl RoleFs for RealFs {
     fn is_file(&self, path: &Path) -> bool {
         std::fs::metadata(path).is_ok_and(|m| m.is_file())
     }
+}
+
+fn escapes(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, format!("refused: {what}"))
+}
+
+/// The real path of an open file.
+#[cfg(target_os = "macos")]
+fn fd_path(file: &std::fs::File) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most MAXPATHLEN (= PATH_MAX) bytes.
+    let r = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if r == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+}
+
+/// The real path of an open file.
+#[cfg(not(target_os = "macos"))]
+fn fd_path(file: &std::fs::File) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 /// An in-memory filesystem for tests: files with their bytes, and the
@@ -102,7 +155,10 @@ impl FakeFs {
 }
 
 impl RoleFs for FakeFs {
-    fn read(&self, path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    fn read(&self, path: &Path, cap: u64, confine: Option<&Path>) -> io::Result<Vec<u8>> {
+        if confine.is_some_and(|root| !path.starts_with(root)) {
+            return Err(escapes("outside its folder"));
+        }
         match self.files.get(path) {
             Some(b) => Ok(b[..b.len().min(cap as usize + 1)].to_vec()),
             None if self.dirs.contains(path) => Err(io::Error::new(
@@ -114,6 +170,12 @@ impl RoleFs for FakeFs {
     }
 
     fn list(&self, dir: &Path, cap: usize) -> io::Result<Vec<String>> {
+        if self.files.contains_key(dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "not a directory",
+            ));
+        }
         if !self.dirs.contains(dir) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }

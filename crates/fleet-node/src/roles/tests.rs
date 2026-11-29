@@ -1177,12 +1177,269 @@ fn real_fs_reads_files_not_fifos() {
     let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     // Returns at once with an error instead of waiting for a writer.
-    assert!(RealFs.read(&fifo, 10).is_err());
+    assert!(RealFs.read(&fifo, 10, None).is_err());
     std::fs::write(dir.path().join("a"), "abcdef").unwrap();
-    assert_eq!(RealFs.read(&dir.path().join("a"), 3).unwrap(), b"abcd");
-    assert!(RealFs.read(dir.path(), 3).is_err());
+    assert_eq!(
+        RealFs.read(&dir.path().join("a"), 3, None).unwrap(),
+        b"abcd"
+    );
+    assert!(RealFs.read(dir.path(), 3, None).is_err());
     let names = RealFs.list(dir.path(), 10).unwrap();
     assert_eq!(names.len(), 2);
     assert!(RealFs.exists(&fifo) && !RealFs.is_file(&fifo));
     assert!(RealFs.is_file(&dir.path().join("a")));
+}
+
+// Review fixes.
+
+#[test]
+fn real_fs_confines_reads_to_the_folder() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let secret = base.join("secret");
+    std::fs::write(&secret, "AWS_KEY").unwrap();
+    std::fs::create_dir_all(base.join("outside")).unwrap();
+    std::fs::write(base.join("outside/x.md"), "AWS_KEY").unwrap();
+    let roles = base.join("roles");
+    std::fs::create_dir(&roles).unwrap();
+    std::fs::write(roles.join("ok.md"), "fine").unwrap();
+    symlink(&secret, roles.join("s.md")).unwrap();
+    symlink(base.join("outside"), roles.join("sub")).unwrap();
+    let read = |p: &Path| RealFs.read(p, 100, Some(&roles));
+    assert_eq!(read(&roles.join("ok.md")).unwrap(), b"fine");
+    let e = read(&roles.join("s.md")).unwrap_err();
+    assert_eq!(e.to_string(), "refused: a symlink");
+    // A symlinked folder on the way: the file opened is outside.
+    let e = read(&roles.join("sub/x.md")).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "refused: outside its folder (through a symlink)"
+    );
+    // Unconfined (config.toml), links are followed.
+    assert_eq!(
+        RealFs.read(&roles.join("s.md"), 100, None).unwrap(),
+        b"AWS_KEY"
+    );
+    // A root given through a symlinked path still matches its real path.
+    symlink(&roles, base.join("roles-link")).unwrap();
+    let via = base.join("roles-link");
+    assert_eq!(
+        RealFs.read(&via.join("ok.md"), 100, Some(&via)).unwrap(),
+        b"fine"
+    );
+}
+
+#[test]
+fn project_roles_cannot_read_files_outside_through_links() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let state = base.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(base.join("credentials"), "AWS_KEY").unwrap();
+    std::fs::write(
+        base.join("elsewhere.toml"),
+        "program = [\"sh\"]\ninstructions_text = \"x\"\n",
+    )
+    .unwrap();
+    let repo = base.join("repo");
+    let dir = repo.join(".fleet/roles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    std::fs::write(
+        dir.join("a.toml"),
+        "program = [\"sh\"]\ninstructions = \"s.md\"\n",
+    )
+    .unwrap();
+    symlink(base.join("credentials"), dir.join("s.md")).unwrap();
+    symlink(base.join("elsewhere.toml"), dir.join("b.toml")).unwrap();
+    let dirs: [PathBuf; 0] = [];
+    let ctx = Context {
+        state_dir: &state,
+        lookup_dir: Some(&repo),
+        program_dirs: &dirs,
+    };
+    let l = list(&RealFs, &ctx);
+    let a = l.resolve("a").unwrap();
+    assert_eq!(a.instructions, None);
+    assert_eq!(
+        a.error.as_deref(),
+        Some("instructions file \"s.md\": refused: a symlink")
+    );
+    let b = l.resolve("b").unwrap();
+    assert_eq!(
+        b.error.as_deref(),
+        Some("cannot read the role file: refused: a symlink")
+    );
+    assert!(!format!("{l:?}").contains("AWS_KEY"));
+    // `.fleet/roles` itself linked out of the checkout.
+    std::fs::remove_dir_all(repo.join(".fleet")).unwrap();
+    let outside = base.join("outside-roles");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("c.toml"), "program = [\"sh\"]\n").unwrap();
+    std::fs::create_dir(repo.join(".fleet")).unwrap();
+    symlink(&outside, repo.join(".fleet/roles")).unwrap();
+    let l = list(&RealFs, &ctx);
+    assert_eq!(
+        l.resolve("c").unwrap().error.as_deref(),
+        Some("cannot read the role file: refused: outside its folder (through a symlink)")
+    );
+}
+
+#[test]
+fn an_unreadable_user_folder_reads_no_project_roles() {
+    // The user folder is a file: unknown user roles.
+    let fs = repo(FakeFs::new()).file(format!("{STATE}/roles"), "oops");
+    let fs = project_file(fs, "overseer", OK);
+    let l = list(&fs, &ctx(Some(Path::new(REPO)), &[]));
+    assert!(l.roles.is_empty(), "{:?}", l.roles);
+    assert_eq!(
+        l.errors,
+        [
+            format!("{STATE}/roles: not a directory"),
+            "project roles not read: the user roles folder could not be read".to_owned(),
+        ]
+    );
+    assert!(l.resolve("overseer").is_none());
+    // Too many entries: likewise.
+    let mut fs = repo(FakeFs::new());
+    for i in 0..=MAX_DIR_ENTRIES {
+        fs = user_file(fs, &format!("r{i}"), OK);
+    }
+    let fs = project_file(fs, "overseer", OK);
+    let l = list(&fs, &ctx(Some(Path::new(REPO)), &[]));
+    assert!(l.resolve("overseer").is_none());
+    assert_eq!(l.errors.len(), 2);
+    // A missing user folder is just empty.
+    let fs = project_file(repo(FakeFs::new()), "overseer", OK);
+    let l = list(&fs, &ctx(Some(Path::new(REPO)), &[]));
+    assert_eq!(l.resolve("overseer").unwrap().source, Source::Project);
+}
+
+#[test]
+fn a_broken_role_manages_nothing() {
+    let r = load(
+        "overseer",
+        "program = [\"claude\"]\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\nx = 1\n",
+        false,
+    );
+    assert_eq!(r.error.as_deref(), Some("unknown key \"x\""));
+    assert_eq!(r.spec.manages, Manages::Descendants);
+    assert_eq!(
+        r.to_proto().spec.unwrap().manages,
+        fleet_proto::RoleManages::Descendants as i32
+    );
+    let r = project_error_of("program = [\"c\"]\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n");
+    assert_eq!(r, "project roles cannot set manages = \"fleet\"");
+    let r = load(
+        "p",
+        "program = [\"c\"]\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n",
+        true,
+    );
+    assert_eq!(r.spec.manages, Manages::Descendants);
+}
+
+#[test]
+fn n_in_a_var_value_stays_literal() {
+    let v = vars(&[("t", "{n}")]);
+    assert_eq!(
+        expand_name("job-{t}-{n}", &v, |n| n == "job-{n}-1"),
+        "job-{n}-2"
+    );
+    assert_eq!(expand_name("job-{t}", &v, |_| true), "job-{n}");
+    assert_eq!(expand_name("{n}-{n}", &vars(&[]), |n| n == "1-1"), "2-2");
+}
+
+#[test]
+fn save_never_overwrites_an_existing_md_when_creating() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = dir.path().join("roles");
+    std::fs::create_dir(&roles).unwrap();
+    // `lead.toml` uses `coder.md` as its instructions.
+    std::fs::write(roles.join("coder.md"), "lead's text").unwrap();
+    assert_eq!(
+        save_user_role(dir.path(), &spec("coder"), "new", false),
+        Err("coder.md exists (another role's instructions?); not overwritten".into())
+    );
+    assert_eq!(
+        std::fs::read_to_string(roles.join("coder.md")).unwrap(),
+        "lead's text"
+    );
+    assert!(!roles.join("coder.toml").exists());
+    assert_eq!(
+        std::fs::read_dir(&roles).unwrap().count(),
+        1,
+        "temp files left"
+    );
+}
+
+#[test]
+fn a_failed_replace_keeps_the_old_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = dir.path().join("roles");
+    save_user_role(dir.path(), &spec("r"), "old", false).unwrap();
+    // A `.toml` that cannot be renamed over (a non-empty folder).
+    std::fs::remove_file(roles.join("r.toml")).unwrap();
+    std::fs::create_dir(roles.join("r.toml")).unwrap();
+    std::fs::write(roles.join("r.toml/x"), "").unwrap();
+    assert!(save_user_role(dir.path(), &spec("r"), "new", true).is_err());
+    assert_eq!(std::fs::read_to_string(roles.join("r.md")).unwrap(), "old");
+    let mut names: Vec<String> = std::fs::read_dir(&roles)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["r.md", "r.toml"], "temp or backup files left");
+}
+
+#[test]
+fn replace_refuses_symlinks() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let roles = dir.path().join("roles");
+    std::fs::create_dir(&roles).unwrap();
+    std::fs::write(dir.path().join("target.toml"), "program = [\"x\"]\n").unwrap();
+    symlink(dir.path().join("target.toml"), roles.join("r.toml")).unwrap();
+    assert_eq!(
+        save_user_role(dir.path(), &spec("r"), "", true),
+        Err("r.toml is a symlink; not replaced".into())
+    );
+    std::fs::remove_file(roles.join("r.toml")).unwrap();
+    symlink(dir.path().join("target.toml"), roles.join("r.md")).unwrap();
+    assert_eq!(
+        save_user_role(dir.path(), &spec("r"), "text", true),
+        Err("r.md is a symlink; not replaced".into())
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("target.toml")).unwrap(),
+        "program = [\"x\"]\n"
+    );
+}
+
+#[test]
+fn concurrent_creates_have_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut s = spec("race");
+                s.description = format!("writer {i}");
+                save_user_role(&path, &s, &format!("text {i}"), false)
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    // The winner's two files belong together.
+    let toml = std::fs::read_to_string(path.join("roles/race.toml")).unwrap();
+    let md = std::fs::read_to_string(path.join("roles/race.md")).unwrap();
+    let i = md.strip_prefix("text ").unwrap();
+    assert!(toml.contains(&format!("writer {i}")), "{toml} / {md}");
 }

@@ -214,7 +214,11 @@ pub(super) fn parse_role(
             p.fail("manages = \"fleet\" needs a user role with spawnable_by = [\"user\"]".into());
         }
     }
-    // A role that failed to load manages nothing, whatever it says.
+    // A role that failed to load manages nothing, whatever it says, even
+    // in what the listing shows of it.
+    if p.error.is_some() {
+        p.spec.manages = Manages::Descendants;
+    }
     p
 }
 
