@@ -2,7 +2,7 @@
 
 **Status:** accepted · 2026-11-29 (issue #208, Projects workstream A)
 
-**Amends:** [0092](0092-workflow-host.md)'s action results. Part of [the projects spec](../superpowers/specs/2026-11-29-projects-design.md) §1.
+**Amends:** [0092](0092-workflow-host-and-run-action.md)'s action results. Part of [the projects spec](../superpowers/specs/2026-11-29-projects-design.md) §1.
 
 ## Context
 
