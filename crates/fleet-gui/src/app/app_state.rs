@@ -33,9 +33,10 @@ use crate::core::new_children::NewChildren;
 use crate::core::pane::{PaneModel, PaneState};
 use crate::core::pane_sync::{Action, PaneSnap, PaneSync, changes_layout};
 use crate::core::peek::PEEK_PANE;
-use crate::core::presets::{Preset, detect_presets, usable};
 use crate::core::question::open_question;
+use crate::core::roles::{Preset, Roles, detect_presets, usable};
 use crate::core::row_preview::only_activity_changed;
+use crate::core::session::RolesReply;
 use crate::core::session::{AgentRow, ConnState, PaneId, Session, UiEvent, restart_failure_text};
 use crate::core::settings::{Change, save_changes};
 use crate::core::shortcuts::ClosedPanes;
@@ -71,6 +72,18 @@ pub type SearchJob = Box<dyn FnOnce() -> Result<fleet_proto::SearchHits, String>
 /// [`SessionApi::list_actions`]).
 pub type ActionsJob = Box<dyn FnOnce() -> Result<crate::core::worktree::Actions, String> + Send>;
 
+/// A blocking job listing the daemon's roles (see
+/// [`SessionApi::list_roles`]).
+pub type RolesJob = Box<dyn FnOnce() -> Result<RolesReply, String> + Send>;
+
+/// A blocking job reading the role an agent was spawned with (see
+/// [`SessionApi::agent_role`]).
+pub type AgentRoleJob =
+    Box<dyn FnOnce() -> Result<Option<fleet_proto::RoleSnapshot>, String> + Send>;
+
+/// A blocking job writing a user role (see [`SessionApi::save_role`]).
+pub type SaveRoleJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 /// A blocking job running one workflow action (see
 /// [`SessionApi::run_action`]).
 pub type ActionJob = Box<dyn FnOnce() -> Result<fleet_proto::ActionResult, String> + Send>;
@@ -88,6 +101,29 @@ pub trait SessionApi: InputSink {
         0
     }
     fn spawn(&self, req: SpawnRequest, cols: u16, rows: u16, pane: PaneId) -> Result<(), String>;
+    /// Spawns a role attached to `pane` (ADR 0135).
+    fn spawn_role(
+        &self,
+        _req: fleet_proto::SpawnRole,
+        _cols: u16,
+        _rows: u16,
+        _pane: PaneId,
+    ) -> Result<(), String> {
+        Err("not connected to a fleetd".into())
+    }
+    /// A job listing the daemon's roles from `from_dir` (ADR 0135); it
+    /// blocks.
+    fn list_roles(&self, _from_dir: String) -> RolesJob {
+        Box::new(|| Err("not connected to a fleetd".into()))
+    }
+    /// A job reading an agent's role snapshot; it blocks.
+    fn agent_role(&self, _agent_id: u64) -> AgentRoleJob {
+        Box::new(|| Ok(None))
+    }
+    /// A job writing a user role; it blocks.
+    fn save_role(&self, _req: fleet_proto::SaveRole) -> SaveRoleJob {
+        Box::new(|| Err("not connected to a fleetd".into()))
+    }
     fn kill(&self, agent_id: u64);
     /// Restarts an exited agent, unattached (panes follow `AgentRemoved`).
     fn restart(&self, agent_id: u64);
@@ -198,6 +234,28 @@ impl SessionApi for Session {
 
     fn spawn(&self, req: SpawnRequest, cols: u16, rows: u16, pane: PaneId) -> Result<(), String> {
         Session::spawn(self, req, cols, rows, pane)
+    }
+
+    fn spawn_role(
+        &self,
+        req: fleet_proto::SpawnRole,
+        cols: u16,
+        rows: u16,
+        pane: PaneId,
+    ) -> Result<(), String> {
+        Session::spawn_role(self, req, cols, rows, pane)
+    }
+
+    fn list_roles(&self, from_dir: String) -> RolesJob {
+        Box::new(Session::list_roles(self, from_dir))
+    }
+
+    fn agent_role(&self, agent_id: u64) -> AgentRoleJob {
+        Box::new(Session::agent_role(self, agent_id))
+    }
+
+    fn save_role(&self, req: fleet_proto::SaveRole) -> SaveRoleJob {
+        Box::new(Session::save_role(self, req))
     }
 
     fn kill(&self, agent_id: u64) {
@@ -452,6 +510,8 @@ pub struct AppState {
     /// A neutral message (a successful restart), shown when there is no
     /// error; dismissed the same way.
     pub(super) notice: Option<String>,
+    /// The notice offers "Show in Settings" (a role was saved, ADR 0135).
+    pub(super) notice_shows_roles: bool,
     /// Agents that exited while the window watched (#44), each with a
     /// Restart; they go on their own after a while.
     pub(super) exit_toasts: ExitToasts,
@@ -469,6 +529,14 @@ pub struct AppState {
     /// The presets found on `PATH` for this target, once asked for
     /// (`[gui] presets` unset; ADR 0084).
     detected_presets: Option<(Target, Vec<Preset>)>,
+    /// The daemon's roles as last listed for this session (ADR 0135):
+    /// fetched when the sheet, the split chooser, the palette or Settings
+    /// opens, never at launch.
+    roles: Option<Roles>,
+    /// Bumped when [`AppState::roles`] changes: views showing roles follow.
+    roles_generation: u64,
+    /// The latest roles request; an older reply is dropped.
+    roles_asked: u64,
     /// When the control connection retries, while it is down.
     reconnect_at: Option<Instant>,
     /// A newer fleetd binary is on disk (see [`AppState::refresh_update_available`]).
@@ -535,11 +603,15 @@ impl AppState {
             error_is_connection: false,
             config_error: None,
             notice: None,
+            notice_shows_roles: false,
             exit_toasts: ExitToasts::default(),
             exit_expiry: None,
             celebrating: None,
             pane_sync: PaneSync::default(),
             detected_presets: None,
+            roles: None,
+            roles_generation: 0,
+            roles_asked: 0,
             reconnect_at: None,
             update_available: false,
             updating: false,
@@ -606,6 +678,10 @@ impl AppState {
         self.panes.clear();
         self.diff_panes.clear();
         self.actions = Actions::Unknown;
+        // Roles are the daemon's (ADR 0135): the new target lists its own.
+        if self.roles.take().is_some() {
+            self.roles_generation += 1;
+        }
         // The old session closed the peek's connection with the rest.
         self.peek = None;
         self.graph_panel = None;
@@ -1020,6 +1096,7 @@ impl AppState {
                     self.show_error(restart_failure_text(&reason), cx);
                     chrome = true;
                 }
+                UiEvent::Notice(text) => self.show_notice(text, cx),
                 UiEvent::Error(e) => {
                     eprintln!("fleet-gui: {e}");
                     // A spawn on its way may be what failed: stop saying
@@ -1291,6 +1368,9 @@ impl AppState {
                 cwd: row.map(|r| tilde(&r.info.cwd, &self.home)),
                 git: row.and_then(|r| git::header_text(&r.info)),
                 name: row.and_then(|r| name_of(&r.info)).map(str::to_owned),
+                role: row
+                    .and_then(|r| crate::core::roles::role_of(&r.info))
+                    .map(str::to_owned),
                 link_dir: row
                     .filter(|_| self.target == Target::Local)
                     .map(|r| r.info.cwd.clone()),
@@ -1820,7 +1900,15 @@ impl AppState {
     /// Shows `text` in the neutral toast, until dismissed.
     pub fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
         self.notice = Some(text);
+        self.notice_shows_roles = false;
         cx.notify();
+    }
+
+    /// [`AppState::show_notice`] with a "Show in Settings" that opens
+    /// Settings › Roles (a role was saved).
+    pub fn show_roles_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.show_notice(text, cx);
+        self.notice_shows_roles = true;
     }
 
     /// Types `data` into an agent (Send to Agents…, ADR 0083).
@@ -2030,10 +2118,11 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    /// The command presets (ADR 0084): `[gui] presets`, else the agents
-    /// found on `PATH`, looked for once per target on first use (a few
-    /// `stat`s, never per frame).
-    pub fn presets(&mut self) -> Vec<Preset> {
+    /// The GUI's own command presets (ADR 0084): `[gui] presets`, else
+    /// the agents found on `PATH`, looked for once per target on first use
+    /// (a few `stat`s, never per frame). Only the fallback for a daemon
+    /// from before roles (ADR 0135).
+    fn local_presets(&mut self) -> Vec<Preset> {
         if let Some(presets) = &self.config.presets {
             return usable(presets);
         }
@@ -2048,9 +2137,101 @@ impl AppState {
         }
     }
 
-    /// The presets come from `PATH` (no `[gui] presets`).
-    pub fn presets_detected(&self) -> bool {
-        self.config.presets.is_none()
+    /// The roles as last listed (empty until the first list arrives).
+    pub fn roles(&self) -> &Roles {
+        static NONE: std::sync::OnceLock<Roles> = std::sync::OnceLock::new();
+        self.roles
+            .as_ref()
+            .unwrap_or_else(|| NONE.get_or_init(Roles::default))
+    }
+
+    /// The roles were listed for this session.
+    pub fn roles_listed(&self) -> bool {
+        self.roles.is_some()
+    }
+
+    /// Bumped each time the roles change.
+    pub fn roles_generation(&self) -> u64 {
+        self.roles_generation
+    }
+
+    /// Lists the roles again, from `from_dir` (where project roles are
+    /// looked up; `""` for none). Cheap, so every opening of a view that
+    /// shows roles asks (a hand edit shows at the next open); never at
+    /// launch. A daemon from before roles gives the GUI's own presets.
+    pub fn fetch_roles(&mut self, from_dir: &str, cx: &mut Context<Self>) {
+        let job = self.session.list_roles(self.expand(from_dir));
+        let epoch = self.session_epoch;
+        self.roles_asked += 1;
+        let asked = self.roles_asked;
+        cx.spawn(async move |this, cx| {
+            let listed = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.session_epoch != epoch || s.roles_asked != asked {
+                    return;
+                }
+                let roles = match listed {
+                    Ok(RolesReply::Listed(list)) => Roles::from_list(list),
+                    Ok(RolesReply::Unsupported) => Roles::fallback(&s.local_presets()),
+                    Err(e) => {
+                        eprintln!("fleet-gui: cannot list roles: {e}");
+                        return;
+                    }
+                };
+                s.set_roles(roles, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Sets the roles as listed.
+    pub fn set_roles(&mut self, roles: Roles, cx: &mut Context<Self>) {
+        if self.roles.as_ref() != Some(&roles) {
+            self.roles = Some(roles);
+            self.roles_generation += 1;
+            cx.notify();
+        }
+    }
+
+    /// Spawns a role into the focused pane at its size (ADR 0135), as
+    /// [`AppState::spawn`].
+    pub fn spawn_role(
+        &mut self,
+        req: fleet_proto::SpawnRole,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let pane = self.tabs.focused();
+        self.terminal_in(pane, cx);
+        let (cols, rows) = self
+            .panes
+            .get(&pane)
+            .and_then(|v| v.read(cx).grid())
+            .unwrap_or((80, 24));
+        let req = fleet_proto::SpawnRole {
+            cwd: self.expand(&req.cwd),
+            from_dir: self.expand(&req.from_dir),
+            ..req
+        };
+        let recent = if req.cwd.is_empty() {
+            req.from_dir.clone()
+        } else {
+            req.cwd.clone()
+        };
+        self.session.spawn_role(req, cols, rows, pane)?;
+        self.pane_sync.spawn_started(pane, recent);
+        self.refresh_chrome(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// A job reading `agent_id`'s role snapshot (Duplicate, Save as role).
+    pub fn agent_role_job(&self, agent_id: u64) -> AgentRoleJob {
+        self.session.agent_role(agent_id)
+    }
+
+    /// A job writing a user role (Save as role).
+    pub fn save_role_job(&self, req: fleet_proto::SaveRole) -> SaveRoleJob {
+        self.session.save_role(req)
     }
 
     pub fn config(&self) -> &GuiConfig {
@@ -2223,6 +2404,7 @@ impl AppState {
     pub(super) fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         self.notice = None;
+        self.notice_shows_roles = false;
         self.error_is_connection = false;
         cx.notify();
     }

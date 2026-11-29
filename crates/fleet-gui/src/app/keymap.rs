@@ -40,6 +40,8 @@ actions!(
         RenamePane,
         EditLabelsPane,
         DuplicatePane,
+        // Save as Role… on the focused pane's agent (ADR 0135).
+        SaveAsRole,
         RemovePane,
         SelectAll,
         Cut,

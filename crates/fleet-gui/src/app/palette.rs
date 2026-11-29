@@ -14,8 +14,8 @@ use super::keymap::{
     FocusPane3, FocusPane4, FocusRight, FocusUp, InstallSkill, KillPane, KillSelected, NewAgent,
     NewTab, NewTerminal, NextAgent, NextNeedsYou, NextTab, OpenOutput, OpenSettings, Paste,
     PrevTab, PreviousAgent, Quit, RemoveExited, RemovePane, RemoveSelected, RenamePane,
-    ReopenClosedPane, RestartPane, RestartSelected, SaveOutput, ScrollPageDown, ScrollPageUp,
-    ScrollToBottom, ScrollToTop, SearchAllAgents, SelectAll, SelectTab, SendToAgents,
+    ReopenClosedPane, RestartPane, RestartSelected, SaveAsRole, SaveOutput, ScrollPageDown,
+    ScrollPageUp, ScrollToBottom, ScrollToTop, SearchAllAgents, SelectAll, SelectTab, SendToAgents,
     ShowShortcuts, SplitDown, SplitRight, SwitchFleetd, ToggleGraph, ToggleMaximize, ZoomIn,
     ZoomOut, ZoomReset,
 };
@@ -64,6 +64,7 @@ pub fn command_action(c: Command) -> Box<dyn Action> {
         Command::RenamePane => Box::new(RenamePane),
         Command::EditLabelsPane => Box::new(EditLabelsPane),
         Command::DuplicatePane => Box::new(DuplicatePane),
+        Command::SaveAsRole => Box::new(SaveAsRole),
         Command::RemovePane => Box::new(RemovePane),
         Command::Find => Box::new(Find),
         Command::SearchAllAgents => Box::new(SearchAllAgents),

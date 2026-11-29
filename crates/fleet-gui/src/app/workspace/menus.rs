@@ -72,6 +72,7 @@ impl Workspace {
             RowMenuItem::Rename => self.open_rename(agent_id, window, cx),
             RowMenuItem::EditLabels => self.open_labels(agent_id, window, cx),
             RowMenuItem::Duplicate => self.duplicate_agent(agent_id, window, cx),
+            RowMenuItem::SaveAsRole => self.save_as_role(agent_id, window, cx),
             RowMenuItem::SaveOutput => output::save_output(self.app.clone(), agent_id, cx),
             RowMenuItem::OpenOutput => output::open_output(self.app.clone(), agent_id, cx),
             RowMenuItem::SendTo | RowMenuItem::SendToSelected => {
@@ -181,6 +182,12 @@ impl Workspace {
             PaneMenuItem::Duplicate => PaneEvent::Duplicate,
             PaneMenuItem::Kill => PaneEvent::Kill,
             PaneMenuItem::Close => PaneEvent::Close,
+            PaneMenuItem::SaveAsRole => {
+                if let Some(agent) = self.app.read(cx).layout().agent(pane) {
+                    self.save_as_role(agent, window, cx);
+                }
+                return;
+            }
             PaneMenuItem::ShowChanges | PaneMenuItem::ArchiveWorktree => {
                 if let Some(agent) = self.app.read(cx).layout().agent(pane) {
                     if item == PaneMenuItem::ShowChanges {

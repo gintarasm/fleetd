@@ -212,6 +212,10 @@ pub fn query_matches(query: &str, row: &AgentRow, name: &str, home: &Path) -> bo
     ];
     hay.extend(git::search_terms(&row.info));
     hay.extend(row.info.labels.iter().map(|(k, v)| format!("{k}={v}")));
+    // `role:<name>` finds the agents of a role (ADR 0135).
+    if let Some(role) = super::roles::role_of(&row.info) {
+        hay.push(format!("role:{role}"));
+    }
     let hay: Vec<String> = hay.iter().map(|h| h.to_lowercase()).collect();
     let id = row.info.id.to_string();
     words
@@ -443,6 +447,23 @@ mod tests {
         assert!(m("bell reviewer"));
         assert!(!m("bell coder"));
         assert!(!m("zzz"));
+    }
+
+    #[test]
+    fn role_filter_matches_the_agents_role() {
+        let home = Path::new("/Users/me");
+        let r = labelled(
+            row(7, "/w", None, AgentState::Running, 1),
+            "fleet.role",
+            "coder",
+        );
+        assert!(query_matches("role:coder", &r, "x", home));
+        assert!(query_matches("role:cod", &r, "x", home));
+        assert!(!query_matches("role:overseer", &r, "x", home));
+        let plain = labelled(row(8, "/w", None, AgentState::Running, 1), "role", "coder");
+        // A plain `role` label is a user label: `role=coder`, not `role:`.
+        assert!(!query_matches("role:coder", &plain, "x", home));
+        assert!(query_matches("role=coder", &plain, "x", home));
     }
 
     #[test]

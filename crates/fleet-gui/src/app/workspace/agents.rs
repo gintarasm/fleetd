@@ -14,28 +14,50 @@ use crate::core::broadcast::target_name;
 use crate::core::bulk::{BulkAction, BulkTargets};
 use crate::core::kill::{KillFlow, kill_flow};
 use crate::core::palette::remove_exited_prompt;
-use crate::core::presets::Prefill;
+use crate::core::roles::{Prefill, role_of};
 use crate::core::session::PaneId;
 
 impl Workspace {
     /// Duplicate Agent (row and pane menus, palette): the New agent sheet
     /// with `agent_id`'s command, folder and labels, and a new name. Works
-    /// while it runs.
+    /// while it runs. An agent with a role opens the sheet with that role
+    /// selected and its snapshot's vars and prompt (ADR 0135); the
+    /// current definition is used at spawn.
     pub fn duplicate_agent(&mut self, agent_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_modal() {
             return;
         }
-        let Some(prefill) = self
+        let Some(info) = self
             .app
             .read(cx)
             .agents
             .iter()
             .find(|r| r.info.id == agent_id)
-            .map(|r| Prefill::duplicate(&r.info))
+            .map(|r| r.info.clone())
         else {
             return;
         };
-        self.open_new_agent_with(prefill, window, cx);
+        if role_of(&info).is_none() {
+            self.open_new_agent_with(Prefill::duplicate(&info), window, cx);
+            return;
+        }
+        let job = self.app.read(cx).agent_role_job(agent_id);
+        let epoch = self.epoch;
+        cx.spawn_in(window, async move |this, cx| {
+            let snap = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.epoch != epoch || this.has_modal() {
+                    return;
+                }
+                let prefill = match snap {
+                    Ok(Some(snap)) => Prefill::duplicate_role(&info, &snap),
+                    // No snapshot to read: today's command prefill.
+                    Ok(None) | Err(_) => Prefill::duplicate(&info),
+                };
+                this.open_new_agent_with(prefill, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Duplicate Agent… (palette): the focused pane's agent.

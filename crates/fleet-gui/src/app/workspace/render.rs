@@ -287,6 +287,7 @@ impl Render for Workspace {
         let pending = &app.pending_spawns;
         let error = app.error.clone();
         let notice = app.notice.clone();
+        let notice_shows_roles = app.notice_shows_roles;
         let update = app.update_button();
         // Rows that went away leave the selection.
         self.row_selection
@@ -426,7 +427,31 @@ impl Render for Workspace {
                 .type_style(text::CALLOUT)
                 .occlude()
                 .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(space::SM))
                 .child(SharedString::from(format!("{e}   ✕")))
+                .children((!is_error && notice_shows_roles).then(|| {
+                    // A role was saved (ADR 0135): its list.
+                    div()
+                        .id("toast-show-settings")
+                        .debug_selector(|| "toast-show-settings".to_owned())
+                        .flex_none()
+                        .px(px(space::SM))
+                        .rounded(px(radius::SM))
+                        .bg(theme.accent_tint)
+                        .text_color(theme.accent)
+                        .child("Show in Settings")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.app.update(cx, |a, cx| a.dismiss_error(cx));
+                            crate::app::settings_window::open_settings_at(
+                                crate::core::settings::Section::Roles,
+                                cx,
+                            );
+                        }))
+                }))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.app.update(cx, |a, cx| a.dismiss_error(cx));
                 }));
@@ -590,6 +615,28 @@ impl Render for Workspace {
             )
             .with_priority(2)
         });
+        let save_role = self.save_role_sheet().map(|sheet| {
+            deferred(
+                div()
+                    .id("save-role-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .flex()
+                    .items_start()
+                    .justify_center()
+                    .pt(px(chrome::BAR_HEIGHT + space::SM))
+                    .child(sheet_drag_strip("save-role-drag-strip"))
+                    .child(appear(
+                        div().child(sheet.clone()),
+                        "save-role-appear",
+                        -motion::SHEET_OFFSET,
+                        motion::SHEET_MS,
+                        reduce_motion,
+                    )),
+            )
+            .with_priority(2)
+        });
         let answer = self.answer_sheet().map(|sheet| {
             deferred(
                 div()
@@ -696,6 +743,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::rename_pane))
             .on_action(cx.listener(Self::edit_labels_pane))
             .on_action(cx.listener(Self::duplicate_pane))
+            .on_action(cx.listener(Self::save_as_role_pane))
             .on_action(cx.listener(Self::remove_pane))
             .on_action(cx.listener(Self::restart))
             .on_action(cx.listener(Self::remove))
@@ -761,6 +809,7 @@ impl Render for Workspace {
             )
             .children(sheet)
             .children(rename)
+            .children(save_role)
             .children(answer)
             .children(labels)
             .children(

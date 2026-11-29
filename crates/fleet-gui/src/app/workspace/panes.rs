@@ -13,7 +13,7 @@ use crate::core::layout::{Axis, Dir};
 use crate::core::menus::PaneMenuItem;
 use crate::core::question::open_question;
 use crate::core::session::PaneId;
-use crate::core::split_chooser::{choice_rows, off_screen_agents};
+use crate::core::split_chooser::{ChoiceRow, choice_rows, off_screen_agents};
 use crate::core::zoom::Zoom;
 
 impl Workspace {
@@ -81,23 +81,47 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let presets = self.app.update(cx, |a, _| a.presets());
         let app = self.app.read(cx);
         let dir = app.start_dir(origin);
         let agents = off_screen_agents(&app.agents, &app.on_screen(), &app.home);
-        let rows = choice_rows(
-            &app.config.default_command,
-            &dir,
-            &app.home,
-            agents.len(),
-            &presets,
-        );
+        let rows = self.chooser_rows(&dir, agents.len(), cx);
         let chooser = cx.new(|cx| SplitChooserView::new(rows, agents, cx));
         let sub = cx.subscribe_in(&chooser, window, move |this, _, event, window, cx| {
             this.chooser_event(pane, *event, window, cx);
         });
-        self.choosers.insert(pane, (chooser, dir, sub));
+        self.choosers.insert(pane, (chooser, dir.clone(), sub));
         self.follow_choosers(window, cx);
+        // Rows 4 to 9 are the roles: listed again from the chooser's folder
+        // (ADR 0135); the list reaches the chooser through `follow_roles`.
+        self.app.update(cx, |a, cx| a.fetch_roles(&dir, cx));
+    }
+
+    /// A chooser's rows in `dir`: the fixed three, then the first usable
+    /// roles as last listed.
+    fn chooser_rows(&self, dir: &str, off_screen: usize, cx: &App) -> Vec<ChoiceRow> {
+        let app = self.app.read(cx);
+        let roles = app.roles().usable();
+        choice_rows(
+            &app.config.default_command,
+            dir,
+            &app.home,
+            off_screen,
+            &roles,
+        )
+    }
+
+    /// The roles changed: every open chooser's rows follow.
+    pub(super) fn refresh_choosers(&mut self, cx: &mut Context<Self>) {
+        let open: Vec<(Entity<SplitChooserView>, String)> = self
+            .choosers
+            .values()
+            .map(|(c, dir, _)| (c.clone(), dir.clone()))
+            .collect();
+        for (chooser, dir) in open {
+            let off_screen = chooser.read(cx).off_screen();
+            let rows = self.chooser_rows(&dir, off_screen, cx);
+            chooser.update(cx, |c, cx| c.set_rows(rows, cx));
+        }
     }
 
     /// A choice: the chooser goes, and its pane starts what was picked,
@@ -123,7 +147,15 @@ impl Workspace {
                 return;
             }
             ChooserEvent::NewAgent => self.spawn_default_in(dir, window, cx),
-            ChooserEvent::Preset(index) => self.spawn_preset_in(index, dir, cx),
+            ChooserEvent::Role(index) => {
+                self.start_role_in(index, dir, window, cx);
+                // A role with vars opened the sheet: its var field keeps
+                // the caret.
+                if self.sheet().is_some() {
+                    cx.notify();
+                    return;
+                }
+            }
             ChooserEvent::Terminal => {
                 let result = self.app.update(cx, |a, cx| {
                     let req = a.terminal_request(dir);

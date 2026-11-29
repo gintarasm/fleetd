@@ -149,6 +149,12 @@ impl PickerView {
         cx.notify();
     }
 
+    /// Replaces the items, keeping the query.
+    pub fn set_items(&mut self, items: Vec<PickerItem>, cx: &mut Context<Self>) {
+        self.picker.set_items(items);
+        cx.notify();
+    }
+
     /// Each row's heading ([`PickerView::set_listed`]).
     pub fn sections(&self) -> &[Option<String>] {
         &self.sections

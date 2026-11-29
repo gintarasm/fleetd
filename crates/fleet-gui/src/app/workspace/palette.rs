@@ -10,7 +10,7 @@ use crate::app::picker_view::{PickerEvent, PickerView};
 use crate::app::search_all_view::{SearchAllEvent, SearchAllView};
 use crate::core::broadcast::sendable;
 use crate::core::palette::{Entry, PaletteState, palette_items};
-use crate::core::presets::{Prefill, preset_request};
+use crate::core::roles::{ChooserStart, Prefill, RolePrefill, chooser_start};
 use crate::core::spawn::SpawnRequest;
 use crate::core::switcher::{start_row, switcher_items};
 
@@ -49,26 +49,58 @@ impl Workspace {
         if self.has_modal() {
             return;
         }
-        let state = self.palette_state(cx);
-        let presets = self.app.update(cx, |a, _| a.presets());
-        let app = self.app.read(cx);
-        let mut rows = palette_items(
-            |c| command_shortcut(c, window),
-            &state,
-            &presets,
-            &app.agents,
-            &app.dir_choices(),
-            &app.home,
-        );
-        rows.extend(self.palette_changes(cx));
-        let (entries, items): (Vec<Entry>, Vec<_>) = rows.into_iter().unzip();
+        let (entries, items) = self.palette_rows(window, cx);
         let recents = self.palette_recents.clone();
         let palette =
             cx.new(|cx| PickerView::new(items, recents, "Search actions, agents and folders", cx));
         let sub = cx.subscribe_in(&palette, window, Self::palette_event);
         palette.read(cx).focus(window, cx);
         self.modal = Some(Modal::Palette(palette, entries, sub));
+        // "New <role>…" rows: listed again from the focused pane's folder
+        // (ADR 0135); the list reaches the open palette through
+        // `follow_roles`.
+        let dir = {
+            let app = self.app.read(cx);
+            app.start_dir(app.focused())
+        };
+        self.app.update(cx, |a, cx| a.fetch_roles(&dir, cx));
         cx.notify();
+    }
+
+    /// The palette's rows: its commands, "New <role>…" per usable role as
+    /// last listed, the agents, the recent folders and Show Changes.
+    fn palette_rows(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (Vec<Entry>, Vec<crate::core::picker::PickerItem>) {
+        let state = self.palette_state(cx);
+        let app = self.app.read(cx);
+        let roles = app.roles().usable();
+        let mut rows = palette_items(
+            |c| command_shortcut(c, window),
+            &state,
+            &roles,
+            &app.agents,
+            &app.dir_choices(),
+            &app.home,
+        );
+        rows.extend(self.palette_changes(cx));
+        rows.into_iter().unzip()
+    }
+
+    /// The roles changed while the palette is open: its rows follow (the
+    /// query and the recents stay).
+    pub(super) fn refresh_palette_roles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::Palette(view, _, _)) = &self.modal else {
+            return;
+        };
+        let view = view.clone();
+        let (entries, items) = self.palette_rows(window, cx);
+        view.update(cx, |v, cx| v.set_items(items, cx));
+        if let Some(Modal::Palette(_, old, _)) = &mut self.modal {
+            *old = entries;
+        }
     }
 
     /// What the palette's commands depend on: the shown tab's panes, the
@@ -203,10 +235,22 @@ impl Workspace {
             Entry::Agent(id) => self.show_agent(id, window, cx),
             Entry::Changes(id) => self.show_changes(id, window, cx),
             Entry::Folder(dir) => self.spawn_default_in(dir, window, cx),
-            Entry::Preset(index) => {
-                let presets = self.app.update(cx, |a, _| a.presets());
-                if let Some(p) = presets.get(index) {
-                    self.open_new_agent_with(Prefill::preset(p), window, cx);
+            Entry::Role(name) => {
+                let local = self.app.read(cx).roles().get(&name).cloned();
+                match local {
+                    // A preset of an old daemon fills the command.
+                    Some(role) if role.local => {
+                        self.open_new_agent_with(Prefill::command_of(&role), window, cx);
+                    }
+                    _ => self.open_new_agent_with(
+                        Prefill::role(RolePrefill {
+                            name,
+                            focus_var: true,
+                            ..Default::default()
+                        }),
+                        window,
+                        cx,
+                    ),
                 }
             }
         }
@@ -323,18 +367,37 @@ impl Workspace {
         self.focus_current(window, cx);
     }
 
-    /// A preset (split chooser) started in `dir` in the focused pane, named
-    /// as the sheet would name it.
-    pub(super) fn spawn_preset_in(&mut self, index: usize, dir: String, cx: &mut Context<Self>) {
-        let presets = self.app.update(cx, |a, _| a.presets());
-        let Some(preset) = presets.get(index) else {
-            return;
-        };
+    /// The split chooser's role at `index` (of the usable roles) in `dir`:
+    /// started at once, or with vars the New agent sheet with the caret in
+    /// its first var field (ADR 0135, the user's answer 3).
+    pub(super) fn start_role_in(
+        &mut self,
+        index: usize,
+        dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let names = self.app.read(cx).live_names();
         let taken: Vec<&str> = names.iter().map(String::as_str).collect();
-        let result = match preset_request(preset, dir, &taken) {
-            Some(req) => self.app.update(cx, |a, cx| a.spawn(req, cx)),
-            None => Err(format!("preset {:?} has no command", preset.name)),
+        let start = {
+            let app = self.app.read(cx);
+            let Some(role) = app.roles().usable().get(index).copied() else {
+                return;
+            };
+            chooser_start(role, &dir, &taken)
+        };
+        let result = match start {
+            Some(ChooserStart::Spawn(req)) => self.app.update(cx, |a, cx| a.spawn_role(req, cx)),
+            Some(ChooserStart::Plain(req)) => self.app.update(cx, |a, cx| a.spawn(req, cx)),
+            Some(ChooserStart::Sheet(prefill)) => {
+                let p = Prefill {
+                    dir: (!dir.is_empty()).then_some(dir),
+                    ..Prefill::role(prefill)
+                };
+                self.open_new_agent_with(p, window, cx);
+                Ok(())
+            }
+            None => Err("that role has no command".to_owned()),
         };
         if let Err(e) = result {
             self.app.update(cx, |a, cx| a.show_error(e, cx));

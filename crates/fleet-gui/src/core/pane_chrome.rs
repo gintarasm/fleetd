@@ -42,6 +42,8 @@ pub struct PaneChrome {
     pub git: Option<String>,
     /// The agent's name (ADR 0052), if it has one.
     pub name: Option<String>,
+    /// The role it was spawned with (`fleet.role`, ADR 0135): a chip.
+    pub role: Option<String>,
     /// The agent's directory when it is on this machine: file paths in the
     /// pane resolve against it and become links (ADR 0046).
     pub link_dir: Option<String>,

@@ -42,6 +42,8 @@ const OUTPUT_CLIENT_NAME: &str = "gui-output";
 const SEARCH_CLIENT_NAME: &str = "gui-search";
 /// The client name of a workflow action's connection (ADR 0094).
 const ACTION_CLIENT_NAME: &str = "gui-action";
+/// The client name of a roles request's connection (ADR 0135).
+const ROLES_CLIENT_NAME: &str = "gui-roles";
 
 /// What an old daemon answers a request it does not know with.
 const UNKNOWN_REQUEST: &str = "empty request";
@@ -50,8 +52,17 @@ const LIST_PENDING_SPAWNS: &str = "list spawn requests";
 /// Shown instead of [`UNKNOWN_REQUEST`]: the only requests the GUI sends
 /// that an older fleetd lacks are restart and forget. [`error_text`] maps
 /// "empty request" for every reply, whatever the request was: revisit this
-/// when a new request kind is added.
+/// when a new request kind is added. (`SpawnRole`, M4b, is sent only once
+/// `ListRoles` was answered, so an old daemon never gets it.)
 pub(crate) const DAEMON_TOO_OLD: &str = "fleetd is too old to restart or remove agents";
+
+/// What `ListRoles` gives (ADR 0135).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RolesReply {
+    Listed(fleet_proto::RoleList),
+    /// A daemon from before roles: the GUI falls back to its own presets.
+    Unsupported,
+}
 
 /// The UI's text for an error reply.
 pub(crate) fn error_text(message: String) -> String {
@@ -157,6 +168,9 @@ pub enum UiEvent {
     /// Connecting failed (once per outage); moot once connected again.
     ConnectionError(String),
     Error(String),
+    /// A note to show as a toast: a role agent restarted from its snapshot
+    /// (`Restarted.note`, the M4b spec §3).
+    Notice(String),
     /// The restart [`Session::restart_daemon`] asked for finished and the
     /// new fleetd answered: [`RestartOutcome::Restarted`] when every agent
     /// was kept, [`RestartOutcome::Partial`] when some were ended. The
@@ -774,6 +788,107 @@ impl Session {
         }
     }
 
+    /// Spawns a role (ADR 0135) attached to `pane`, as [`Session::spawn`]:
+    /// the result arrives as `SpawnedAttached` into that pane, a failure
+    /// as [`UiEvent::Error`].
+    pub fn spawn_role(
+        &self,
+        mut req: fleet_proto::SpawnRole,
+        cols: u16,
+        rows: u16,
+        pane: PaneId,
+    ) -> Result<(), String> {
+        req.cols = cols.into();
+        req.rows = rows.into();
+        req.attach = true;
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return Err("the session is shut down".into());
+        }
+        match lock(&self.inner.panes).get(&pane) {
+            Some(link) => {
+                link.spawn_role(req);
+                Ok(())
+            }
+            None => Err(format!("no pane {}", pane.0)),
+        }
+    }
+
+    /// A job that lists the daemon's roles from `from_dir` (ADR 0135) over
+    /// a connection of its own; a daemon from before roles answers
+    /// [`RolesReply::Unsupported`]. It blocks: run it off the UI thread.
+    pub fn list_roles(
+        &self,
+        from_dir: String,
+    ) -> impl FnOnce() -> Result<RolesReply, String> + Send + use<> {
+        let ctx = Arc::clone(&self.inner.ctx);
+        move || {
+            let mut c = connect(&ctx.target, &ctx.state_dir, ROLES_CLIENT_NAME)
+                .map_err(|e| e.to_string())?;
+            let reply = c.conn.call(fleet_proto::request::Kind::ListRoles(
+                fleet_proto::ListRoles { from_dir },
+            ));
+            drop(c);
+            match reply {
+                Ok(fleet_proto::response::Kind::RoleList(l)) => Ok(RolesReply::Listed(*l)),
+                Ok(_) => Err("unexpected reply to list roles".into()),
+                Err(e) if e.to_string().contains(UNKNOWN_REQUEST) => Ok(RolesReply::Unsupported),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
+    /// A job that reads the role `agent_id` was spawned with (its
+    /// snapshot, ADR 0135); `None` when it has none or the daemon is too
+    /// old. It blocks.
+    pub fn agent_role(
+        &self,
+        agent_id: u64,
+    ) -> impl FnOnce() -> Result<Option<fleet_proto::RoleSnapshot>, String> + Send + use<> {
+        let ctx = Arc::clone(&self.inner.ctx);
+        move || {
+            let mut c = connect(&ctx.target, &ctx.state_dir, ROLES_CLIENT_NAME)
+                .map_err(|e| e.to_string())?;
+            let reply = c.conn.call(fleet_proto::request::Kind::ShowRole(Box::new(
+                fleet_proto::ShowRole {
+                    target: Some(fleet_proto::show_role::Target::AgentId(agent_id)),
+                    from_dir: String::new(),
+                },
+            )));
+            drop(c);
+            match reply {
+                Ok(fleet_proto::response::Kind::RoleDetail(d)) => Ok(d.snapshot),
+                Ok(_) => Err("unexpected reply to show role".into()),
+                Err(e) if e.to_string().contains(UNKNOWN_REQUEST) => Ok(None),
+                Err(e) if e.to_string().contains("has no role") => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
+    /// A job that writes a user role (`SaveRole`, ADR 0135). It blocks.
+    pub fn save_role(
+        &self,
+        req: fleet_proto::SaveRole,
+    ) -> impl FnOnce() -> Result<(), String> + Send + use<> {
+        let ctx = Arc::clone(&self.inner.ctx);
+        move || {
+            let mut c = connect(&ctx.target, &ctx.state_dir, ROLES_CLIENT_NAME)
+                .map_err(|e| e.to_string())?;
+            let reply = c
+                .conn
+                .call(fleet_proto::request::Kind::SaveRole(Box::new(req)));
+            drop(c);
+            match reply {
+                Ok(fleet_proto::response::Kind::Ack(_)) => Ok(()),
+                Ok(_) => Err("unexpected reply to save role".into()),
+                Err(e) if e.to_string().contains(UNKNOWN_REQUEST) => {
+                    Err("this fleetd is too old to save roles; restart it to update".into())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
     /// A job that runs a workflow action as the user (ADR 0094) over a
     /// connection of its own. It blocks: run it off the UI thread.
     pub fn run_action(
@@ -1245,6 +1360,12 @@ impl ControlReader {
                             sb.edges = edges;
                             edges_changed = true;
                         }
+                    }
+                    Frame::Response(Response {
+                        kind: Some(response::Kind::Restarted(r)),
+                        ..
+                    }) if !r.note.is_empty() => {
+                        self.ctx.notify(UiEvent::Notice(r.note));
                     }
                     Frame::Response(Response {
                         kind: Some(response::Kind::RestartingDaemon(r)),

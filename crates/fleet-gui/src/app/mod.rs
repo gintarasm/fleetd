@@ -30,6 +30,7 @@ mod picker_view;
 mod question_view;
 mod rename;
 mod resident;
+mod save_role_sheet;
 mod search_all_view;
 mod send_sheet;
 mod settings_window;

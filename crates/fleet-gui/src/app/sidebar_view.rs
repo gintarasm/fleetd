@@ -34,6 +34,7 @@ use crate::core::icons::Icon;
 use crate::core::kill::{AgentButtons, agent_buttons};
 use crate::core::layout::MAX_PANES;
 use crate::core::question::open_question;
+use crate::core::roles::role_of;
 use crate::core::row_preview::{preview_line, row_meta};
 use crate::core::session::AgentRow;
 use crate::core::sidebar::ended;
@@ -620,13 +621,15 @@ fn render_tab(
                 .child(head_text(preview)),
         );
     let chips = label_chips(&row.info);
-    let line3 = (!chips.is_empty()).then(|| {
+    let role = role_of(&row.info).map(str::to_owned);
+    let line3 = (!chips.is_empty() || role.is_some()).then(|| {
         div()
             .flex()
             .flex_row()
             .flex_wrap()
             .gap(px(space::XXS))
             .pl(px(ROW_INDENT))
+            .children(role.map(|r| role_chip(id, r, theme, cx)))
             .children(chips.into_iter().map(|(k, v)| chip(id, k, v, theme, cx)))
     });
     // The agent's open question, with its choices as buttons (ADR 0078).
@@ -756,6 +759,44 @@ fn chip(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.filter_by_label(&key, &value, cx);
             // Not also the row's click, which would show the agent.
+            cx.stop_propagation();
+        }))
+        .tooltip(move |_, cx| {
+            cx.new(|_| Tooltip {
+                text: tip.clone(),
+                theme: tip_theme,
+            })
+            .into()
+        })
+}
+
+/// An agent's role (its `fleet.role`, ADR 0135) as a chip, in the accent
+/// and apart from the user's label chips; a click filters by it.
+fn role_chip(
+    id: u64,
+    role: String,
+    theme: &Theme,
+    cx: &Context<Workspace>,
+) -> impl IntoElement + use<> {
+    let tip = SharedString::from(format!("role {role}"));
+    let tip_theme = *theme;
+    let selector = format!("tab-{id}-role");
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .px(px(space::XS))
+        .rounded(px(radius::SM))
+        .border_1()
+        .border_color(theme.accent.opacity(0.5))
+        .bg(theme.accent_tint)
+        .type_style(text::CAPTION)
+        .text_color(theme.accent)
+        .max_w(px(chrome::SIDEBAR_WIDTH / 2.0))
+        .truncate()
+        .cursor_pointer()
+        .child(SharedString::from(role.clone()))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.filter_by_role(&role, cx);
             cx.stop_propagation();
         }))
         .tooltip(move |_, cx| {

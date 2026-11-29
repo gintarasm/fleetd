@@ -91,6 +91,15 @@ impl Picker {
         &self.items
     }
 
+    /// New items (the owner's list changed while open): the query stays
+    /// and ranks them; the selection goes back to the best match.
+    pub fn set_items(&mut self, items: Vec<PickerItem>) {
+        self.items = items;
+        if !self.listed {
+            self.rank();
+        }
+    }
+
     pub fn query(&self) -> &str {
         &self.query
     }

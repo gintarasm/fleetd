@@ -38,6 +38,8 @@ enum Outgoing {
     /// `Lagged`).
     Reattach,
     Spawn(SpawnAgent),
+    /// Spawn a role (ADR 0135), attached to this pane.
+    SpawnRole(fleet_proto::SpawnRole),
     /// Restart an exited agent attached to this pane, in place of the one
     /// it shows.
     Restart(RestartAgent),
@@ -67,13 +69,14 @@ enum Outgoing {
 #[derive(Debug)]
 enum Launch {
     Spawn(SpawnAgent),
+    SpawnRole(fleet_proto::SpawnRole),
     Restart(RestartAgent),
 }
 
 impl Launch {
     fn verb(&self) -> &'static str {
         match self {
-            Launch::Spawn(_) => "spawn",
+            Launch::Spawn(_) | Launch::SpawnRole(_) => "spawn",
             Launch::Restart(_) => "restart",
         }
     }
@@ -81,6 +84,7 @@ impl Launch {
     fn into_request(self) -> request::Kind {
         match self {
             Launch::Spawn(s) => request::Kind::Spawn(Box::new(s)),
+            Launch::SpawnRole(s) => request::Kind::SpawnRole(Box::new(s)),
             Launch::Restart(r) => request::Kind::Restart(r),
         }
     }
@@ -229,6 +233,12 @@ impl PaneLink {
 
     pub(crate) fn spawn(&self, spawn: SpawnAgent) {
         self.send(Outgoing::Spawn(spawn));
+    }
+
+    /// Spawns a role attached to this pane; the reply is `SpawnedAttached`
+    /// as for a plain spawn.
+    pub(crate) fn spawn_role(&self, spawn: fleet_proto::SpawnRole) {
+        self.send(Outgoing::SpawnRole(spawn));
     }
 
     pub(crate) fn restart(&self, restart: RestartAgent) {
@@ -447,6 +457,9 @@ fn apply_response(
             launched(&mut sh, model, sa.agent, sa.attached)
         }
         (_, Some(response::Kind::Restarted(restarted))) => {
+            if !restarted.note.is_empty() {
+                link.ctx.notify(UiEvent::Notice(restarted.note.clone()));
+            }
             launched(&mut sh, model, restarted.agent, restarted.attached)
         }
         (Some(Pending::Page { generation }), Some(response::Kind::History(page))) if is_page => {
@@ -663,6 +676,7 @@ impl Writer {
                 }
             }
             Outgoing::Spawn(spawn) => self.start_launch(Launch::Spawn(spawn)),
+            Outgoing::SpawnRole(spawn) => self.start_launch(Launch::SpawnRole(spawn)),
             Outgoing::Restart(restart) => self.start_launch(Launch::Restart(restart)),
             Outgoing::Input(data) => {
                 let agent = lock(&self.link.shared).subscribed;
@@ -1029,6 +1043,24 @@ mod tests {
         let reqs = srv.requests(SHORT);
         assert!(
             matches!(reqs.as_slice(), [request::Kind::Spawn(_)]),
+            "{reqs:?}"
+        );
+    }
+
+    #[test]
+    fn a_role_spawn_is_sent_as_spawn_role() {
+        let l = link();
+        let mut w = Writer::new(Arc::clone(&l));
+        let (sender, mut srv) = connected();
+        w.handle(Outgoing::Connected(sender));
+        w.handle(Outgoing::SpawnRole(fleet_proto::SpawnRole {
+            role: "coder".into(),
+            attach: true,
+            ..Default::default()
+        }));
+        let reqs = srv.requests(SHORT);
+        assert!(
+            matches!(reqs.as_slice(), [request::Kind::SpawnRole(r)] if r.role == "coder" && r.attach),
             "{reqs:?}"
         );
     }

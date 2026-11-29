@@ -37,6 +37,8 @@ pub enum RowMenuItem {
     Rename,
     EditLabels,
     Duplicate,
+    /// Save as Role… (ADR 0135).
+    SaveAsRole,
     SaveOutput,
     OpenOutput,
     /// Send to Agents… with this agent checked (ADR 0083).
@@ -66,6 +68,7 @@ impl RowMenuItem {
             RowMenuItem::EditLabels => "Edit Labels…",
             // The New agent sheet, prefilled (ADR 0084).
             RowMenuItem::Duplicate => "Duplicate…",
+            RowMenuItem::SaveAsRole => "Save as Role…",
             RowMenuItem::SaveOutput => "Save Output…",
             RowMenuItem::OpenOutput => "Open Output in Editor",
             RowMenuItem::SendTo => "Send to Agent…",
@@ -110,6 +113,7 @@ pub fn row_menu(can_split: bool, ended: bool, in_selection: bool) -> Vec<MenuEnt
     out.push(MenuEntry::Item(RowMenuItem::Rename));
     out.push(MenuEntry::Item(RowMenuItem::EditLabels));
     out.push(MenuEntry::Item(RowMenuItem::Duplicate));
+    out.push(MenuEntry::Item(RowMenuItem::SaveAsRole));
     out.push(MenuEntry::Separator);
     if !ended {
         out.push(MenuEntry::Item(if in_selection {
@@ -177,6 +181,8 @@ pub enum PaneMenuItem {
     Rename,
     EditLabels,
     Duplicate,
+    /// Save as Role… (ADR 0135).
+    SaveAsRole,
     CopyLastOutput,
     SaveOutput,
     OpenOutput,
@@ -209,6 +215,7 @@ impl PaneMenuItem {
             PaneMenuItem::Rename => format!("Rename {what}…"),
             PaneMenuItem::EditLabels => "Edit Labels…".to_owned(),
             PaneMenuItem::Duplicate => "Duplicate Agent…".to_owned(),
+            PaneMenuItem::SaveAsRole => "Save as Role…".to_owned(),
             PaneMenuItem::CopyLastOutput => "Copy Last Output".to_owned(),
             PaneMenuItem::SaveOutput => "Save Output…".to_owned(),
             PaneMenuItem::OpenOutput => "Open Output in Editor".to_owned(),
@@ -241,6 +248,7 @@ impl PaneMenuItem {
             PaneMenuItem::Rename
             | PaneMenuItem::EditLabels
             | PaneMenuItem::Duplicate
+            | PaneMenuItem::SaveAsRole
             | PaneMenuItem::CopyLastOutput
             | PaneMenuItem::OpenOutput
             | PaneMenuItem::ArchiveWorktree => None,
@@ -318,6 +326,7 @@ pub fn pane_menu(s: PaneMenuState) -> Vec<MenuEntry<(PaneMenuItem, bool)>> {
         agent.push(PaneMenuItem::Rename);
         agent.push(PaneMenuItem::EditLabels);
         agent.push(PaneMenuItem::Duplicate);
+        agent.push(PaneMenuItem::SaveAsRole);
     }
     if s.restartable {
         agent.push(PaneMenuItem::Restart);
@@ -392,6 +401,7 @@ mod tests {
                 R::Rename,
                 R::EditLabels,
                 R::Duplicate,
+                R::SaveAsRole,
                 R::SendTo,
                 R::SaveOutput,
                 R::OpenOutput,
@@ -405,6 +415,7 @@ mod tests {
                 R::Rename,
                 R::EditLabels,
                 R::Duplicate,
+                R::SaveAsRole,
                 R::SaveOutput,
                 R::OpenOutput,
                 R::Restart,
@@ -417,13 +428,14 @@ mod tests {
                 R::Rename,
                 R::EditLabels,
                 R::Duplicate,
+                R::SaveAsRole,
                 R::SendTo,
                 R::SaveOutput,
                 R::OpenOutput,
                 R::Kill
             ]
         );
-        assert_eq!(items(&row_menu(false, false, true))[3], R::SendToSelected);
+        assert_eq!(items(&row_menu(false, false, true))[4], R::SendToSelected);
         // An ended row is never typed into, selected or not.
         assert!(
             !items(&row_menu(false, true, true))
@@ -483,6 +495,7 @@ mod tests {
                 (P::Rename, true),
                 (P::EditLabels, true),
                 (P::Duplicate, true),
+                (P::SaveAsRole, true),
                 (P::Restart, true),
                 (P::Close, true)
             ]
@@ -503,6 +516,7 @@ mod tests {
                 MenuEntry::Item((P::Rename, true)),
                 MenuEntry::Item((P::EditLabels, true)),
                 MenuEntry::Item((P::Duplicate, true)),
+                MenuEntry::Item((P::SaveAsRole, true)),
                 MenuEntry::Item((P::Kill, true)),
                 MenuEntry::Separator,
                 MenuEntry::Item((P::Close, true))

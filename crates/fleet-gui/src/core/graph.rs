@@ -154,6 +154,9 @@ pub struct CardContent {
     /// Its name, else program (as the sidebar names it).
     pub name: String,
     pub program: String,
+    /// The role it was spawned with (`fleet.role`, ADR 0135), shown under
+    /// the name.
+    pub role: Option<String>,
     /// Its project or folder.
     pub project: String,
     pub dot: Option<CardDot>,
@@ -191,6 +194,7 @@ pub fn card_content(
     CardContent {
         name,
         program: program_name(&row.info.program),
+        role: super::roles::role_of(&row.info).map(str::to_owned),
         project,
         dot,
         activity: row.last_line.trim().to_owned(),

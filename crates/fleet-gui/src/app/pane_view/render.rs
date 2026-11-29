@@ -248,6 +248,21 @@ impl Render for PaneView {
                                 }
                             }))
                     })
+                    .children(chrome.role.clone().map(|role| {
+                        // Its role (ADR 0135), apart from the label chips.
+                        let number = chrome.number;
+                        div()
+                            .debug_selector(move || format!("pane-{number}-role"))
+                            .flex_none()
+                            .px(px(space::XS))
+                            .rounded(px(radius::SM))
+                            .border_1()
+                            .border_color(theme.accent.opacity(0.5))
+                            .bg(theme.accent_tint)
+                            .type_style(text::CAPTION)
+                            .text_color(theme.accent)
+                            .child(SharedString::from(role))
+                    }))
                     .children((!detail.is_empty()).then(|| {
                         let number = chrome.number;
                         div()

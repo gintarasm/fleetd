@@ -550,13 +550,31 @@ impl GraphView {
                     .text_color(theme.secondary)
                     .child(SharedString::from(t))
             }));
+        let role = c.role.clone();
         let meta = (!compact).then(|| {
             div()
-                .truncate()
+                .flex()
+                .flex_row()
+                .gap(size(space::XS))
+                .min_w_0()
                 .text_size(cap)
                 .line_height(cap_lh)
-                .text_color(theme.secondary)
-                .child(SharedString::from(format!("{} · {}", c.program, c.project)))
+                .children(role.map(|r| {
+                    // Its role (ADR 0135), in the accent.
+                    div()
+                        .debug_selector(move || format!("graph-role-{id}"))
+                        .flex_none()
+                        .text_color(theme.accent)
+                        .child(SharedString::from(r))
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.secondary)
+                        .child(SharedString::from(format!("{} · {}", c.program, c.project))),
+                )
         });
         let asked = c.question.is_some();
         let activity = (!compact && !asked && !c.activity.is_empty()).then(|| {
