@@ -10,6 +10,7 @@ use crate::app::settings_window::{open_settings_at, settings_window};
 
 use crate::core::palette::{Entry, project_items};
 use crate::core::projects::{self, View};
+use crate::core::session::PaneId;
 use crate::core::settings::Section;
 
 impl Workspace {
@@ -24,12 +25,17 @@ impl Workspace {
     }
 
     /// ⌘⌥P: a picker of All and the projects, each with its badge (the
-    /// list is fetched again meanwhile). Not over a sheet.
+    /// list is fetched again meanwhile). Not over a sheet; over the
+    /// palette it opens instead of it, over itself it closes.
     pub fn open_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_modal() {
-            if matches!(&self.modal, Some(Modal::Palette(..))) {
-                self.close_modal(window, cx);
+        if let Some(Modal::Palette(_, entries, _)) = &self.modal {
+            let picker_open = entries.iter().all(|e| matches!(e, Entry::Project(_)));
+            self.close_modal(window, cx);
+            if picker_open {
+                return;
             }
+        }
+        if self.has_modal() {
             return;
         }
         let app = self.app.read(cx);
@@ -90,9 +96,16 @@ impl Workspace {
         }
     }
 
-    /// A notification's, toast's or the status menu's agent: its project
-    /// is shown first when another one is (projects spec §4).
-    pub fn reveal_in_project(&mut self, agent: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// A pick of an agent (palette, ⌃Tab, Search All, sidebar row,
+    /// notification, toast, status menu, ⌘J): its project is shown first
+    /// when another one is (projects spec §4), then the pane already
+    /// showing it, else the focused pane (ADR 0165). Returns that pane.
+    pub fn reveal_in_project(
+        &mut self,
+        agent: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
         let switches = {
             let app = self.app.read(cx);
             app.projects_listed()
@@ -103,9 +116,10 @@ impl Workspace {
             self.row_selection = Default::default();
             self.choosers.clear();
         }
-        self.app.update(cx, |a, cx| a.reveal_in_project(agent, cx));
+        let pane = self.app.update(cx, |a, cx| a.reveal_in_project(agent, cx));
         self.focus_current(window, cx);
         cx.notify();
+        pane
     }
 }
 

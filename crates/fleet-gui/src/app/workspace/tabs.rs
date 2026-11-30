@@ -4,7 +4,7 @@ use gpui::{App, Context, Window};
 
 use super::Workspace;
 use crate::app::keymap::{CloseTab, NewTab, NextTab, PrevTab, SelectTab};
-use crate::app::sidebar_view::program_name;
+use crate::app::sidebar_view::tab_title;
 use crate::core::tabs::tab_label;
 
 impl Workspace {
@@ -76,18 +76,19 @@ impl Workspace {
         }
     }
 
-    /// The strip's labels: each tab's number and its focused pane's program.
+    /// The strip's labels: each tab's number and its focused pane's
+    /// agent's title (name, else OSC title, else program; ADR 0166).
     pub(super) fn tab_labels(&self, cx: &App) -> Vec<String> {
         let app = self.app.read(cx);
         let tabs = app.tabs();
         (0..tabs.len())
             .map(|i| {
-                let program = tabs
+                let title = tabs
                     .tab_focused(i)
                     .and_then(|p| tabs.agent(p))
                     .and_then(|id| app.agents.iter().find(|r| r.info.id == id))
-                    .map(|r| program_name(&r.info.program));
-                tab_label(i + 1, program.as_deref())
+                    .map(|r| tab_title(r, &app.titles));
+                tab_label(i + 1, title.as_deref())
             })
             .collect()
     }

@@ -1028,3 +1028,106 @@ fn a_rename_never_overwrites_tabs_under_the_new_name(cx: &mut TestAppContext) {
     switch(&mut s, named_view("fleetd"));
     assert_eq!(panes(&mut s), fleetd);
 }
+
+/// ADR 0165: a palette pick of another project's agent shows that
+/// project, and the agent there; the shown project's tabs keep theirs.
+#[gpui::test]
+fn palette_pick_of_another_projects_agent_switches_the_view(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    switch(&mut s, named_view("fleetd"));
+    s.cx.simulate_keystrokes("cmd-p");
+    s.cx.simulate_input("rent/web");
+    s.cx.simulate_keystrokes("enter");
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.app.read_with(s.cx, |a, _| a.project().clone()),
+        named_view("rent")
+    );
+    let pane = focused(&mut s);
+    assert_eq!(shown(&mut s, pane), Some(2));
+    let in_fleetd = s.app.read_with(s.cx, |a, _| {
+        a.parked_tabs(&named_view("fleetd"))
+            .map(|t| t.panes().iter().any(|&p| t.agent(p) == Some(2)))
+    });
+    assert_eq!(in_fleetd, Some(false), "not put into fleetd's tabs");
+}
+
+/// ADR 0165: an agent already in its project's parked tabs is shown
+/// there, not attached a second time.
+#[gpui::test]
+fn palette_pick_reveals_the_pane_in_the_agents_project(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    switch(&mut s, named_view("rent"));
+    s.app.update(s.cx, |a, cx| a.show_agent(2, cx));
+    let with_2 = focused(&mut s);
+    attach_model(&fake, with_2, 2);
+    s.cx.simulate_keystrokes("cmd-d");
+    let rent_panes = panes(&mut s);
+    switch(&mut s, named_view("fleetd"));
+    let before = fake.calls().len();
+    s.cx.simulate_keystrokes("cmd-p");
+    s.cx.simulate_input("rent/web");
+    s.cx.simulate_keystrokes("enter");
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.app.read_with(s.cx, |a, _| a.project().clone()),
+        named_view("rent")
+    );
+    assert_eq!(panes(&mut s), rent_panes);
+    assert_eq!(focused(&mut s), with_2);
+    assert!(
+        !fake.calls()[before..]
+            .iter()
+            .any(|c| matches!(c, Call::Attach(_, 2))),
+        "{:?}",
+        &fake.calls()[before..]
+    );
+}
+
+/// ⌘⌥P while the palette is open opens the project picker.
+#[gpui::test]
+fn cmd_alt_p_over_the_palette_opens_the_project_picker(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let s = setup_projects(cx, &fake, dir.path());
+    s.cx.simulate_keystrokes("cmd-p");
+    s.cx.simulate_keystrokes("cmd-alt-p");
+    s.cx.run_until_parked();
+    let picker =
+        s.ws.read_with(s.cx, |w, _| w.palette().cloned())
+            .expect("picker open");
+    let titles: Vec<String> = picker.read_with(s.cx, |p, _| {
+        p.picker().items().iter().map(|i| i.title.clone()).collect()
+    });
+    assert_eq!(
+        titles,
+        ["Switch to Project fleetd", "Switch to Project rent"]
+    );
+    // Again: closes it.
+    s.cx.simulate_keystrokes("cmd-alt-p");
+    s.cx.run_until_parked();
+    assert!(s.ws.read_with(s.cx, |w, _| w.palette().is_none()));
+}
+
+/// The palette's agent rows name the project an agent is in by folder,
+/// and match it.
+#[gpui::test]
+fn palette_rows_show_and_match_the_agents_project(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let s = setup_projects(cx, &fake, dir.path());
+    s.cx.simulate_keystrokes("cmd-p");
+    s.cx.simulate_input("project=fleetd");
+    s.cx.run_until_parked();
+    let (key, detail) = s.ws.read_with(s.cx, |w, cx| {
+        let p = w.palette().unwrap().read(cx).picker();
+        let item = p.selected_item().unwrap();
+        (item.key.clone(), item.detail.clone())
+    });
+    assert_eq!(key, "agent:1");
+    assert!(detail.starts_with("fleetd · "), "{detail}");
+}

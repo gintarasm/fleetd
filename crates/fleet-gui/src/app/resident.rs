@@ -47,13 +47,13 @@ pub fn menu_state(app: &AppState) -> StatusMenuState {
     }
 }
 
-/// Opens (or raises) the window and shows `agent_id` in the focused pane
-/// (a status-menu agent, a clicked notification).
+/// Opens (or raises) the window and shows `agent_id` (a status-menu
+/// agent, a clicked notification): in its project, in the pane already
+/// showing it, else the focused pane (ADR 0165).
 pub fn show_agent(agent_id: u64, cx: &mut App) {
     show_window(cx);
-    // Its project first, when another is shown (projects spec §4).
     with_workspace(cx, |ws, window, cx| {
-        ws.reveal_in_project(agent_id, window, cx)
+        ws.reveal_in_project(agent_id, window, cx);
     });
 }
 
