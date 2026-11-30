@@ -1055,7 +1055,13 @@ fn argv_per_program() {
     assert_eq!(instructions_style("codex"), Instructions::CodexDeveloper);
     assert_eq!(instructions_style("claude-x"), Instructions::FirstPrompt);
     assert_eq!(
-        build_argv(&s(&["claude", "--continue"]), Some("be brief"), " fix it ").unwrap(),
+        build_argv(
+            &s(&["claude", "--continue"]),
+            None,
+            Some("be brief"),
+            " fix it "
+        )
+        .unwrap(),
         s(&[
             "claude",
             "--continue",
@@ -1065,33 +1071,161 @@ fn argv_per_program() {
         ])
     );
     assert_eq!(
-        build_argv(&s(&["omp"]), Some("-x looks like a flag"), "").unwrap(),
+        build_argv(&s(&["omp"]), None, Some("-x looks like a flag"), "").unwrap(),
         s(&["omp", "--append-system-prompt", "-x looks like a flag\n"])
     );
     assert_eq!(
-        build_argv(&s(&["/bin/sh"]), Some("do X"), "task").unwrap(),
+        build_argv(&s(&["/bin/sh"]), None, Some("do X"), "task").unwrap(),
         s(&["/bin/sh", "do X\n\ntask"])
     );
     assert_eq!(
-        build_argv(&s(&["/bin/sh"]), Some("do X"), "").unwrap(),
+        build_argv(&s(&["/bin/sh"]), None, Some("do X"), "").unwrap(),
         s(&["/bin/sh", "do X"])
     );
     assert_eq!(
-        build_argv(&s(&["claude"]), None, "task").unwrap(),
+        build_argv(&s(&["claude"]), None, None, "task").unwrap(),
         s(&["claude", "task"])
     );
     assert_eq!(
-        build_argv(&s(&["claude"]), Some("  "), "").unwrap(),
+        build_argv(&s(&["claude"]), None, Some("  "), "").unwrap(),
         s(&["claude"])
     );
     // codex: a TOML string that round-trips quotes, newlines and backslashes.
     let text = "say \"hi\"\nC:\\path 'q' \u{7f} ''' \"\"\"";
-    let argv = build_argv(&s(&["codex"]), Some(text), "go").unwrap();
+    let argv = build_argv(&s(&["codex"]), None, Some(text), "go").unwrap();
     assert_eq!(argv[..2], s(&["codex", "-c"]));
     assert_eq!(argv[3], "go");
     let value = argv[2].strip_prefix("developer_instructions=").unwrap();
     let parsed: toml::Table = format!("v = {value}").parse().unwrap();
     assert_eq!(parsed["v"].as_str(), Some(text));
+}
+
+#[test]
+fn models_list_the_models_a_role_may_run() {
+    let r = load(
+        "r",
+        "program = [\"claude\"]\nmodels = [\"opus\", \"claude-sonnet-5-5\", \"anthropic/x@v1:2+b_c\"]\n",
+        false,
+    );
+    assert_eq!(r.error, None);
+    assert_eq!(
+        r.spec.models,
+        ["opus", "claude-sonnet-5-5", "anthropic/x@v1:2+b_c"]
+    );
+    assert_eq!(r.to_proto().spec.unwrap().models, r.spec.models);
+    // No key: no models.
+    assert!(load("r", OK, false).spec.models.is_empty());
+    // A project role may list models too.
+    let p = load("r", "program = [\"codex\"]\nmodels = [\"gpt-5\"]\n", true);
+    assert_eq!(p.error, None);
+    let list = "models must be a non-empty array of model names";
+    let bad = |m: &str| {
+        format!("model {m:?} must be 1 to 128 of A-Z a-z 0-9 . _ : / @ + -, not starting with '-'")
+    };
+    for (models, want) in [
+        ("[]", list.to_owned()),
+        ("\"opus\"", list.to_owned()),
+        ("[1]", list.to_owned()),
+        (
+            "[\"opus\", \"opus\"]",
+            "models: \"opus\" is listed twice".to_owned(),
+        ),
+        ("[\"-x\"]", bad("-x")),
+        ("[\"a b\"]", bad("a b")),
+        ("[\"\"]", bad("")),
+        ("[\"opus[1m]\"]", bad("opus[1m]")),
+        // Bidi and zero-width characters could spoof a card or a listing.
+        ("[\"opus\\u202e\"]", bad("opus\u{202e}")),
+        ("[\"op\\u200bus\"]", bad("op\u{200b}us")),
+        ("[\"ópus\"]", bad("ópus")),
+    ] {
+        let text = format!("program = [\"claude\"]\nmodels = {models}\n");
+        assert_eq!(error_of(&text), want, "{models}");
+    }
+    let long = "m".repeat(MAX_MODEL_BYTES + 1);
+    assert_eq!(
+        error_of(&format!("program = [\"claude\"]\nmodels = [{long:?}]\n")),
+        bad(&long)
+    );
+    // The program already names a model: refused, whichever spelling.
+    for (program, flag) in [
+        ("\"claude\", \"--model\", \"x\"", "--model"),
+        ("\"claude\", \"--model=x\"", "--model"),
+        ("\"omp\", \"--model\", \"x\"", "--model"),
+        ("\"codex\", \"-m\", \"x\"", "-m"),
+        ("\"codex\", \"-mx\"", "-m"),
+        ("\"codex\", \"--model\", \"x\"", "--model"),
+        ("\"codex\", \"--model=x\"", "--model"),
+    ] {
+        assert_eq!(
+            error_of(&format!("program = [{program}]\nmodels = [\"y\"]\n")),
+            format!("program already sets a model ({flag}); with models, fleetd passes it"),
+            "{program}"
+        );
+    }
+    // Without models, a program may name its own model as before.
+    assert_eq!(
+        load("r", "program = [\"claude\", \"--model\", \"x\"]\n", false).error,
+        None
+    );
+    let many: Vec<String> = (0..=MAX_MODELS).map(|i| format!("\"m{i}\"")).collect();
+    assert_eq!(
+        error_of(&format!(
+            "program = [\"claude\"]\nmodels = [{}]\n",
+            many.join(", ")
+        )),
+        format!("at most {MAX_MODELS} models")
+    );
+    // A program fleetd does not know the model flag of.
+    assert_eq!(
+        error_of("program = [\"/bin/sh\"]\nmodels = [\"x\"]\n"),
+        "models needs a program whose model flag fleetd knows (claude, codex, omp), not sh"
+    );
+}
+
+#[test]
+fn argv_with_a_model() {
+    let s = |w: &[&str]| w.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    assert_eq!(model_flag("/usr/bin/claude"), Some("--model"));
+    assert_eq!(model_flag("codex"), Some("-m"));
+    assert_eq!(model_flag("omp"), Some("--model"));
+    assert_eq!(model_flag("sh"), None);
+    // A prompt that looks like an option still goes after `--`, the model
+    // before it.
+    assert_eq!(
+        build_argv(&s(&["claude"]), Some("m"), None, "-prompt").unwrap(),
+        s(&["claude", "--model", "m", "--", "-prompt"])
+    );
+    assert_eq!(
+        build_argv(
+            &s(&["claude", "--continue"]),
+            Some("opus"),
+            Some("be brief"),
+            "go"
+        )
+        .unwrap(),
+        s(&[
+            "claude",
+            "--continue",
+            "--model",
+            "opus",
+            "--append-system-prompt",
+            "be brief",
+            "go"
+        ])
+    );
+    assert_eq!(
+        build_argv(&s(&["codex"]), Some("gpt-5"), None, "go").unwrap(),
+        s(&["codex", "-m", "gpt-5", "go"])
+    );
+    assert_eq!(
+        build_argv(&s(&["omp"]), Some("anthropic/sonnet"), None, "").unwrap(),
+        s(&["omp", "--model", "anthropic/sonnet"])
+    );
+    assert_eq!(
+        build_argv(&s(&["/bin/sh"]), Some("x"), None, "").unwrap_err(),
+        "fleetd does not know how sh takes a model"
+    );
 }
 
 // SaveRole.
@@ -1120,6 +1254,9 @@ fn save_writes_a_role_the_loader_reads_back() {
     s.name_pattern = "coder-{issue}".into();
     s.vars = vec!["issue".into()];
     s.spawnable_by = vec!["user".into(), "overseer".into()];
+    // With models, the program may not name its own.
+    s.program = vec!["claude".into(), "--continue".into()];
+    s.models = vec!["opus".into(), "sonnet".into()];
     // Ignored: the daemon decides the instructions file.
     s.instructions_file = "elsewhere.md".into();
     let path = save_user_role(dir.path(), &s, "Fix issue {issue}.\n", false).unwrap();
@@ -1128,7 +1265,8 @@ fn save_writes_a_role_the_loader_reads_back() {
     assert_eq!(
         text,
         "description  = 'Writes \"code\"'\n\
-         program      = [\"claude\", \"--model\", \"opus 4\"]\n\
+         program      = [\"claude\", \"--continue\"]\n\
+         models       = [\"opus\", \"sonnet\"]\n\
          instructions = \"coder.md\"\n\
          cwd          = \"~/w\"\n\
          worktree     = true\n\
@@ -1148,6 +1286,7 @@ fn save_writes_a_role_the_loader_reads_back() {
     assert_eq!(r.error, None);
     assert_eq!(r.instructions.as_deref(), Some("Fix issue {issue}.\n"));
     assert_eq!(r.spec.program, s.program);
+    assert_eq!(r.spec.models, s.models);
     assert_eq!(r.spec.labels.len(), 2);
     assert!(r.spec.worktree);
     // No temp files are left.

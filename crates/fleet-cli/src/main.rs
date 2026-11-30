@@ -87,6 +87,14 @@ enum Command {
         /// then the task prompt, not a command
         #[arg(long)]
         role: Option<String>,
+        /// The model to run: one of the role's `models` (default: its
+        /// first; with --role). An empty one is refused.
+        #[arg(
+            long,
+            requires = "role",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        model: Option<String>,
         /// A role variable as NAME=VALUE (repeatable; with --role)
         #[arg(long = "var", value_name = "NAME=VALUE", requires = "role")]
         vars: Vec<String>,
@@ -540,6 +548,7 @@ fn run(cli: Cli) -> Result<u8> {
             name,
             priority,
             role: Some(role),
+            model,
             vars,
             worktree,
             base,
@@ -550,6 +559,7 @@ fn run(cli: Cli) -> Result<u8> {
             let here = std::env::current_dir().unwrap_or_default();
             let a = role::SpawnArgs {
                 role,
+                model,
                 vars,
                 cwd: cwd.map(|p| project::real_dir(&here, &p)),
                 name,

@@ -145,7 +145,7 @@ pub fn may_spawn(
 }
 
 /// The file name of a program path.
-fn base_name(program: &str) -> &str {
+pub(super) fn base_name(program: &str) -> &str {
     program
         .trim_end_matches('/')
         .rsplit('/')
@@ -173,18 +173,42 @@ pub fn instructions_style(program: &str) -> Instructions {
     }
 }
 
-/// The argv of a role spawn: `program`, the instruction arguments, then the
-/// task prompt as the last argument. For a program not in the table the
-/// instructions are the first prompt, with the task prompt after a blank
-/// line, as one argument. Blank instructions or prompt add nothing. A
-/// prompt starting with `-` goes after `--` (refused for a program not
-/// in the table), and the whole argv is at most [`MAX_ARGV_BYTES`].
+/// The flag a program takes its model with (ADR 0170's built-in table), by
+/// the base name of `program`: claude `--model`, codex `-m`, omp `--model`
+/// (checked in omp 19.4.0's source). `None`: fleetd does not know it.
+pub fn model_flag(program: &str) -> Option<&'static str> {
+    match base_name(program) {
+        "claude" | "omp" => Some("--model"),
+        "codex" => Some("-m"),
+        _ => None,
+    }
+}
+
+/// The argv of a role spawn: `program`, the model flag (ADR 0170), the
+/// instruction arguments, then the task prompt as the last argument. For a
+/// program not in the table the instructions are the first prompt, with
+/// the task prompt after a blank line, as one argument. Blank instructions
+/// or prompt add nothing. A prompt starting with `-` goes after `--`
+/// (refused for a program not in the table), and the whole argv is at most
+/// [`MAX_ARGV_BYTES`].
 pub fn build_argv(
     program: &[String],
+    model: Option<&str>,
     instructions: Option<&str>,
     prompt: &str,
 ) -> Result<Vec<String>, String> {
     let mut argv = program.to_vec();
+    if let Some(model) = model.filter(|m| !m.is_empty()) {
+        let program = argv.first().map_or("", String::as_str);
+        let flag = model_flag(program).ok_or_else(|| {
+            format!(
+                "fleetd does not know how {} takes a model",
+                base_name(program)
+            )
+        })?;
+        argv.push(flag.into());
+        argv.push(model.to_owned());
+    }
     let instructions = instructions.filter(|i| !i.trim().is_empty());
     let prompt = prompt.trim();
     let style = argv

@@ -128,6 +128,7 @@ impl Node {
         let mut pending = self.precheck_spawn(caller, req)?;
         pending.labels.insert(ROLE_LABEL.into(), stamp.role.clone());
         pending.role = stamp.role.clone();
+        pending.model = stamp.snapshot.model.clone();
         Ok(pending)
     }
 
@@ -187,7 +188,8 @@ impl Node {
     /// `None` for an agent without a role. Otherwise its role is resolved
     /// again by name, from its cwd: found and loading, `req` takes the
     /// current program, args and env with the snapshot's vars and prompt,
-    /// and the role's current labels for keys the agent lacks. Deleted,
+    /// and the role's current labels for keys the agent lacks (and its
+    /// default model if it no longer lists the agent's, with a note). Deleted,
     /// broken, or needing a var the snapshot lacks: the agent restarts as
     /// it was, with its snapshot's env, and the note says why.
     /// `spawnable_by` is checked against `caller` with the definition used.
@@ -257,7 +259,7 @@ impl Node {
                     labels.entry(k).or_insert(v);
                 }
                 labels.insert(ROLE_LABEL.into(), rb.stamp.role.clone());
-                Ok(Some((rb.stamp, None)))
+                Ok(Some((rb.stamp, rb.note)))
             }
             Err(why) => {
                 self.may_spawn_role(caller, &old.role, old.source, &old.spawnable_by())?;

@@ -38,7 +38,7 @@ pub use fs::{FakeFs, RealFs, RoleFs};
 pub use save::save_user_role;
 pub use spawn::{
     Caller, Instructions, build_argv, check_given_vars, expand_name, instructions_style, may_spawn,
-    substitute,
+    model_flag, substitute,
 };
 
 /// A role name is at most this many bytes.
@@ -54,6 +54,10 @@ pub const MAX_INSTRUCTIONS_BYTES: usize = 64 * 1024;
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 /// At most this many `vars`.
 pub const MAX_VARS: usize = 16;
+/// At most this many `models` (ADR 0170)...
+pub const MAX_MODELS: usize = 16;
+/// ...of at most this many bytes each.
+pub const MAX_MODEL_BYTES: usize = 128;
 /// A var's value at spawn is at most this many bytes.
 pub const MAX_VAR_VALUE_BYTES: usize = 1024;
 /// At most this many `env` entries...
@@ -216,6 +220,9 @@ pub struct Spec {
     pub vars: Vec<String>,
     pub spawnable_by: SpawnableBy,
     pub manages: Manages,
+    /// `models` (ADR 0170): the models the role may run, the first the
+    /// default. Empty: the role takes no model.
+    pub models: Vec<String>,
 }
 
 /// One role from one source.
@@ -264,6 +271,7 @@ impl Role {
                 vars: s.vars.clone(),
                 spawnable_by: s.spawnable_by.to_list(),
                 manages: s.manages.to_proto() as i32,
+                models: s.models.clone(),
             }),
             source: self.source.to_proto() as i32,
             path: self

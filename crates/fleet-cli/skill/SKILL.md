@@ -135,8 +135,8 @@ fleet role show --agent $FLEET_AGENT_ID
 ```
 
 - `spawn --role`: give every var the role declares with `--var k=v`; the words
-  after the options are the task prompt, not a command. `--cwd` and `--name`
-  override the role's. `--worktree` (with `--base`, `--branch`) uses a new one.
+  after the options are the task prompt. `--cwd`, `--name` override the role's;
+  `--model M` picks one of its `models`; `--worktree` (`--base`, `--branch`).
 - fleetd labels the agent `fleet.role=<role>`; nobody can change that, and its
   children do not inherit it. The last command shows your own role, by id only
   (exit 2, `has no role`, if you have none).

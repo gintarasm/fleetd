@@ -2781,7 +2781,7 @@ impl Node {
         let _gate = self.admit_spawn(caller, None, Some(id))?;
         let (info, attached) = self.start(req, attach, stamp.as_ref())?;
         if let Some(note) = &note {
-            info!(agent = id, replaced_by = info.id, note = %note, "role agent restarted from its snapshot");
+            info!(agent = id, replaced_by = info.id, note = %note, "role agent restarted with a note");
         }
         if let Err(e) = lock(&self.store).replace_agent(id, info.id) {
             // Both agents stay known: never neither.

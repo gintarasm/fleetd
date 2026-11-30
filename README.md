@@ -400,6 +400,7 @@ fleet role show overseer                 # the definition and its instructions
 fleet role show --agent 7                # what agent 7 was started with, and whether the role has changed since
 fleet spawn --role overseer
 fleet spawn --role coder --var issue=212 "also update the README"
+fleet spawn --role coder --var issue=212 --model sonnet   # one of the role's models
 ```
 
 #### Where roles come from
@@ -423,6 +424,7 @@ fleet spawn --role coder --var issue=212 "also update the README"
 |---|---|
 | `description` | shown in lists (at most 200 characters) |
 | `program` | **required:** the command, as an array |
+| `models` | the models the role may run, the first the default (`["opus", "sonnet"]`); only for `claude`, `codex` and `omp`, whose `program` must not set its own model; names use `A-Z a-z 0-9 . _ : / @ + -` |
 | `instructions` or `instructions_text` | a file next to the role file, or the text itself (at most 64 KiB) |
 | `cwd` | the folder: absolute or `~/…`; a project role may use a path relative to the checkout |
 | `worktree` | `true` starts each agent in a new [git worktree](#worktrees-fleet-wt) |
@@ -468,12 +470,14 @@ fleet spawn --role coder --var issue=212 --worktree --base origin/main "also upd
 |---|---|
 | words after the options | the task prompt, not a command; it comes after the instructions |
 | `--var k=v` | one per var the role declares (repeatable; a missing or unknown one is an error) |
+| `--model M` | one of the role's `models` (without it: the first); refused for a model the role does not list, and for a role without `models` |
 | `--cwd D` | the agent's folder, and where project roles are looked up (without it: the role's `cwd`, else your folder, and roles are looked up from your folder) |
 | `--name N`, `--label k=v` | override the name; add labels (yours win over the role's, within an agent's usual label rules) |
 | `--worktree [--base REF] [--branch B]` | a new worktree even if the role does not ask for one; `--base` and `--branch` need `--worktree` on the command line, also for a role with `worktree = true` |
 | `--priority` | as for any spawn (it has no effect on a worktree spawn) |
 
 - **Instructions** reach `claude` and `omp` through `--append-system-prompt`, and `codex` through `-c developer_instructions=…`. Any other program gets them as its first argument, followed by the task prompt.
+- **The model** reaches `claude` and `omp` as `--model M` and `codex` as `-m M`, after the role's own arguments. A role with no `models` runs as it always has. The model is part of the snapshot: a restart keeps it. If the role no longer lists it, the agent restarts on the role's current default, and `fleet restart` prints a note. If the role has no `models` left, the agent restarts from its snapshot. `fleet role show --agent` and `fleet pending` show it.
 - **`fleet.role`:** the agent gets the reserved label `fleet.role=<name>`. Nobody can change it, and the agent's own children do not inherit it. This includes built-in and preset roles; a plain `fleet spawn -- <command>` sets none. The daemon also stores a snapshot of what the agent was started with.
 - **Reading it back:** `fleet role show --agent <id>` shows the snapshot. An agent may do this for the agents in its scope, and for itself with `--agent $FLEET_AGENT_ID` (by id only; [0136](docs/decisions/0136-an-agent-reads-its-own-role.md)).
 - **Restart** uses the role's current definition with the same vars and prompt. If the role was deleted, no longer loads, or its vars changed, the agent restarts from the snapshot and `fleet restart` prints a note saying why. A restart never switches an agent between a user and a project role of the same name, or widens what it manages (descendants, then its project, then the fleet). A role agent restarted by another agent always comes back with `descendants`.
