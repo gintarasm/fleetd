@@ -59,6 +59,15 @@ pub fn page_lines(rows: u16) -> u64 {
     u64::from(rows.saturating_sub(1).max(1))
 }
 
+/// What feeding the grid did to the history.
+#[derive(Clone, Copy, Default)]
+struct GridChange {
+    /// Lines that scrolled off the grid into history.
+    scrolled: u64,
+    /// The saved lines were erased (`CSI 3 J`).
+    cleared: bool,
+}
+
 pub struct PaneModel {
     palette: Palette,
     term: Terminal,
@@ -137,8 +146,89 @@ impl PaneModel {
         if data.is_empty() {
             return;
         }
+        let grid_text = self.grid_selection_text();
+        let alt_screen = self.term.modes().alt_screen;
+        let end_line = self.scrollback.end_line();
         self.term.feed(data);
-        self.grid_changed();
+        let changed = self.grid_changed();
+        self.keep_selection(grid_text, alt_screen, end_line, changed);
+    }
+
+    /// Keeps a selection across output (decision 0150): lines that
+    /// scrolled into history are followed there, and the selection is
+    /// dropped only when the text of its grid part changed, the screen
+    /// switched, or the saved lines were erased.
+    fn keep_selection(
+        &mut self,
+        grid_text: Option<String>,
+        alt_screen: bool,
+        end_line: u64,
+        changed: GridChange,
+    ) {
+        let Some(sel) = &mut self.selection else {
+            return;
+        };
+        let switched = self.term.modes().alt_screen != alt_screen;
+        if changed.cleared || (switched && sel.touches_grid()) {
+            self.selection = None;
+            return;
+        }
+        let n = changed.scrolled;
+        if n > 0 {
+            sel.map_lines(|line| match line {
+                LineRef::Grid(r) if u64::from(r) < n => LineRef::History(end_line + u64::from(r)),
+                // `r >= n` here and `n` is under `u16::MAX`.
+                LineRef::Grid(r) => LineRef::Grid(r - u16::try_from(n).unwrap_or(r)),
+                history => history,
+            });
+        }
+        self.drop_selection_on_dropped_lines();
+        let Some(before) = grid_text else {
+            return;
+        };
+        // Where grid row 0 went: history, if anything scrolled.
+        let start = if n > 0 {
+            LineRef::History(end_line)
+        } else {
+            LineRef::Grid(0)
+        };
+        if self.clipped_text(SelPoint {
+            line: start,
+            col: 0,
+        }) != Some(before)
+        {
+            self.selection = None;
+        }
+    }
+
+    /// Drops a selection reaching into history lines no longer loaded.
+    fn drop_selection_on_dropped_lines(&mut self) {
+        let first = self.scrollback.first_line();
+        if self
+            .selection
+            .is_some_and(|s| s.touches_history_before(first))
+        {
+            self.selection = None;
+        }
+    }
+
+    /// The text of the selection's cells on grid rows, `None` if it has
+    /// none there.
+    fn grid_selection_text(&self) -> Option<String> {
+        self.selection
+            .filter(Selection::touches_grid)
+            .and_then(|_| {
+                self.clipped_text(SelPoint {
+                    line: LineRef::Grid(0),
+                    col: 0,
+                })
+            })
+    }
+
+    /// The selected text from `from` on.
+    fn clipped_text(&self, from: SelPoint) -> Option<String> {
+        let (start, end) = self.selection?.bounds()?;
+        (end >= from).then(|| self.text_between(start.max(from), end))
     }
 
     /// Whether the agent rang the bell (BEL) since the last call; clears it.
@@ -150,6 +240,10 @@ impl PaneModel {
     pub fn on_resized(&mut self, cols: u16, rows: u16) {
         self.term.resize(cols, rows);
         self.grid_changed();
+        self.drop_selection_on_dropped_lines();
+        if self.selection.is_some_and(|s| s.touches_grid()) {
+            self.selection = None;
+        }
     }
 
     /// The node changed this client's role; only a primary answers queries.
@@ -485,6 +579,12 @@ impl PaneModel {
     /// by `\n`.
     pub fn selection_text(&self) -> Option<String> {
         let (start, end) = self.selection?.bounds()?;
+        Some(self.text_between(start, end))
+    }
+
+    /// The text of cells `start..=end`: one row per line, trailing spaces
+    /// trimmed, joined by `\n`.
+    fn text_between(&self, start: SelPoint, end: SelPoint) -> String {
         let mut cells = Vec::new();
         let mut rows = Vec::new();
         let mut line = Some(start.line);
@@ -495,7 +595,7 @@ impl PaneModel {
             rows.push(selection::row_text(&cells, from, to));
             line = self.next_line(at);
         }
-        Some(rows.join("\n"))
+        rows.join("\n")
     }
 
     pub fn is_selected(&self, line: LineRef, col: u16) -> bool {
@@ -635,15 +735,18 @@ impl PaneModel {
         self.unseen_lines = self.unseen_lines.min(self.scroll_offset);
     }
 
-    /// After the grid changed: history events into the scrollback, the view
-    /// pinned, a selection on the grid dropped, observer replies discarded.
-    fn grid_changed(&mut self) {
+    /// After the grid changed: history events into the scrollback and the
+    /// view pinned, observer replies discarded. Says how many lines
+    /// scrolled into history and whether the saved lines were erased.
+    fn grid_changed(&mut self) -> GridChange {
         if let Some(f) = &mut self.find {
             f.grid_changed();
         }
+        let mut changed = GridChange::default();
         for event in self.term.drain_history() {
             match event {
                 HistoryEvent::Line(line) => {
+                    changed.scrolled += 1;
                     let dropped = self.scrollback.push_back(line);
                     if self.scroll_offset > 0 {
                         self.scroll_offset += 1;
@@ -653,35 +756,20 @@ impl PaneModel {
                         // The view stops at the oldest line still loaded.
                         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
                         self.unseen_lines = self.unseen_lines.min(self.scroll_offset);
-                        let first = self.scrollback.first_line();
-                        if self
-                            .selection
-                            .is_some_and(|s| s.touches_history_before(first))
-                        {
-                            self.selection = None;
-                        }
                     }
                 }
                 HistoryEvent::Cleared => {
+                    changed.cleared = true;
                     self.scrollback.clear();
                     self.scroll_offset = 0;
                     self.unseen_lines = 0;
-                    let first = self.scrollback.first_line();
-                    if self
-                        .selection
-                        .is_some_and(|s| s.touches_history_before(first))
-                    {
-                        self.selection = None;
-                    }
                 }
             }
-        }
-        if self.selection.is_some_and(|s| s.touches_grid()) {
-            self.selection = None;
         }
         if !self.primary {
             self.term.take_replies();
         }
+        changed
     }
 
     fn line_cells(&self, line: LineRef, out: &mut Vec<Cell>) {
@@ -1025,22 +1113,111 @@ mod tests {
         assert_eq!(pane.selection_text(), None);
     }
 
+    fn grid(row: u16, col: u16) -> SelPoint {
+        SelPoint {
+            line: LineRef::Grid(row),
+            col,
+        }
+    }
+
     #[test]
-    fn output_clears_selection_touching_grid_only() {
+    fn output_elsewhere_and_spinner_repaints_keep_a_grid_selection() {
         let mut pane = pane();
+        pane.on_attached(&attach_ok(10, 3, &[], 0));
+        pane.on_output(b"abc def\r\nxyz");
+        pane.select_line(grid(0, 0));
+        pane.on_output(b"\x1b[2;1Hnew row");
+        assert_eq!(pane.selection_text().as_deref(), Some("abc def"));
+        // A spinner repaint, a title, a bell and a cursor move.
+        for frame in ["\u{280b}", "\u{2819}", "\u{2839}"] {
+            pane.on_output(format!("\x1b[3;1H{frame}").as_bytes());
+        }
+        pane.on_output(b"\x1b]2;busy\x07\x07\x1b[1;5H");
+        assert_eq!(pane.selection_text().as_deref(), Some("abc def"));
+        // A history selection is kept too.
         pane.on_attached(&attach_ok(10, 2, &["a", "b"], 0));
-        pane.select_line(SelPoint {
-            line: LineRef::Grid(0),
-            col: 0,
-        });
-        pane.on_output(b"x");
-        assert_eq!(pane.selection_text(), None);
         pane.select_line(SelPoint {
             line: LineRef::History(0),
             col: 0,
         });
         pane.on_output(b"y");
         assert_eq!(pane.selection_text().as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn output_scrolling_the_selection_into_history_keeps_its_text() {
+        let mut pane = pane();
+        pane.on_attached(&attach_ok(10, 2, &["t0"], 0));
+        pane.on_output(b"abc def\r\nxyz");
+        pane.select_start(grid(0, 4));
+        pane.select_extend(grid(1, 1));
+        assert_eq!(pane.selection_text().as_deref(), Some("def\nxy"));
+        // Row 0 scrolls into history (line 1), row 1 moves up to row 0.
+        pane.on_output(b"\r\nnext");
+        assert_eq!(pane.selection_text().as_deref(), Some("def\nxy"));
+        assert!(pane.is_selected(LineRef::History(1), 4));
+        assert!(pane.is_selected(LineRef::Grid(0), 1));
+        assert!(!pane.is_selected(LineRef::Grid(1), 0));
+        // Both rows scroll off.
+        pane.on_output(b"\r\n1\r\n2");
+        assert_eq!(pane.selection_text().as_deref(), Some("def\nxy"));
+        assert!(pane.is_selected(LineRef::History(2), 0));
+    }
+
+    #[test]
+    fn overwriting_selected_cells_clears_the_selection() {
+        let mut pane = pane();
+        pane.on_attached(&attach_ok(10, 3, &[], 0));
+        pane.on_output(b"abc def\r\nxyz");
+        pane.select_word(grid(0, 5));
+        assert_eq!(pane.selection_text().as_deref(), Some("def"));
+        // The same text redrawn keeps it.
+        pane.on_output(b"\x1b[1;5Hdef");
+        assert_eq!(pane.selection_text().as_deref(), Some("def"));
+        pane.on_output(b"\x1b[1;6HX");
+        assert_eq!(pane.selection_text(), None);
+        assert!(!pane.has_selection());
+    }
+
+    #[test]
+    fn erasing_and_resizing_drop_a_grid_selection() {
+        let mut pane = pane();
+        pane.on_attached(&attach_ok(10, 3, &[], 0));
+        pane.on_output(b"abc");
+        pane.select_line(grid(0, 0));
+        // Erasing the screen moves it into history: the selection follows.
+        pane.on_output(b"\x1b[2J");
+        assert_eq!(pane.selection_text().as_deref(), Some("abc"));
+        assert!(pane.is_selected(LineRef::History(0), 0));
+        pane.on_output(b"\x1b[1;1Habc");
+        pane.select_line(grid(0, 0));
+        // Erasing the line clears it.
+        pane.on_output(b"\x1b[1;1H\x1b[2K");
+        assert!(!pane.has_selection());
+        pane.on_output(b"\x1b[1;1Habc");
+        pane.select_line(grid(0, 0));
+        pane.on_resized(12, 3);
+        assert!(!pane.has_selection());
+        // Saved lines erased (CSI 3 J) drop a selection reaching into them.
+        pane.on_attached(&attach_ok(10, 2, &["a"], 0));
+        pane.select_line(SelPoint {
+            line: LineRef::History(0),
+            col: 0,
+        });
+        pane.on_output(b"\x1b[3J");
+        assert!(!pane.has_selection());
+    }
+
+    #[test]
+    fn an_empty_drag_start_survives_output_and_scrolls_with_it() {
+        let mut pane = pane();
+        pane.on_attached(&attach_ok(10, 2, &[], 0));
+        pane.on_output(b"abc def\r\nxyz");
+        pane.select_start(grid(0, 4));
+        pane.on_output(b"\x1b[2;1Hxyz");
+        assert!(pane.has_selection());
+        pane.select_extend(grid(0, 6));
+        assert_eq!(pane.selection_text().as_deref(), Some("def"));
     }
 
     #[test]

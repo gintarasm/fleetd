@@ -274,6 +274,31 @@ fn drag_selects_and_cmd_c_copies(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_drag_select_survives_agent_output_in_between(cx: &mut TestAppContext) {
+    let mut model = blank_model();
+    model.on_output(b"hello world\r\nsecond line\r\n");
+    let (view, _sink, cx) = pane(cx, model);
+    let (from, mid, to) = (
+        cell(&view, cx, 2, 0),
+        cell(&view, cx, 4, 0),
+        cell(&view, cx, 5, 1),
+    );
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(mid, MouseButton::Left, Modifiers::none());
+    // A spinner repaints on another row mid-drag.
+    view.update(cx, |v, _| {
+        v.model().on_output(b"\x1b[5;1H\xe2\xa0\x8b working")
+    });
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    view.update(cx, |v, _| v.model().on_output(b"\x1b[5;1H\xe2\xa0\x99"));
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    assert_eq!(selected(&view, cx).as_deref(), Some("llo world\nsecond"));
+    cx.simulate_keystrokes("cmd-c");
+    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(clip.as_deref(), Some("llo world\nsecond"));
+}
+
+#[gpui::test]
 fn copying_flashes_copied_for_a_moment(cx: &mut TestAppContext) {
     let mut model = blank_model();
     model.on_output(b"hello world");

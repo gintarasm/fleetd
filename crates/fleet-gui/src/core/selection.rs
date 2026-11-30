@@ -97,6 +97,19 @@ impl Selection {
             .is_some_and(|(_, end)| matches!(end.line, LineRef::Grid(_)))
     }
 
+    /// Moves every end of the selection to the line `f` gives for it (the
+    /// grid scrolled lines into history).
+    pub fn map_lines(&mut self, f: impl Fn(LineRef) -> LineRef) {
+        for p in [
+            &mut self.anchor.0,
+            &mut self.anchor.1,
+            &mut self.head.0,
+            &mut self.head.1,
+        ] {
+            p.line = f(p.line);
+        }
+    }
+
     /// Whether any selected cell is on a history line older than `abs`.
     pub fn touches_history_before(&self, abs: u64) -> bool {
         self.bounds()
