@@ -2,7 +2,10 @@
 //! pane, drawn by
 //! [`TerminalElement`](crate::app::terminal_element::TerminalElement).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -27,6 +30,7 @@ use crate::core::drop_paste::{
 };
 use crate::core::feedback::{self, Tween};
 use crate::core::keys::{encode_key, encode_paste};
+use crate::core::links::LinkTarget;
 use crate::core::mouse::encode_focus;
 use crate::core::pane::{PaneModel, ViewScroll};
 use crate::core::scroll_feedback::{Fade, end_jumps_to_bottom};
@@ -86,7 +90,7 @@ pub(crate) struct GridLayout {
 }
 
 /// A header button, asking the workspace to act on this pane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
     SplitRight,
     SplitDown,
@@ -110,9 +114,11 @@ pub enum PaneEvent {
     /// Remove, in the header or the summary bar: forgets the ended agent.
     Remove,
     /// A right-click asks for the pane's context menu: on the header, or
-    /// on the grid (`on_grid`) while the agent does not take the mouse.
+    /// on the grid (`on_grid`) while the agent does not take the mouse,
+    /// with the link right-clicked, if any (ADR 0151).
     ContextMenu {
         on_grid: bool,
+        link: Option<LinkTarget>,
     },
     /// A message for the toast (a drop or paste that cannot work here).
     Notice(&'static str),
@@ -185,6 +191,15 @@ pub struct PaneView {
     pub(crate) editor: String,
     /// The link under the pointer while ⌘ is held: its line and columns.
     hover: Option<(LineRef, u16, u16)>,
+    /// Whether paths were files, while ⌘ is held: hovering probes the disk
+    /// once per path, not on every move.
+    file_probes: RefCell<HashMap<PathBuf, bool>>,
+    /// The pointer was over the grid's hitbox at its last move (nothing in
+    /// front of it).
+    pointer_over: bool,
+    /// The cell last reported to an any-motion program (DECSET 1003), while
+    /// the pointer stays on the grid.
+    motion_at: Option<(u16, u16)>,
     /// Runs a command that opens a file, and the one to run when that
     /// cannot start (replaced in tests).
     pub(crate) open_file: Arc<dyn Fn(Vec<String>, Vec<String>)>,
@@ -271,6 +286,9 @@ impl PaneView {
             flashes: 0,
             editor: config.editor.clone(),
             hover: None,
+            file_probes: RefCell::default(),
+            pointer_over: false,
+            motion_at: None,
             open_file: Arc::new(spawn_opener),
             find: None,
             paste_dir: std::env::temp_dir(),
@@ -433,12 +451,12 @@ impl PaneView {
         &self.focus
     }
 
-    /// Some text is selected (the context menu's Copy).
     /// The agent asked for bracketed paste (Send to Agents…, ADR 0083).
     pub fn bracketed_paste(&self) -> bool {
         self.model().terminal().modes().bracketed_paste
     }
 
+    /// Some text is selected (the context menu's Copy).
     pub fn has_selection(&self) -> bool {
         self.model().has_selection()
     }

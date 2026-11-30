@@ -2,21 +2,26 @@
 
 use std::ops::Range;
 
-use fleet_term::CursorShape;
 use gpui::{Bounds, Context, Pixels, Point, UTF16Selection, Window, point, size};
 
 use super::PaneView;
 use crate::core::pane::PaneModel;
 
 /// Where the IME's marked text goes (and its candidate window): the
-/// cursor cell when the cursor shows, else the top left. `(col, row)`.
+/// cursor cell, kept on the grid, while the view is live, else the top
+/// left. `(col, row)`. A hidden cursor counts: Ink apps hide theirs
+/// (`?25l`) but keep it on their input line.
 pub(crate) fn ime_cell(model: &PaneModel) -> (u16, u16) {
-    let cursor = model.terminal().cursor_view();
-    if model.scroll_offset() == 0 && cursor.shape != CursorShape::Hidden {
-        (cursor.col, cursor.row)
-    } else {
-        (0, 0)
+    if model.scroll_offset() != 0 {
+        return (0, 0);
     }
+    let term = model.terminal();
+    let cursor = term.cursor_view();
+    let (cols, rows) = term.size();
+    (
+        cursor.col.min(cols.saturating_sub(1)),
+        cursor.row.min(rows.saturating_sub(1)),
+    )
 }
 
 impl PaneView {

@@ -787,7 +787,8 @@ impl TerminalElement {
 
     /// Routes this frame's mouse events to the view: presses and the wheel
     /// over the grid, unless something in front covers it; moves and
-    /// releases anywhere, for a drag in progress.
+    /// releases anywhere, for a drag in progress (moves say whether the
+    /// grid is uncovered under the pointer, for hover and motion reports).
     fn listen_to_mouse(&self, hitbox: Hitbox, window: &mut Window) {
         let view = self.view.clone();
         let down = hitbox.clone();
@@ -797,9 +798,11 @@ impl TerminalElement {
             }
         });
         let view = self.view.clone();
+        let over = hitbox.clone();
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble {
-                view.update(cx, |v, cx| v.mouse_move(ev, window, cx));
+                let over = over.is_hovered(window);
+                view.update(cx, |v, cx| v.mouse_move(ev, over, window, cx));
             }
         });
         let view = self.view.clone();
