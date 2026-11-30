@@ -3,8 +3,12 @@
 //! (read-only, ADR 0135), Projects and Keys) beside a scrolling pane of
 //! grouped rows. Every control writes its `[gui]` key of `config.toml` at
 //! once and takes effect live ([`AppState::change_settings`]); text fields
-//! apply on Return or when they lose focus. What each control changes is
-//! `core::settings`; this only draws it.
+//! apply on Return or when they lose focus. Every `[gui]` key has a control
+//! but `presets`, which Roles supersede (#258). Under the sidebar, Open
+//! config.toml. What each control changes is `core::settings`; this only
+//! draws it.
+
+use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -16,9 +20,10 @@ use gpui::{
 };
 
 use super::app_state::AppState;
+use super::connect::{switch_fleetd, target_label};
 use super::controls::{
-    ButtonKind, SettingRow, button, error_text, focus_ring, move_focus, return_is_not_a_click,
-    setting_group, setting_row, tab_stop,
+    ButtonKind, SettingRow, SliderTrack, button, error_text, focus_ring, move_focus,
+    return_is_not_a_click, setting_group, setting_row, slider, tab_stop,
 };
 use super::keymap::ClosePane;
 use super::native;
@@ -28,11 +33,12 @@ use super::theme::{Theme, Typography, current as theme};
 use crate::core::cursor_blink::BlinkChoice;
 use crate::core::glass::GlassChoice;
 use crate::core::keyboard_nav::{Axis, arrow_step, step_choice};
+use crate::core::links::editor_command;
 use crate::core::roles::{Group, PRESETS_NOTE, Role, source_name};
 use crate::core::settings::{
     BLUR_MAX, BLUR_MIN, BLUR_STEP, Change, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP,
     MotionChoice, OPACITY_MAX, OPACITY_MIN, OPACITY_STEP, OptionAsMeta, SHORTCUTS, Section,
-    ThemeChoice, key_label, parse_command_line,
+    ThemeChoice, key_label, parse_command_line, slider_fraction, slider_value,
 };
 use crate::core::state::SavedFrame;
 use crate::core::style::{chrome, radius, space, text};
@@ -142,13 +148,20 @@ pub enum TextSetting {
     FontFamily,
     DefaultCommand,
     DefaultDir,
+    /// Agents › Open files with: `[gui] editor`.
+    Editor,
 }
 
-const TEXT_SETTINGS: [TextSetting; 3] = [
+const TEXT_SETTINGS: [TextSetting; 4] = [
     TextSetting::FontFamily,
     TextSetting::DefaultCommand,
     TextSetting::DefaultDir,
+    TextSetting::Editor,
 ];
+
+/// What Open config.toml runs: the command line, and the one to try when
+/// it cannot start.
+type Opener = Rc<dyn Fn(Vec<String>, Vec<String>)>;
 
 pub struct SettingsWindow {
     pub(crate) app: Entity<AppState>,
@@ -159,6 +172,12 @@ pub struct SettingsWindow {
     pub(crate) font_family: Entity<TextField>,
     pub(crate) command: Entity<TextField>,
     pub(crate) folder: Entity<TextField>,
+    pub(crate) editor: Entity<TextField>,
+    /// The Blur and Window opacity sliders' tracks.
+    blur_track: SliderTrack,
+    opacity_track: SliderTrack,
+    /// Opens config.toml (a stand-in in tests).
+    open_file: Opener,
     /// Settings › Roles lists the roles from this folder (its project
     /// roles), one of `roles_dirs`.
     pub(crate) roles_dir: String,
@@ -207,8 +226,10 @@ impl SettingsWindow {
         let folder = cx.new(|cx| {
             TextField::new(c.default_dir.clone(), "The most recent folder", cx).tab_stop()
         });
+        let editor =
+            cx.new(|cx| TextField::new(c.editor.clone(), "$VISUAL, then $EDITOR", cx).tab_stop());
         let mut subs = vec![cx.observe(&app, |_, _, cx| cx.notify())];
-        for (field, which) in [&font_family, &command, &folder]
+        for (field, which) in [&font_family, &command, &folder, &editor]
             .into_iter()
             .zip(TEXT_SETTINGS)
         {
@@ -232,6 +253,12 @@ impl SettingsWindow {
             font_family,
             command,
             folder,
+            editor,
+            blur_track: SliderTrack::default(),
+            opacity_track: SliderTrack::default(),
+            open_file: Rc::new(|argv, fallback| {
+                super::pane_view::spawn_opener(argv, fallback);
+            }),
             roles_dir,
             roles_dirs,
             error: None,
@@ -301,6 +328,7 @@ impl SettingsWindow {
             TextSetting::FontFamily => &self.font_family,
             TextSetting::DefaultCommand => &self.command,
             TextSetting::DefaultDir => &self.folder,
+            TextSetting::Editor => &self.editor,
         }
     }
 
@@ -381,6 +409,13 @@ impl SettingsWindow {
             TextSetting::DefaultCommand => {
                 parse_command_line(&self.field_text(which, cx)).map(Change::DefaultCommand)
             }
+            // Blank is allowed: $VISUAL, then $EDITOR.
+            TextSetting::Editor => {
+                let line = self.field_text(which, cx);
+                shell_words::split(&line)
+                    .map(|_| Change::Editor(line))
+                    .map_err(|e| format!("cannot parse the command: {e}"))
+            }
         };
         let result = change.and_then(|change| {
             self.app
@@ -398,10 +433,53 @@ impl SettingsWindow {
             TextSetting::FontFamily => c.font_family.clone(),
             TextSetting::DefaultDir => c.default_dir.clone(),
             TextSetting::DefaultCommand => shell_words::join(&c.default_command),
+            TextSetting::Editor => c.editor.clone(),
         };
         let field = self.field(which).clone();
         if field.read(cx).text() != text {
             field.update(cx, |f, cx| f.set_text(text, cx));
+        }
+    }
+
+    /// Opens `config.toml` with something else than `open` (for tests).
+    pub fn set_opener(&mut self, open: impl Fn(Vec<String>, Vec<String>) + 'static) {
+        self.open_file = Rc::new(open);
+    }
+
+    /// Opens `config.toml` in `[gui] editor`, or the default text editor;
+    /// a missing file is made (an empty `[gui]`) so there is one to open.
+    fn open_config(&mut self, cx: &mut Context<Self>) {
+        let (dir, editor) = {
+            let a = self.app.read(cx);
+            (a.state_dir().to_owned(), a.config().editor.clone())
+        };
+        let path = dir.join("config.toml");
+        if !path.exists()
+            && let Err(e) = crate::core::config::save_gui_values(&dir, Vec::new())
+        {
+            self.error = Some(format!("cannot make {}: {e}", path.display()));
+            cx.notify();
+            return;
+        }
+        let editor = Some(editor.trim()).filter(|e| !e.is_empty());
+        (self.open_file)(
+            editor_command(editor, &path, None, None),
+            editor_command(None, &path, None, None),
+        );
+    }
+
+    /// Where the app is connected, as Agents › Connection shows it.
+    pub fn connection_label(&self, cx: &App) -> String {
+        target_label(self.app.read(cx).target())
+    }
+
+    /// The value shown beside the `blur` or `opacity` slider.
+    pub fn slider_label(&self, id: &str, cx: &App) -> String {
+        let c = self.app.read(cx).config();
+        match id {
+            "blur" => format!("{} pt", c.blur),
+            "opacity" => format!("{} %", (c.window_opacity * 100.0).round()),
+            _ => String::new(),
         }
     }
 
@@ -520,16 +598,36 @@ impl SettingsWindow {
                 this.step_section(step, cx);
                 cx.stop_propagation();
             }));
+        // Open config.toml: only the local file can be opened here.
+        let local = *self.app.read(cx).target() == Target::Local;
+        let footer = local.then(|| {
+            tab_stop(
+                button(
+                    "open-config",
+                    "Open config.toml",
+                    theme,
+                    ButtonKind::Secondary,
+                    true,
+                ),
+                theme,
+            )
+            // After the section's controls in the Tab order.
+            .tab_index(1)
+            .debug_selector(|| "open-config".to_owned())
+            .on_click(cx.listener(|this, _, _, cx| this.open_config(cx)))
+        });
         div()
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
+            .justify_between()
             .p(px(space::SM))
             .border_r_1()
             .border_color(theme.separator)
             .child(list)
+            .children(footer)
     }
 
     /// A segmented control (ADR 0101): one Tab stop; ← and → pick the
@@ -650,6 +748,65 @@ impl SettingsWindow {
                 Some(_) => {}
                 None => return,
             }
+            cx.stop_propagation();
+        }))
+    }
+
+    /// A slider with its value beside it (#258): one Tab stop; ← and ↓
+    /// step down, → and ↑ up. A press or drag on the track sets the value
+    /// under it, snapped to the step.
+    fn slider_control(&self, s: Slider, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Slider {
+            id,
+            value,
+            range: (min, max, step),
+            enabled,
+            change,
+        } = s;
+        let track = match id {
+            "blur" => &self.blur_track,
+            _ => &self.opacity_track,
+        };
+        let view = cx.entity().downgrade();
+        let bar = slider(
+            id,
+            slider_fraction(value, min, max),
+            enabled,
+            track,
+            theme,
+            move |f, _, cx| {
+                let v = slider_value(f, min, max, step);
+                let _ = view.update(cx, |this, cx| this.change(change(v), cx));
+            },
+        );
+        let label = self.slider_label(id, cx);
+        let row = div()
+            .id(SharedString::from(format!("{id}-control")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(space::MD))
+            .rounded(px(radius::MD))
+            .child(bar)
+            .child(
+                div()
+                    .min_w(px(48.))
+                    .text_color(if enabled { theme.text } else { theme.tertiary })
+                    .debug_selector(move || format!("{id}-value"))
+                    .child(SharedString::from(label)),
+            );
+        if !enabled {
+            return row;
+        }
+        tab_stop(row, theme).on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+            let Some(d) = arrow_step(
+                &ev.keystroke.key,
+                ev.keystroke.modifiers.modified(),
+                Axis::Stepper,
+            ) else {
+                return;
+            };
+            this.change(change(value + d as f32 * step), cx);
             cx.stop_propagation();
         }))
     }
@@ -777,30 +934,40 @@ impl SettingsWindow {
             theme,
             cx,
         );
-        let blur = self.stepper(
-            Stepper {
+        let blur = self.slider_control(
+            Slider {
                 id: "blur",
-                value: format!("{} pt", c.blur),
-                can_down: !solid && c.blur > BLUR_MIN,
-                can_up: !solid && c.blur < BLUR_MAX,
+                value: c.blur,
+                range: (BLUR_MIN, BLUR_MAX, BLUR_STEP),
+                enabled: !solid,
+                change: Change::Blur,
             },
             theme,
             cx,
-            move |this, sign, cx| this.change(Change::Blur(c.blur + sign * BLUR_STEP), cx),
         );
-        let opacity = c.window_opacity;
-        let opacity_stepper = self.stepper(
-            Stepper {
+        let opacity_slider = self.slider_control(
+            Slider {
                 id: "opacity",
-                value: format!("{} %", (opacity * 100.0).round()),
-                can_down: !solid && opacity > OPACITY_MIN,
-                can_up: !solid && opacity < OPACITY_MAX,
+                value: c.window_opacity,
+                range: (OPACITY_MIN, OPACITY_MAX, OPACITY_STEP),
+                enabled: !solid,
+                change: Change::WindowOpacity,
             },
             theme,
             cx,
-            move |this, sign, cx| {
-                this.change(Change::WindowOpacity(opacity + sign * OPACITY_STEP), cx);
+        );
+        let marks = self.choices(
+            Choices {
+                id: "agent-marks",
+                all: &[false, true],
+                current: c.agent_emoji,
+                enabled: true,
+                label: |emoji| if emoji { "Emoji" } else { "Colour" },
+                selector: |emoji| format!("agent-marks-{}", if emoji { "Emoji" } else { "Colour" }),
+                pick: |this, emoji, cx| this.change(Change::AgentEmoji(emoji), cx),
             },
+            theme,
+            cx,
         );
         // Liquid glass (ADR 0049): macOS 26 only, and not under Reduce
         // Transparency.
@@ -832,10 +999,16 @@ impl SettingsWindow {
             .row(setting_row("glass", "Liquid glass", glass, theme).hint(glass_hint))
             .row(setting_row("blur", "Blur", blur, theme).maybe_hint(solid_hint))
             .row(
-                setting_row("opacity", "Window opacity", opacity_stepper, theme)
+                setting_row("opacity", "Window opacity", opacity_slider, theme)
                     .maybe_hint(solid_hint),
             );
-        vec![window.into_any_element()]
+        let agents = setting_group("appearance-agents", theme)
+            .title("Agents")
+            .row(
+                setting_row("agent-marks", "Agent marks", marks, theme)
+                    .hint("Each agent's mark in the sidebar and its pane header"),
+            );
+        vec![window.into_any_element(), agents.into_any_element()]
     }
 
     fn terminal(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -948,7 +1121,53 @@ impl SettingsWindow {
                     .hint("New agent's folder; empty: the most recent one")
                     .maybe_note(self.error_note(TextSetting::DefaultDir, theme)),
             );
-        vec![new_agents.into_any_element()]
+        let files = setting_group("agents-files", theme).title("Files").row(
+            setting_row(
+                "editor",
+                "Open files with",
+                self.text_field(TextSetting::Editor),
+                theme,
+            )
+            .hint("⌘-click on a path opens it with this command line")
+            .maybe_note(self.error_note(TextSetting::Editor, theme)),
+        );
+        let change = tab_stop(
+            button(
+                "connection-change",
+                "Change…",
+                theme,
+                ButtonKind::Secondary,
+                true,
+            ),
+            theme,
+        )
+        .debug_selector(|| "connection-change".to_owned())
+        .on_click(|_, _, cx| switch_fleetd(cx));
+        let target = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(space::MD))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.secondary)
+                    .debug_selector(|| "connection-target".to_owned())
+                    .child(SharedString::from(self.connection_label(cx))),
+            )
+            .child(change);
+        let connection = setting_group("agents-connection", theme)
+            .title("Connection")
+            .row(
+                setting_row("connection", "fleetd", target, theme)
+                    .hint("Where agents run; Change… opens the Connect sheet"),
+            );
+        vec![
+            new_agents.into_any_element(),
+            files.into_any_element(),
+            connection.into_any_element(),
+        ]
     }
 
     /// Settings › Roles (ADR 0135): every role the daemon lists, read-only,
@@ -1199,6 +1418,16 @@ struct Stepper {
     value: String,
     can_down: bool,
     can_up: bool,
+}
+
+/// What a slider sets ([`SettingsWindow::slider_control`]).
+struct Slider {
+    id: &'static str,
+    value: f32,
+    /// Its least, greatest and step.
+    range: (f32, f32, f32),
+    enabled: bool,
+    change: fn(f32) -> Change,
 }
 
 /// One segment or tab: filled when selected.
