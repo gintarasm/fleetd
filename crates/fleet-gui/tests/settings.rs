@@ -7,8 +7,8 @@ use fleet_gui::core::config::{GuiConfig, load_config};
 use fleet_gui::core::cursor_blink::BlinkChoice;
 use fleet_gui::core::glass::GlassChoice;
 use fleet_gui::core::settings::{
-    BLUR_MAX, BLUR_MIN, Change, FONT_SIZE_MAX, FONT_SIZE_MIN, MotionChoice, OPACITY_MAX,
-    OPACITY_MIN, OptionAsMeta, SHORTCUTS, Section, ThemeChoice, key_label, parse_command_line,
+    BLUR_MAX, BLUR_MIN, Change, FONT_SIZE_MAX, FONT_SIZE_MIN, KeyGroup, MotionChoice, OPACITY_MAX,
+    OPACITY_MIN, OptionAsMeta, SHORTCUTS, Section, ShortcutRow, ThemeChoice, parse_command_line,
     save_changes, slider_fraction, slider_value,
 };
 use fleet_gui::core::theme::Appearance;
@@ -234,13 +234,40 @@ fn sections_step_without_wrapping() {
 }
 
 #[test]
-fn shortcuts_are_listed_with_mac_symbols() {
-    assert_eq!(key_label("cmd-shift-d"), "⇧⌘D");
-    assert_eq!(key_label("cmd-alt-left"), "⌥⌘←");
-    assert_eq!(key_label("cmd-shift-enter"), "⇧⌘↩");
-    assert_eq!(key_label("cmd-,"), "⌘,");
-    assert!(SHORTCUTS.iter().any(|s| s.keys == "cmd-,"));
+fn shortcuts_are_grouped_in_the_lists_order() {
+    let titles: Vec<_> = KeyGroup::ALL.iter().map(|g| g.title()).collect();
+    assert_eq!(titles, ["Agents", "Panes", "Tabs", "Terminal", "App"]);
+    for group in KeyGroup::ALL {
+        assert!(SHORTCUTS.iter().any(|s| s.group == group), "{group:?}");
+    }
     assert!(SHORTCUTS.iter().all(|s| !s.what.is_empty()));
+    let mut actions: Vec<_> = SHORTCUTS.iter().map(|s| s.action).collect();
+    actions.sort_unstable();
+    actions.dedup();
+    assert_eq!(actions.len(), SHORTCUTS.len(), "each action once");
+}
+
+#[test]
+fn the_keys_filter_matches_words_of_the_text_group_and_keys() {
+    let row = ShortcutRow {
+        group: KeyGroup::Panes,
+        action: "fleet::SplitDown",
+        what: "Split down",
+    };
+    for query in [
+        "",
+        "  ",
+        "split",
+        "SPLIT dow",
+        "down split",
+        "panes",
+        "⇧⌘D",
+        "⌘d",
+    ] {
+        assert!(row.matches("⇧⌘D", query), "{query:?}");
+    }
+    assert!(!row.matches("⇧⌘D", "split right"));
+    assert!(!row.matches("⇧⌘D", "tabs"));
 }
 
 #[test]

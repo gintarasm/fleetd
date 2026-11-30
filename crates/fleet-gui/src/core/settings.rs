@@ -390,69 +390,148 @@ pub fn parse_command_line(line: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// A keyboard shortcut, as listed in the Keys section.
+/// A group of the Keys section, in the list's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyGroup {
+    Agents,
+    Panes,
+    Tabs,
+    Terminal,
+    App,
+}
+
+impl KeyGroup {
+    pub const ALL: [KeyGroup; 5] = [
+        KeyGroup::Agents,
+        KeyGroup::Panes,
+        KeyGroup::Tabs,
+        KeyGroup::Terminal,
+        KeyGroup::App,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            KeyGroup::Agents => "Agents",
+            KeyGroup::Panes => "Panes",
+            KeyGroup::Tabs => "Tabs",
+            KeyGroup::Terminal => "Terminal",
+            KeyGroup::App => "App",
+        }
+    }
+}
+
+/// A keyboard shortcut, as listed in the Keys section. Its keys are not
+/// here: they are read from the keymap when shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShortcutRow {
-    /// The binding, in gpui's keystroke syntax (`cmd-shift-d`).
-    pub keys: &'static str,
+    pub group: KeyGroup,
+    /// The bound action's name (`fleet::SplitDown`).
+    pub action: &'static str,
     pub what: &'static str,
 }
 
-const fn row(keys: &'static str, what: &'static str) -> ShortcutRow {
-    ShortcutRow { keys, what }
-}
-
-/// The app's shortcuts (`app::keymap` binds them; its tests check that
-/// every one listed here is bound).
-pub const SHORTCUTS: &[ShortcutRow] = &[
-    row("cmd-n", "New agent"),
-    row("cmd-t", "New terminal"),
-    row("cmd-d", "Split right"),
-    row("cmd-shift-d", "Split down"),
-    row("cmd-w", "Close pane"),
-    row("cmd-shift-enter", "Maximize or restore pane"),
-    row("cmd-r", "Restart the pane's agent"),
-    row("cmd-1", "Focus pane 1 (to 4: ⌘4)"),
-    row("cmd-alt-left", "Focus the pane to the left"),
-    row("cmd-alt-right", "Focus the pane to the right"),
-    row("cmd-alt-up", "Focus the pane above"),
-    row("cmd-alt-down", "Focus the pane below"),
-    row("cmd-c", "Copy"),
-    row("cmd-v", "Paste"),
-    row("cmd-+", "Bigger font (all panes, not saved)"),
-    row("cmd--", "Smaller font"),
-    row("cmd-0", "Font size from Settings"),
-    row("cmd-,", "Settings"),
-    row("cmd-q", "Quit (agents keep running)"),
-];
-
-/// A binding in the macOS menu notation: `cmd-shift-d` is `⇧⌘D`.
-pub fn key_label(keys: &str) -> String {
-    let mut parts: Vec<&str> = keys.split('-').collect();
-    // `cmd--` is ⌘ and the minus key.
-    let key = if keys.ends_with("--") {
-        parts.truncate(parts.len().saturating_sub(2));
-        "-"
-    } else {
-        parts.pop().unwrap_or("")
-    };
-    let mut out = String::new();
-    for (name, sym) in [("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘")] {
-        if parts.contains(&name) {
-            out.push_str(sym);
-        }
+impl ShortcutRow {
+    /// Whether the Keys filter keeps this row: each word of `query` is in
+    /// what it does, its group's title or `keys` (its glyphs), in any case.
+    pub fn matches(&self, keys: &str, query: &str) -> bool {
+        let text = format!("{} {} {keys}", self.what, self.group.title()).to_lowercase();
+        query
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| text.contains(word))
     }
-    let key = match key {
-        "left" => "←".to_owned(),
-        "right" => "→".to_owned(),
-        "up" => "↑".to_owned(),
-        "down" => "↓".to_owned(),
-        "enter" => "↩".to_owned(),
-        "tab" => "⇥".to_owned(),
-        "escape" => "⎋".to_owned(),
-        "space" => "Space".to_owned(),
-        k => k.to_uppercase(),
-    };
-    out.push_str(&key);
-    out
 }
+
+const fn row(group: KeyGroup, action: &'static str, what: &'static str) -> ShortcutRow {
+    ShortcutRow {
+        group,
+        action,
+        what,
+    }
+}
+
+use KeyGroup::{Agents, App, Panes, Tabs, Terminal};
+
+/// The app's shortcuts. `app::keymap` binds them; the Settings window's
+/// tests check that every one listed here is bound, and that every
+/// context-free, workspace and terminal binding is listed here.
+pub const SHORTCUTS: &[ShortcutRow] = &[
+    row(Agents, "fleet::NewAgent", "New agent"),
+    row(Agents, "fleet::NewTerminal", "New terminal"),
+    row(Agents, "fleet::RestartPane", "Restart the pane's agent"),
+    row(Agents, "fleet::KillPane", "Kill the pane's agent"),
+    row(
+        Agents,
+        "fleet::SaveOutput",
+        "Save the pane's agent's output",
+    ),
+    row(
+        Agents,
+        "fleet::ShowChanges",
+        "Show the pane's agent's changes",
+    ),
+    row(Agents, "fleet::SendToAgents", "Send to agents"),
+    row(
+        Agents,
+        "fleet::SearchAllAgents",
+        "Search every agent's output",
+    ),
+    row(Agents, "fleet::NextNeedsYou", "Next agent that needs you"),
+    row(Agents, "fleet::NextAgent", "Next agent"),
+    row(Agents, "fleet::PreviousAgent", "Previous agent"),
+    row(Agents, "fleet::FocusFilter", "Filter the sidebar"),
+    row(Panes, "fleet::SplitRight", "Split right"),
+    row(Panes, "fleet::SplitDown", "Split down"),
+    row(
+        Panes,
+        "fleet::ClosePane",
+        "Close pane (the agent keeps running)",
+    ),
+    row(Panes, "fleet::ReopenClosedPane", "Reopen the closed pane"),
+    row(Panes, "fleet::ToggleMaximize", "Maximize or restore pane"),
+    row(Panes, "fleet::FocusPane1", "Focus pane 1"),
+    row(Panes, "fleet::FocusPane2", "Focus pane 2"),
+    row(Panes, "fleet::FocusPane3", "Focus pane 3"),
+    row(Panes, "fleet::FocusPane4", "Focus pane 4"),
+    row(Panes, "fleet::FocusLeft", "Focus the pane to the left"),
+    row(Panes, "fleet::FocusRight", "Focus the pane to the right"),
+    row(Panes, "fleet::FocusUp", "Focus the pane above"),
+    row(Panes, "fleet::FocusDown", "Focus the pane below"),
+    row(Tabs, "fleet::NewTab", "New tab"),
+    row(Tabs, "fleet::CloseTab", "Close tab"),
+    row(Tabs, "fleet::NextTab", "Next tab"),
+    row(Tabs, "fleet::PrevTab", "Previous tab"),
+    row(Tabs, "fleet::SelectTab", "Show tab 1 to 9"),
+    row(Terminal, "fleet::Copy", "Copy"),
+    row(Terminal, "fleet::Paste", "Paste"),
+    row(Terminal, "fleet::SelectAll", "Select all"),
+    row(Terminal, "fleet::Find", "Find"),
+    row(Terminal, "fleet::FindNext", "Find next"),
+    row(
+        Terminal,
+        "fleet::FindPrevious",
+        "Find previous (while finding)",
+    ),
+    row(Terminal, "fleet::ScrollPageUp", "Scroll up a page"),
+    row(Terminal, "fleet::ScrollPageDown", "Scroll down a page"),
+    row(Terminal, "fleet::ScrollToTop", "Scroll to the top"),
+    row(Terminal, "fleet::ScrollToBottom", "Scroll to the bottom"),
+    row(Terminal, "fleet::ClearScrollback", "Clear the scrollback"),
+    row(App, "fleet::CommandPalette", "Command palette"),
+    row(App, "fleet::SwitchProject", "Switch project"),
+    row(App, "fleet::ToggleGraph", "Show or hide the graph"),
+    row(
+        App,
+        "fleet::OpenAgentPanel",
+        "Graph: open the agent's panel",
+    ),
+    row(App, "fleet::OpenInMainView", "Graph: open in the main view"),
+    row(App, "fleet::ToggleChildren", "Graph: show or hide children"),
+    row(App, "fleet::BackToGraph", "Graph: back from the panel"),
+    row(App, "fleet::ZoomIn", "Bigger font (all panes, not saved)"),
+    row(App, "fleet::ZoomOut", "Smaller font"),
+    row(App, "fleet::ZoomReset", "Font size from Settings"),
+    row(App, "fleet::OpenSettings", "Settings"),
+    row(App, "fleet::ShowShortcuts", "Shortcut cheat sheet"),
+    row(App, "fleet::Quit", "Quit (agents keep running)"),
+];
