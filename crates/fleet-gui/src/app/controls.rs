@@ -1,13 +1,16 @@
 //! Shared controls in the macOS style: push buttons, sheet cards, field
 //! labels and list rows, drawn with the theme's tokens.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Action, Animation, AnimationExt, AnyElement, App, AppContext, BoxShadow, Context, Div,
-    ElementId, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Render, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    Action, Animation, AnimationExt, AnyElement, App, AppContext, Bounds, BoxShadow, Context,
+    DispatchPhase, Div, ElementId, Global, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
+    RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, canvas, div,
     point, px,
 };
 
@@ -417,6 +420,134 @@ impl RedrawTimer {
         });
         self.0 = Some((due, task));
     }
+}
+
+/// How wide a slider's track is drawn.
+pub const SLIDER_WIDTH: f32 = 200.0;
+const SLIDER_KNOB: f32 = 16.0;
+const SLIDER_LINE: f32 = 4.0;
+
+/// What a slider calls with the fraction of its track pressed or dragged to.
+type SliderSet = Rc<dyn Fn(f32, &mut Window, &mut App)>;
+
+/// A slider's track as last drawn, and whether a drag holds it; kept by
+/// the view across frames.
+#[derive(Clone, Default)]
+pub struct SliderTrack {
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    dragging: Rc<Cell<bool>>,
+}
+
+impl SliderTrack {
+    /// The fraction of the track at window x `x`: 0 under the knob's
+    /// centre at the left end, 1 at the right end.
+    fn fraction_at(&self, x: Pixels) -> f32 {
+        let b = self.bounds.get();
+        let span = f32::from(b.size.width) - SLIDER_KNOB;
+        if span <= 0.0 {
+            return 0.0;
+        }
+        ((f32::from(x - b.origin.x) - SLIDER_KNOB / 2.0) / span).clamp(0.0, 1.0)
+    }
+}
+
+/// A horizontal slider (#258): a line filled up to `fraction`, with a
+/// knob. A press sets the value under it and a drag follows, each calling
+/// `set` with the fraction of the track; disabled, it is dimmed and takes
+/// neither. The caller makes it a Tab stop and adds the arrow keys. Drawn
+/// with the debug selector `<id>-slider`.
+pub fn slider(
+    id: &'static str,
+    fraction: f32,
+    enabled: bool,
+    track: &SliderTrack,
+    theme: &Theme,
+    set: impl Fn(f32, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let f = fraction.clamp(0.0, 1.0);
+    let knob_x = f * (SLIDER_WIDTH - SLIDER_KNOB);
+    let line_y = (chrome::CONTROL_HEIGHT - SLIDER_LINE) / 2.0;
+    let knob_y = (chrome::CONTROL_HEIGHT - SLIDER_KNOB) / 2.0;
+    let set: SliderSet = Rc::new(set);
+    let bounds = track.bounds.clone();
+    let follow = track.clone();
+    let follow_set = set.clone();
+    let el = div()
+        .id(id)
+        .debug_selector(move || format!("{id}-slider"))
+        .relative()
+        .flex_none()
+        .w(px(SLIDER_WIDTH))
+        .h(px(chrome::CONTROL_HEIGHT))
+        .rounded(px(radius::MD))
+        .child(
+            div()
+                .absolute()
+                .left(px(SLIDER_KNOB / 2.0))
+                .right(px(SLIDER_KNOB / 2.0))
+                .top(px(line_y))
+                .h(px(SLIDER_LINE))
+                .rounded(px(SLIDER_LINE / 2.0))
+                .bg(theme.pressed),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(SLIDER_KNOB / 2.0))
+                .top(px(line_y))
+                .w(px(knob_x))
+                .h(px(SLIDER_LINE))
+                .rounded(px(SLIDER_LINE / 2.0))
+                .bg(theme.accent),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(knob_x))
+                .top(px(knob_y))
+                .size(px(SLIDER_KNOB))
+                .rounded(px(SLIDER_KNOB / 2.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(gpui::white())
+                .shadow_sm(),
+        )
+        .child(
+            canvas(
+                move |b, _, _| bounds.set(b),
+                move |_, _, window, _| {
+                    // A drag goes on off the track, until the button is up.
+                    let (track, set) = (follow.clone(), follow_set.clone());
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble || !track.dragging.get() {
+                            return;
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            track.dragging.set(false);
+                            return;
+                        }
+                        set(track.fraction_at(ev.position.x), window, cx);
+                    });
+                    let track = follow.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, _| {
+                        if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                            track.dragging.set(false);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full(),
+        );
+    if !enabled {
+        return el.opacity(0.5);
+    }
+    let track = track.clone();
+    el.cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            track.dragging.set(true);
+            set(track.fraction_at(ev.position.x), window, cx);
+        })
 }
 
 /// The label column of a settings row, the same in every Settings section

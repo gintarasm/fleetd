@@ -225,7 +225,7 @@ pub struct PaneView {
 
 /// Runs `argv` detached; when it cannot start (an editor not on the app's
 /// `PATH`), opens the file in the default text editor instead.
-fn spawn_opener(argv: Vec<String>, fallback: Vec<String>) {
+pub(crate) fn spawn_opener(argv: Vec<String>, fallback: Vec<String>) {
     let run = |argv: &[String]| {
         std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -386,6 +386,8 @@ impl PaneView {
     /// once (the next layout resizes the grid if the cells changed).
     pub fn apply_config(&mut self, config: &GuiConfig, cx: &mut Context<Self>) {
         self.option_as_meta = config.option_as_meta;
+        // The next ⌘-click opens with it.
+        self.editor.clone_from(&config.editor);
         if self.cursor_blink != config.cursor_blink {
             self.cursor_blink = config.cursor_blink;
             cx.notify();
@@ -397,6 +399,11 @@ impl PaneView {
             self.font_size = font_size;
             cx.notify();
         }
+    }
+
+    /// The command line ⌘-clicked files open with (`[gui] editor`).
+    pub fn editor(&self) -> &str {
+        &self.editor
     }
 
     /// The terminal font size, in points.

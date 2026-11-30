@@ -9,7 +9,7 @@ use fleet_gui::core::glass::GlassChoice;
 use fleet_gui::core::settings::{
     BLUR_MAX, BLUR_MIN, Change, FONT_SIZE_MAX, FONT_SIZE_MIN, MotionChoice, OPACITY_MAX,
     OPACITY_MIN, OptionAsMeta, SHORTCUTS, Section, ThemeChoice, key_label, parse_command_line,
-    save_changes,
+    save_changes, slider_fraction, slider_value,
 };
 use fleet_gui::core::theme::Appearance;
 
@@ -375,4 +375,51 @@ fn option_as_meta_is_saved_as_a_string() {
         load_config(dir.path()).unwrap().option_as_meta,
         OptionAsMeta::Right
     );
+}
+
+/// `[gui] editor` (ADR 0046) and `agent_emoji` (ADR 0064) are written by
+/// Settings like every other key (#258).
+#[test]
+fn the_editor_and_agent_marks_are_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "[gui]\nfont_size = 15 # big\n");
+    let mut c = GuiConfig::default();
+    assert_eq!(
+        Change::Editor("  code -r ".into()).apply(&mut c),
+        Some("editor")
+    );
+    assert_eq!(c.editor, "code -r", "trimmed");
+    assert_eq!(Change::Editor("code -r".into()).apply(&mut c), None);
+    assert_eq!(Change::AgentEmoji(true).apply(&mut c), Some("agent_emoji"));
+    assert!(c.agent_emoji);
+    save_changes(dir.path(), &c, &["editor", "agent_emoji"]).unwrap();
+    let text = read(dir.path());
+    assert!(text.contains("editor = \"code -r\""), "{text}");
+    assert!(text.contains("agent_emoji = true"), "{text}");
+    assert!(text.contains("font_size = 15 # big"), "{text}");
+    let saved = load_config(dir.path()).unwrap();
+    assert_eq!(saved.editor, "code -r");
+    assert!(saved.agent_emoji);
+    // Blank: back to $VISUAL, then $EDITOR.
+    Change::Editor("   ".into()).apply(&mut c);
+    assert_eq!(c.editor, "");
+}
+
+/// A slider's position snaps to its step and stays in its range (#258).
+#[test]
+fn sliders_snap_to_their_steps_within_their_ranges() {
+    assert_eq!(slider_value(0.0, 0.0, 80.0, 10.0), 0.0);
+    assert_eq!(slider_value(1.0, 0.0, 80.0, 10.0), 80.0);
+    assert_eq!(slider_value(0.5, 0.0, 80.0, 10.0), 40.0);
+    assert_eq!(slider_value(0.52, 0.0, 80.0, 10.0), 40.0);
+    assert_eq!(slider_value(0.57, 0.0, 80.0, 10.0), 50.0);
+    assert_eq!(slider_value(-3.0, 0.0, 80.0, 10.0), 0.0);
+    assert_eq!(slider_value(7.0, 0.0, 80.0, 10.0), 80.0);
+    assert_eq!(slider_value(0.5, 0.76, 1.0, 0.02), 0.88);
+    assert_eq!(slider_value(1.0, 0.76, 1.0, 0.02), 1.0);
+    assert_eq!(slider_value(0.0, 0.76, 1.0, 0.02), 0.76);
+    assert_eq!(slider_fraction(40.0, 0.0, 80.0), 0.5);
+    assert_eq!(slider_fraction(120.0, 0.0, 80.0), 1.0);
+    assert_eq!(slider_fraction(0.5, 0.76, 1.0), 0.0);
+    assert_eq!(slider_fraction(1.0, 1.0, 1.0), 0.0, "an empty range");
 }

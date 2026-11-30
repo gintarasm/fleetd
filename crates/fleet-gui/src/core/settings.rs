@@ -257,6 +257,12 @@ pub enum Change {
     FocusMode(bool),
     Celebrate(bool),
     Glass(GlassChoice),
+    /// `[gui] editor`: the command line ⌘-clicked files open with; blank
+    /// for `$VISUAL`, then `$EDITOR` (ADR 0046).
+    Editor(String),
+    /// `[gui] agent_emoji`: agents are marked with their emoji, not their
+    /// colour (ADR 0064).
+    AgentEmoji(bool),
 }
 
 /// Rounds to two decimals, so repeated steps do not drift.
@@ -304,6 +310,8 @@ impl Change {
             Change::FocusMode(v) => set(&mut c.focus_mode, v, "focus_mode"),
             Change::Celebrate(v) => set(&mut c.celebrate, v, "celebrate"),
             Change::Glass(v) => set(&mut c.glass, v, "glass"),
+            Change::Editor(v) => set(&mut c.editor, v.trim().to_owned(), "editor"),
+            Change::AgentEmoji(v) => set(&mut c.agent_emoji, v, "agent_emoji"),
         }
     }
 }
@@ -339,6 +347,8 @@ fn value_of(c: &GuiConfig, key: &str) -> Option<toml_edit::Value> {
         "focus_mode" => c.focus_mode.into(),
         "celebrate" => c.celebrate.into(),
         "glass" => c.glass.as_str().into(),
+        "editor" => c.editor.as_str().into(),
+        "agent_emoji" => c.agent_emoji.into(),
         _ => return None,
     })
 }
@@ -350,6 +360,22 @@ pub fn save_changes(state_dir: &Path, c: &GuiConfig, keys: &[&str]) -> io::Resul
         .filter_map(|k| Some((*k, value_of(c, k)?)))
         .collect();
     save_gui_values(state_dir, values)
+}
+
+/// The value a slider over `min..=max` stands for at `fraction` of its
+/// track: snapped to `step` (counted from `min`) and kept in the range.
+pub fn slider_value(fraction: f32, min: f32, max: f32, step: f32) -> f32 {
+    let f = fraction.clamp(0.0, 1.0);
+    let steps = ((max - min) * f / step).round();
+    round2(min + steps * step).clamp(min, max)
+}
+
+/// Where `value` sits along a slider over `min..=max`, from 0 to 1.
+pub fn slider_fraction(value: f32, min: f32, max: f32) -> f32 {
+    if max <= min {
+        return 0.0;
+    }
+    ((value - min) / (max - min)).clamp(0.0, 1.0)
 }
 
 /// The default command as typed: split with shell quoting rules.
