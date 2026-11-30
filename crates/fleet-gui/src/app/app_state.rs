@@ -1979,18 +1979,17 @@ impl AppState {
         self.layout_changed(cx);
     }
 
-    /// The graph's ⏎ or click (spec §7): focuses a pane already showing
-    /// `agent_id` (in any tab, selecting it), else shows it in the focused
-    /// pane.
-    pub fn reveal_agent(&mut self, agent_id: u64, cx: &mut Context<Self>) {
-        match crate::core::graph::pane_showing(&self.tabs, agent_id) {
-            Some((tab, pane)) => {
-                self.select_tab(tab, cx);
-                self.set_focused(pane, cx);
-                self.show_agent(agent_id, cx);
-            }
-            None => self.show_agent(agent_id, cx),
+    /// The graph's ⏎ or click (spec §7), and through [`Self::reveal_in_project`]
+    /// every other pick of an agent (ADR 0165): focuses a pane already
+    /// showing `agent_id` (in any tab, selecting it), else shows it in the
+    /// focused pane. Returns the pane it is in.
+    pub fn reveal_agent(&mut self, agent_id: u64, cx: &mut Context<Self>) -> PaneId {
+        if let Some((tab, pane)) = crate::core::graph::pane_showing(&self.tabs, agent_id) {
+            self.select_tab(tab, cx);
+            self.set_focused(pane, cx);
         }
+        self.show_agent(agent_id, cx);
+        self.tabs.focused()
     }
 
     /// `pane`'s grid shows `agent_id`, live or exited.
@@ -3213,16 +3212,18 @@ impl AppState {
         }
     }
 
-    /// A notification's or toast's agent (or the next one needing you):
-    /// shows its project first when another one is shown, then the agent.
-    pub fn reveal_in_project(&mut self, agent: u64, cx: &mut Context<Self>) {
+    /// A pick of an agent (palette, ⌃Tab, Search All, sidebar row,
+    /// notification, toast, ⌘J; ADR 0165): shows its project first when
+    /// another one is shown, then reveals the agent there
+    /// ([`Self::reveal_agent`]). Returns the pane it is in.
+    pub fn reveal_in_project(&mut self, agent: u64, cx: &mut Context<Self>) -> PaneId {
         if self.projects_listed
             && let Some(view) =
                 projects::reveal_view(&self.project, self.membership.project_of(agent))
         {
             self.switch_project(view, cx);
         }
-        self.show_agent(agent, cx);
+        self.reveal_agent(agent, cx)
     }
 
     /// Runs a `projects.*` edit (Settings › Projects); the projects are
