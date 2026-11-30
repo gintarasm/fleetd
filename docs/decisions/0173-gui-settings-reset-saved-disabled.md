@@ -2,7 +2,7 @@
 
 **Status:** accepted · 2026-11-30 (UI Improvements 3, issue #259 of #256)
 
-**Builds on:** [0163](0163-gui-settings-layout.md) (the shared row), [0152](0152-gui-text-entry-and-sheet-errors.md) (per-field errors), [0049](0049-gui-liquid-glass.md) and 0161 (glass, Window opacity under glass).
+**Builds on:** [0163](0163-gui-settings-layout.md) (the shared row), [0152](0152-gui-text-entry-and-sheet-errors.md) (per-field errors), [0049](0049-gui-liquid-glass.md) and [0161](0161-window-glass-key-window-and-cards.md) (glass, Window opacity under glass).
 
 ## Decision
 
