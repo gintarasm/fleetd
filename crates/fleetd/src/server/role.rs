@@ -19,7 +19,7 @@ use fleet_proto::{
 };
 use tracing::info;
 
-use super::{Connection, action, blocking, error, lock, restarting};
+use super::{Connection, action, blocking, error, lock, restarting, stamp};
 use crate::approval;
 
 /// The roles seen from `from_dir`: the daemon's own user roles, presets
@@ -235,8 +235,17 @@ impl Connection {
         let caller = self.caller;
         let state_dir = self.shared.state_dir.clone();
         let req = r.clone();
+        let shared = Arc::clone(&self.shared);
         let prepared = blocking(&self.node, move |n| {
-            Ok(prepare(n, &state_dir, caller, &req))
+            let mut p = prepare(n, &state_dir, caller, &req);
+            // The user's: stamped before it starts (ADR 0144). A worktree
+            // spawn is stamped by the workflow's host, in its new worktree.
+            if let Ok(p) = &mut p
+                && !p.worktree
+            {
+                stamp::stamp(&shared, n, caller, &mut p.spawn);
+            }
+            Ok(p)
         })
         .await;
         let p = match prepared {
