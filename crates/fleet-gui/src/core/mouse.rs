@@ -20,6 +20,10 @@ pub enum MouseKind {
     Press,
     Release,
     Drag,
+    /// The pointer moved to a new cell with no button held (DECSET 1003,
+    /// any-motion tracking): reported as button 3 plus 32, whatever
+    /// `button` is.
+    Motion,
 }
 
 /// Encode a mouse event at 0-based `col`/`row`. `None` when the active modes
@@ -39,11 +43,14 @@ pub fn encode_mouse(
             !wheel && (modes.mouse_click || modes.mouse_drag || modes.mouse_motion)
         }
         MouseKind::Drag => !wheel && (modes.mouse_drag || modes.mouse_motion),
+        MouseKind::Motion => modes.mouse_motion,
     };
     if !reported {
         return None;
     }
     let base: u32 = match button {
+        // No button held.
+        _ if kind == MouseKind::Motion => 3,
         MouseButton::Left => 0,
         MouseButton::Middle => 1,
         MouseButton::Right => 2,
@@ -51,7 +58,11 @@ pub fn encode_mouse(
         MouseButton::WheelDown => 65,
     };
     let mod_bits = 4 * u32::from(mods.shift) + 8 * u32::from(mods.alt) + 16 * u32::from(mods.ctrl);
-    let drag = if kind == MouseKind::Drag { 32 } else { 0 };
+    let drag = if matches!(kind, MouseKind::Drag | MouseKind::Motion) {
+        32
+    } else {
+        0
+    };
     let (x, y) = (u32::from(col) + 1, u32::from(row) + 1);
 
     if modes.sgr_mouse {
@@ -222,6 +233,55 @@ mod tests {
             enc(MouseButton::Left, MouseKind::Press, 300, 0, &utf8).unwrap(),
             "\x1b[M \u{14d}!".as_bytes()
         );
+    }
+
+    #[test]
+    fn motion_reports_button_3_plus_32_only_in_any_motion_mode() {
+        let motion = Modes {
+            mouse_motion: true,
+            sgr_mouse: true,
+            ..Modes::default()
+        };
+        // The button pressed does not matter: no button is held.
+        for b in [MouseButton::Left, MouseButton::Right] {
+            assert_eq!(
+                enc(b, MouseKind::Motion, 4, 2, &motion).unwrap(),
+                b"\x1b[<35;5;3M"
+            );
+        }
+        let ctrl = KeyMods {
+            shift: false,
+            alt: false,
+            ctrl: true,
+        };
+        assert_eq!(
+            encode_mouse(MouseButton::Left, MouseKind::Motion, 0, 0, ctrl, &motion).unwrap(),
+            b"\x1b[<51;1;1M"
+        );
+        let x10 = Modes {
+            sgr_mouse: false,
+            ..motion
+        };
+        assert_eq!(
+            enc(MouseButton::Left, MouseKind::Motion, 4, 2, &x10).unwrap(),
+            b"\x1b[MC%#"
+        );
+        assert_eq!(
+            enc(MouseButton::Left, MouseKind::Motion, 300, 0, &x10),
+            None
+        );
+        let utf8 = Modes {
+            utf8_mouse: true,
+            ..x10
+        };
+        assert_eq!(
+            enc(MouseButton::Left, MouseKind::Motion, 300, 0, &utf8).unwrap(),
+            "\x1b[MC\u{14d}!".as_bytes()
+        );
+        // Clicks (1000) and button-event tracking (1002) do not report it.
+        for m in [sgr(true, false), sgr(false, true), sgr(true, true)] {
+            assert_eq!(enc(MouseButton::Left, MouseKind::Motion, 0, 0, &m), None);
+        }
     }
 
     #[test]

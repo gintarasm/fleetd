@@ -34,6 +34,16 @@ pub fn dot_fill(info: &AgentInfo, status: AgentStatus) -> DotFill {
     }
 }
 
+/// A status dot's tooltip: the status, and whether the agent reported it
+/// or it was guessed from the output (an exit is a fact).
+pub fn status_tip(status: AgentStatus, fill: DotFill) -> String {
+    match fill {
+        _ if status.ended() => status.label().to_owned(),
+        DotFill::Solid => format!("{} (reported)", status.label()),
+        DotFill::Hollow => format!("{} (from its output)", status.label()),
+    }
+}
+
 /// The status an agent's report says (ADR 0075).
 fn reported_status(state: ReportedState) -> Option<AgentStatus> {
     match state {
@@ -206,6 +216,20 @@ pub fn alert_agent(identifier: &str) -> Option<(u64, u64)> {
 mod tests {
     use super::*;
     use fleet_proto::AgentState;
+
+    #[test]
+    fn a_status_dot_says_its_status_and_where_it_came_from() {
+        use AgentStatus::*;
+        assert_eq!(
+            status_tip(Working, DotFill::Hollow),
+            "Working (from its output)"
+        );
+        assert_eq!(status_tip(NeedsYou, DotFill::Solid), "Needs you (reported)");
+        assert_eq!(status_tip(Idle, DotFill::Hollow), "Idle (from its output)");
+        // An exit is a fact.
+        assert_eq!(status_tip(Done, DotFill::Solid), "Done");
+        assert_eq!(status_tip(Failed, DotFill::Solid), "Failed");
+    }
 
     fn row(state: AgentState, code: Option<i32>, line: &str, at: Option<i64>) -> AgentRow {
         let mut info = AgentInfo {

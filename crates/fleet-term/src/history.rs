@@ -21,7 +21,13 @@ pub enum HistoryEvent {
     /// One grid row that scrolled off the top of the primary screen, as ANSI:
     /// drawn from the default pen, trailing default blanks trimmed, ending
     /// with `\x1b[0m` if the pen is not the default by then. No newline.
-    Line(Vec<u8>),
+    Line {
+        bytes: Vec<u8>,
+        /// The row soft-wraps into the next one (its last cell carries
+        /// alacritty's `WRAPLINE`): together they are one logical line
+        /// (decision 0155).
+        wrapped: bool,
+    },
     /// The agent erased the saved lines (`CSI 3 J`) on the primary screen.
     Cleared,
 }
@@ -51,12 +57,17 @@ impl History {
     }
 
     /// Renders rows `0..n` of `grid`, about to scroll off, as history lines.
-    pub(crate) fn scroll_off(&mut self, grid: &Grid<Cell>, n: usize) {
+    /// `wrapping` is the row the cursor is about to autowrap from, if any: it
+    /// gets its `WRAPLINE` only after it scrolls off.
+    pub(crate) fn scroll_off(&mut self, grid: &Grid<Cell>, n: usize, wrapping: Option<usize>) {
         let n = n.min(grid.screen_lines());
         self.events.reserve(n);
         for row in 0..n {
-            self.events
-                .push(HistoryEvent::Line(render_line(&grid[Line(row as i32)])));
+            let cells = &grid[Line(row as i32)];
+            self.events.push(HistoryEvent::Line {
+                bytes: render_line(cells),
+                wrapped: wrapping == Some(row) || wraps(cells),
+            });
         }
     }
 }
@@ -81,9 +92,11 @@ pub(crate) fn settle<T: EventListener>(term: &mut Term<T>, history: &mut History
     let n = grid.history_size();
     history.events.reserve(n);
     for i in (1..=n).rev() {
-        history
-            .events
-            .push(HistoryEvent::Line(render_line(&grid[Line(-(i as i32))])));
+        let cells = &grid[Line(-(i as i32))];
+        history.events.push(HistoryEvent::Line {
+            bytes: render_line(cells),
+            wrapped: wraps(cells),
+        });
     }
     term.grid_mut().clear_history();
     term.set_options(config(0));
@@ -102,6 +115,14 @@ pub(crate) fn render_line(row: &Row<Cell>) -> Vec<u8> {
         out.extend_from_slice(b"\x1b[0m");
     }
     out
+}
+
+/// Whether `row` soft-wraps into the next row: alacritty marks the last cell
+/// of a row it autowrapped from with `WRAPLINE`.
+pub(crate) fn wraps(row: &Row<Cell>) -> bool {
+    row[..]
+        .last()
+        .is_some_and(|cell| cell.flags.contains(Flags::WRAPLINE))
 }
 
 /// Index of the last cell of `row` that is not a default blank.
@@ -335,7 +356,7 @@ mod tests {
         events
             .iter()
             .map(|e| match e {
-                HistoryEvent::Line(l) => strip_sgr(l),
+                HistoryEvent::Line { bytes, .. } => strip_sgr(bytes),
                 HistoryEvent::Cleared => "<cleared>".to_owned(),
             })
             .collect()
@@ -363,10 +384,10 @@ mod tests {
         assert_eq!(
             t.drain_history(),
             [
-                HistoryEvent::Line(b"\x1b[1;31mred\x1b[0m plain".to_vec()),
-                HistoryEvent::Line(b"plain".to_vec()),
-                HistoryEvent::Line(Vec::new()),
-                HistoryEvent::Line(blue),
+                line(b"\x1b[1;31mred\x1b[0m plain".to_vec()),
+                line(b"plain".to_vec()),
+                line(Vec::new()),
+                line(blue),
             ]
         );
     }
@@ -378,7 +399,7 @@ mod tests {
         let attrs: Vec<_> = (0..8).map(|col| t.cell_attrs(0, col)).collect();
         t.feed(b"\r\n\r\n\r\n");
         let events = t.drain_history();
-        let [HistoryEvent::Line(line)] = &events[..] else {
+        let [HistoryEvent::Line { bytes: line, .. }] = &events[..] else {
             panic!("expected one line, got {events:?}");
         };
         assert!(line.ends_with(b"\x1b[0m"), "{line:?}");
@@ -389,13 +410,60 @@ mod tests {
         assert_eq!(fresh.visible_text()[0], "red okbg");
     }
 
+    /// An unwrapped history line.
+    fn line(bytes: Vec<u8>) -> HistoryEvent {
+        HistoryEvent::Line {
+            bytes,
+            wrapped: false,
+        }
+    }
+
+    /// The `wrapped` flag of every line event.
+    fn wraps(events: &[HistoryEvent]) -> Vec<bool> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                HistoryEvent::Line { wrapped, .. } => Some(*wrapped),
+                HistoryEvent::Cleared => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn wrapped_long_line_yields_rows() {
         let mut t = Terminal::new(120, 5);
         t.feed(&[b'x'; 300]);
         t.feed(b"\r\n\r\n\r\n\r\n\r\n");
-        let lens: Vec<usize> = texts(&t.drain_history()).iter().map(String::len).collect();
+        let events = t.drain_history();
+        let lens: Vec<usize> = texts(&events).iter().map(String::len).collect();
         assert_eq!(lens, [120, 120, 60]);
+        assert_eq!(wraps(&events), [true, true, false]);
+    }
+
+    #[test]
+    fn a_full_row_ended_by_a_newline_is_not_wrapped() {
+        let mut t = Terminal::new(4, 2);
+        t.feed(b"abcd\r\nefgh\r\n\r\n");
+        assert_eq!(wraps(&t.drain_history()), [false, false]);
+    }
+
+    #[test]
+    fn a_one_row_screen_marks_the_row_it_wraps_from() {
+        let mut t = Terminal::new(4, 1);
+        t.feed(b"abcdef\r\n");
+        let events = t.drain_history();
+        assert_eq!(texts(&events), ["abcd", "ef"]);
+        assert_eq!(wraps(&events), [true, false]);
+    }
+
+    #[test]
+    fn rows_a_resize_pushes_off_keep_their_wrap() {
+        let mut t = Terminal::new(10, 4);
+        t.feed(b"0123456789abcde\r\nx\r\ny");
+        t.resize(10, 1);
+        let events = t.drain_history();
+        assert_eq!(texts(&events), ["0123456789", "abcde", "x"]);
+        assert_eq!(wraps(&events), [true, false, false]);
     }
 
     #[test]

@@ -15,6 +15,10 @@ use crate::app::action_sheet::{self};
 use crate::app::controls;
 use crate::app::controls::{ButtonKind, appear, button};
 use crate::app::keymap::{
+    CollapseAllGroups, ExpandAllGroups, GroupByFolder, GroupByRepo, PeekFocused, ShowAll,
+    ShowExited, ShowNeedsYou, ShowRunning,
+};
+use crate::app::keymap::{
     CopyLastOutput, FocusDown, FocusLeft, FocusPane1, FocusPane2, FocusPane3, FocusPane4,
     FocusRight, FocusUp, NextAgent, NextNeedsYou, OpenOutput, PreviousAgent, SaveOutput,
     ShowShortcuts, SplitDown, SplitRight, ToggleGraph, WORKSPACE_CONTEXT, ZoomIn, ZoomOut,
@@ -33,7 +37,7 @@ use crate::core::layout::{Axis, Dir, MAX_PANES, Rect};
 use crate::core::menus::PaneMenuItem;
 use crate::core::session::PaneId;
 use crate::core::shortcuts::Section;
-use crate::core::sidebar::ended;
+use crate::core::sidebar::{GroupBy, StatusFilter, ended};
 use crate::core::sidebar_tree::removable_ended;
 use crate::core::style::{chrome, motion, radius, space, text};
 use crate::core::titlebar::{Link, bar_title, window_title};
@@ -816,6 +820,35 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::select_numbered_tab))
+            .on_action(cx.listener(|this, _: &PeekFocused, w, cx| this.peek_focused(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &GroupByFolder, _, cx| {
+                    this.set_group_by(GroupBy::Folder, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &GroupByRepo, _, cx| this.set_group_by(GroupBy::Repo, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowAll, _, cx| {
+                    this.set_status_filter(StatusFilter::All, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ShowNeedsYou, _, cx| {
+                this.set_status_filter(StatusFilter::NeedsYou, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowRunning, _, cx| {
+                this.set_status_filter(StatusFilter::Running, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowExited, _, cx| {
+                this.set_status_filter(StatusFilter::Exited, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &CollapseAllGroups, _, cx| this.fold_all_groups(true, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ExpandAllGroups, _, cx| this.fold_all_groups(false, cx)),
+            )
             .child(bar)
             .child(if self.graph_shown {
                 fill_content(

@@ -19,6 +19,7 @@ mod icons;
 mod keymap;
 mod kill_sheet;
 mod labels_sheet;
+mod menu_bar;
 mod native;
 mod new_agent;
 mod output;
@@ -50,7 +51,7 @@ mod workspace;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{AppContext, Application, Menu, MenuItem};
+use gpui::{AppContext, Application};
 
 pub use app_state::{AppState, SessionApi};
 pub use connect::{
@@ -105,68 +106,7 @@ pub fn run(state_dir: PathBuf, target: Option<Target>) {
         cx.on_action(|_: &keymap::OpenSettings, cx| open_settings(cx));
         // `[gui] theme` before any window draws (the themes then follow).
         native::set_app_appearance(config.theme);
-        cx.set_menus(vec![
-            Menu {
-                name: "fleet".into(),
-                items: vec![
-                    MenuItem::action("Settings…", keymap::OpenSettings),
-                    MenuItem::action("Command Palette…", keymap::CommandPalette),
-                    MenuItem::action("Send to Agents…", keymap::SendToAgents),
-                    MenuItem::action("Next Agent That Needs You", keymap::NextNeedsYou),
-                    MenuItem::separator(),
-                    MenuItem::action("Remove Exited Agents…", keymap::RemoveExited),
-                    MenuItem::separator(),
-                    MenuItem::action("Switch fleetd…", keymap::SwitchFleetd),
-                    MenuItem::action("Install agent skill", keymap::InstallSkill),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit fleet", keymap::Quit),
-                ],
-            },
-            Menu {
-                // AppKit adds AutoFill, Dictation and Emoji & Symbols to it.
-                name: "Edit".into(),
-                items: vec![
-                    MenuItem::action("Undo", keymap::Undo),
-                    MenuItem::action("Redo", keymap::Redo),
-                    MenuItem::separator(),
-                    MenuItem::action("Cut", keymap::Cut),
-                    MenuItem::action("Copy", keymap::Copy),
-                    MenuItem::action("Paste", keymap::Paste),
-                    MenuItem::action("Select All", keymap::SelectAll),
-                    MenuItem::action("Clear Scrollback", keymap::ClearScrollback),
-                    MenuItem::separator(),
-                    MenuItem::action("Find…", keymap::Find),
-                    MenuItem::action("Find Next", keymap::FindNext),
-                    MenuItem::action("Find Previous", keymap::FindPrevious),
-                    MenuItem::action("Search All Agents…", keymap::SearchAllAgents),
-                ],
-            },
-            Menu {
-                name: "View".into(),
-                items: vec![
-                    MenuItem::action("Bigger", keymap::ZoomIn),
-                    MenuItem::action("Smaller", keymap::ZoomOut),
-                    MenuItem::action("Actual Size", keymap::ZoomReset),
-                ],
-            },
-            Menu {
-                name: "Window".into(),
-                items: vec![
-                    MenuItem::action("New Tab", keymap::NewTab),
-                    MenuItem::action("Close Tab", keymap::CloseTab),
-                    MenuItem::separator(),
-                    MenuItem::action("Show Next Tab", keymap::NextTab),
-                    MenuItem::action("Show Previous Tab", keymap::PrevTab),
-                ],
-            },
-            Menu {
-                name: "Help".into(),
-                items: vec![MenuItem::action(
-                    "Keyboard Shortcuts",
-                    keymap::ShowShortcuts,
-                )],
-            },
-        ]);
+        cx.set_menus(menu_bar::menus());
         connect::install_backend(backend, cx);
         let theme = Theme::for_appearance(cx.window_appearance());
         let shown = saved.clone().unwrap_or(Target::Local);

@@ -138,7 +138,9 @@ impl Render for LabelsSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
         let rows = self.rows.iter().enumerate().map(|(i, field)| {
-            let remove = tab_stop(div().id(("label-remove", i)), &theme)
+            let tip = super::controls::Tip::new("Remove label");
+            let remove = tab_stop(div().id(("label-remove", i)), &theme);
+            let remove = super::controls::with_tip(remove, tip, &theme)
                 .debug_selector(move || format!("label-remove-{i}"))
                 .flex()
                 .flex_none()

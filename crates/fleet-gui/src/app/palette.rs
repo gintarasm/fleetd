@@ -8,7 +8,9 @@
 use gpui::{Action, Window};
 
 use super::keymap::{
-    ArchiveWorktree, EditProjects, NewProject, RunAction, ShowChanges, SwitchProject,
+    ArchiveWorktree, CollapseAllGroups, EditProjects, ExpandAllGroups, GroupByFolder, GroupByRepo,
+    NewProject, PeekFocused, RunAction, ShowAll, ShowChanges, ShowExited, ShowNeedsYou,
+    ShowRunning, SwitchProject,
 };
 use super::keymap::{
     ClearScrollback, ClosePane, CloseTab, Copy, CopyLastOutput, DuplicatePane, EditLabelsPane,
@@ -120,6 +122,15 @@ pub fn command_action(c: Command) -> Box<dyn Action> {
         Command::SwitchProject => Box::new(SwitchProject),
         Command::NewProject => Box::new(NewProject),
         Command::EditProjects => Box::new(EditProjects),
+        Command::PeekFocused => Box::new(PeekFocused),
+        Command::GroupByFolder => Box::new(GroupByFolder),
+        Command::GroupByRepo => Box::new(GroupByRepo),
+        Command::ShowAll => Box::new(ShowAll),
+        Command::ShowNeedsYou => Box::new(ShowNeedsYou),
+        Command::ShowRunning => Box::new(ShowRunning),
+        Command::ShowExited => Box::new(ShowExited),
+        Command::CollapseAllGroups => Box::new(CollapseAllGroups),
+        Command::ExpandAllGroups => Box::new(ExpandAllGroups),
     }
 }
 

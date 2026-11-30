@@ -67,7 +67,16 @@ impl<T: EventListener> Recorder<'_, T> {
 
     /// Records rows `0..n` (`n` already clamped to the region) as history.
     fn scroll_off(&mut self, n: usize) {
-        self.history.scroll_off(self.term.grid(), n);
+        self.history.scroll_off(self.term.grid(), n, None);
+    }
+
+    /// Records the rows an autowrap on the bottom margin scrolls off. The
+    /// cursor row wraps into the next one, but alacritty marks it
+    /// (`WRAPLINE`) only after this: on a one-row region it is row 0.
+    fn wrap_off(&mut self, n: usize) {
+        let row = self.term.grid().cursor.point.line.0;
+        let wrapping = usize::try_from(row).ok();
+        self.history.scroll_off(self.term.grid(), n, wrapping);
     }
 
     /// Rows a scroll of `lines` from row 0 moves into scrollback (alacritty's
@@ -119,7 +128,7 @@ impl<T: EventListener> Handler for Recorder<'_, T> {
             && self.line_feed_scrolls()
         {
             let n = self.wraps_before_input(c);
-            self.scroll_off(n);
+            self.wrap_off(n);
         }
         Handler::input(&mut *self.term, c);
     }
@@ -130,7 +139,7 @@ impl<T: EventListener> Handler for Recorder<'_, T> {
             && self.term.mode().contains(TermMode::LINE_WRAP)
             && self.line_feed_scrolls()
         {
-            self.scroll_off(1);
+            self.wrap_off(1);
         }
         Handler::put_tab(&mut *self.term, count);
     }
@@ -528,7 +537,7 @@ mod tests {
     use alacritty_terminal::term::Term;
     use alacritty_terminal::vte::ansi::Processor;
 
-    use crate::history::{HistoryEvent, config, render_line};
+    use crate::history::{HistoryEvent, config, render_line, wraps};
     use crate::tests::{Rng, fake_output};
     use crate::{Replies, Size, Terminal};
 
@@ -578,7 +587,7 @@ mod tests {
             ours.feed(piece);
             for event in ours.drain_history() {
                 match event {
-                    HistoryEvent::Line(line) => lines.push(line),
+                    HistoryEvent::Line { bytes, wrapped } => lines.push((bytes, wrapped)),
                     HistoryEvent::Cleared => panic!("no ED 3 in the input"),
                 }
             }
@@ -593,15 +602,22 @@ mod tests {
             parser.advance(&mut reference, piece);
         }
         let grid = reference.grid();
-        let expected: Vec<Vec<u8>> = (1..=grid.history_size())
+        let expected: Vec<(Vec<u8>, bool)> = (1..=grid.history_size())
             .rev()
-            .map(|i| render_line(&grid[Line(-(i as i32))]))
+            .map(|i| {
+                let row = &grid[Line(-(i as i32))];
+                (render_line(row), wraps(row))
+            })
             .collect();
-        for (i, (got, want)) in lines.iter().zip(&expected).enumerate() {
+        for (i, ((got, got_wrap), (want, want_wrap))) in lines.iter().zip(&expected).enumerate() {
             assert_eq!(
                 String::from_utf8_lossy(got),
                 String::from_utf8_lossy(want),
                 "history line {i} ({cols}x{rows})"
+            );
+            assert_eq!(
+                got_wrap, want_wrap,
+                "wrap of history line {i} ({cols}x{rows})"
             );
         }
         assert_eq!(

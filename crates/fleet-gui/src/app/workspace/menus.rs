@@ -12,8 +12,10 @@ use crate::app::output;
 use crate::app::pane_view::PaneEvent;
 use crate::core::bulk::BulkAction;
 use crate::core::layout::MAX_PANES;
+use crate::core::links::LinkTarget;
 use crate::core::menus::{
-    MenuEntry, PaneMenuItem, PaneMenuState, RowMenuItem, bulk_entries, pane_menu, row_menu,
+    MenuEntry, MenuLink, PaneMenuItem, PaneMenuState, RowMenuItem, bulk_entries, pane_menu,
+    row_menu,
 };
 use crate::core::session::PaneId;
 use crate::core::sidebar::ended;
@@ -91,8 +93,15 @@ impl Workspace {
     }
 
     /// A pane's native context menu: on its header, or on its grid
-    /// (`on_grid`, adding Copy and Paste).
-    pub(super) fn open_pane_menu(&mut self, pane: PaneId, on_grid: bool, cx: &mut Context<Self>) {
+    /// (`on_grid`, adding Copy and Paste, and the items of the `link`
+    /// right-clicked, ADR 0151).
+    pub(super) fn open_pane_menu(
+        &mut self,
+        pane: PaneId,
+        on_grid: bool,
+        link: Option<LinkTarget>,
+        cx: &mut Context<Self>,
+    ) {
         let (state, subject) = {
             let app = self.app.read(cx);
             let view = app.pane_view(pane).map(|v| v.read(cx));
@@ -105,6 +114,10 @@ impl Workspace {
                 view.map_or((false, false, false), |v| v.scroll_state());
             let state = PaneMenuState {
                 on_grid,
+                link: link.as_ref().map(|l| match l {
+                    LinkTarget::Url(_) => MenuLink::Url,
+                    LinkTarget::File { .. } => MenuLink::File,
+                }),
                 has_selection: view.is_some_and(|v| v.has_selection()),
                 can_scroll,
                 scrolled,
@@ -135,13 +148,14 @@ impl Workspace {
         context_menu::show(lines, cx, move |index, cx| {
             if let Some(MenuEntry::Item((item, true))) = items.get(index).copied() {
                 with_workspace(cx, |ws, window, cx| {
-                    ws.pane_menu_pick(pane, item, epoch, window, cx);
+                    ws.pane_menu_pick_on(pane, item, link.as_ref(), epoch, window, cx);
                 });
             }
         });
     }
 
     /// An item picked from `pane`'s menu opened in session `epoch`.
+    #[cfg(test)]
     pub(crate) fn pane_menu_pick(
         &mut self,
         pane: PaneId,
@@ -150,10 +164,35 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pane_menu_pick_on(pane, item, None, epoch, window, cx);
+    }
+
+    /// An item picked from `pane`'s menu opened in session `epoch`, on
+    /// `link` (the link items act on it).
+    pub(crate) fn pane_menu_pick_on(
+        &mut self,
+        pane: PaneId,
+        item: PaneMenuItem,
+        link: Option<&LinkTarget>,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if epoch != self.epoch || self.has_modal() {
             return;
         }
         let event = match item {
+            PaneMenuItem::OpenLink
+            | PaneMenuItem::OpenFile
+            | PaneMenuItem::CopyLink
+            | PaneMenuItem::CopyPath
+            | PaneMenuItem::RevealInFinder => {
+                let view = self.app.read(cx).pane_view(pane).cloned();
+                if let Some((view, link)) = view.zip(link) {
+                    view.update(cx, |v, cx| v.link_menu_pick(item, link, cx));
+                }
+                return;
+            }
             PaneMenuItem::Copy
             | PaneMenuItem::Paste
             | PaneMenuItem::SelectAll

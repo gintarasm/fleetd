@@ -683,7 +683,7 @@ Not yet verified by hand: connecting to a remote host over ssh, the "Start fleet
 
 ### Layout and keys
 
-- **Sidebar:** one vertical tab per agent (status dot, title, time since start, last line), grouped by project label or working directory. Right-click a tab for Kill or Open in new split. Hovering a tab shows Stop for a running agent, Restart and Remove for an exited or lost one.
+- **Sidebar:** one vertical tab per agent (status dot, title, time since start, last line), grouped by project label or working directory. Right-click a tab for Kill or Open in new split. Hovering a tab shows Stop for a running agent, Restart and Remove for an exited or lost one. Label and role chips sit on one line, ending in **+N** when more do not fit; a click on a chip shows the agent like the rest of the row, ⌥-click (or the chip's right-click **Filter by**) filters the sidebar by it, and its right-click **Copy** copies `key=value`. Every icon-only button has a tooltip, with its key binding when it has one.
 - **Panes:** rounded cards, up to 4 splits, each with header buttons: Stop (the circled square; Restart and Remove once the agent ended; always on the focused pane, on hover on the others), split right, split down, maximize, close. Close (×) only detaches; only Kill kills. Kill asks first ("Kill agent 7 (claude, ~/fleetd)?"); its "Don't ask again" sets `confirm_kill = false`.
 
 | Key | Action |
@@ -704,7 +704,7 @@ Not yet verified by hand: connecting to a remote host over ssh, the "Start fleet
 
 [Roles](#roles) replace the old presets. The list is the connected daemon's, so over ssh you see the remote host's roles. With a daemon too old for roles, the GUI falls back to its own `[[gui.presets]]` and the programs on `PATH`. Design: [0135](docs/decisions/0135-m4b-gui-roles.md).
 
-- **New agent** has a button per role. A selected role shows its command, a field for each var (all are needed to spawn), Prompt, Name, extra Labels, the folder and New worktree. **Edit as command** copies the command and labels into a plain spawn, with no role.
+- **New agent** has a button per role. A selected role shows its command, a field for each var (all are needed to spawn), Prompt, Name, extra Labels, the folder and New worktree. Prompt is a text box: Return adds a line and `cmd-return` spawns. A local folder must exist (`~` works); a remote one cannot start with `~`. **Edit as command** copies the command and labels into a plain spawn, with no role.
 - **Split chooser:** keys 4 to 9 are the first six usable roles. A role without vars starts at once; one with vars shows as `Coder…` and opens New agent.
 - **Palette:** "New <role>…" for each usable role, and **Save as Role…** for the focused pane's agent.
 - **Settings › Roles** lists the roles, read-only, by source, with load errors, and can reveal `~/.fleet/roles` in Finder (local daemon only).
@@ -718,7 +718,7 @@ For agents in a git checkout (and a daemon with the `git-worktree` workflow):
 - **Show Changes** (⇧⌘C; the sidebar, graph and pane menus; the palette's "Show Changes: <agent>"; an ended agent's summary) opens a read-only **diff pane** in a split beside the agent's terminal, or focuses the one it already has. The header shows the worktree and branch, what it is against, files changed and `+/−`, a refresh button and the base / uncommitted / committed choice; a file list on the left (↑/↓ or click to jump, space to collapse) and the unified diff on the right with line numbers. It refreshes on open, with ⌘R or the button, and when the agent turns waiting, done or ended; never on a timer. Huge diffs stay cheap: only the rows on screen are drawn, and files past the caps start collapsed and load on expand. Diff panes are not saved across a relaunch.
 - **New agent** with a folder in a git checkout has a **New worktree** checkbox (remembered per target) with Slug, Branch (placeholder `fleet/<slug>`) and Base (placeholder: the default branch). Spawn then runs `git-worktree.new-agent` instead of a plain spawn.
 - **Archive Worktree…** (the sidebar, graph and pane menus, for an ended agent in a worktree, and the palette) asks first. A refusal shows its reason with **Archive Anyway**, except when an agent is still running there.
-- **Run Action…** (palette) lists every action the daemon offers and renders a form from each one's parameters; results show as a toast, a new agent, or a pane (diff, table or text); a refusal offers "Run Anyway" where a retry makes sense.
+- **Run Action…** (palette) lists every action the daemon offers and renders a form from each one's parameters (a destructive one asks first; **Back** or Escape returns to the form); results show as a toast, a new agent, or a pane (diff, table or text); a refusal offers "Run Anyway" where a retry makes sense.
 
 ### Agent tree and graph
 
@@ -755,12 +755,12 @@ Agents that spawn agents (see [Agents that spawn agents](#agents-that-spawn-agen
 
 ### Questions and spawn requests
 
-- **Questions.** An agent that asked with `fleet report waiting --question …` is "needs you". Its sidebar row and the strip under its pane header show the question with one button per choice (a click answers at once) and **Reply…**, which opens an Answer sheet with the question, the choices and a text field. A graph card shows the question in place of the last output line, with **Reply…**. The same answer is `fleet answer`. If the agent replaced the question meanwhile, your answer to the old one is refused.
+- **Questions.** An agent that asked with `fleet report waiting --question …` is "needs you". Its sidebar row and the strip under its pane header show the question with one button per choice (a click answers at once) and **Reply…**, which opens an Answer sheet with the question, the choices and a text box (Return adds a line, `cmd-return` sends). A graph card shows the question in place of the last output line, with **Reply…**. The same answer is `fleet answer`. If the agent replaced the question meanwhile, your answer to the old one is refused.
 - **Spawn requests.** With `[node] spawn_approval = true`, each waiting spawn is a card at the top of the sidebar (at the top right in the graph): "*name* (*id*) wants to start an agent", its command, folder and labels, and **Deny** / **Approve**. The same as `fleet pending`, `fleet approve` and `fleet deny`. There is no notification or countdown; `fleet pending` shows the time left. A daemon from before approval shows nothing here.
 
 ### Menu bar
 
-A status item is always present: Show fleetd, the running agents, New agent…, Switch fleetd…, Restart fleetd, Install agent skill and Quit. The app menu has Switch fleetd…, Install agent skill and Quit too. Closing the window keeps the app resident (the Dock icon hides); Show fleetd brings it back (not yet verified by hand, see above). **Quit only quits the GUI; agents keep running.**
+A status item is always present: Show fleetd, the running agents, New agent…, Switch fleetd…, Restart fleetd, Install agent skill and Quit. The app menu has Switch fleetd…, Install agent skill and Quit too. File, Edit, Agent, View and Window hold every app shortcut (new agent, terminal and tab, splits, close and reopen; restart, kill, rename, peek, Show Changes; the graph, Switch Project…, the sidebar's filter, status filters, grouping and Collapse/Expand All Groups; next and previous agent and the focus moves); the palette has all of these too. Closing the window keeps the app resident (the Dock icon hides); Show fleetd brings it back (not yet verified by hand, see above). **Quit only quits the GUI; agents keep running.**
 
 ### Configuration
 

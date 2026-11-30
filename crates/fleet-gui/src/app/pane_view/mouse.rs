@@ -4,13 +4,14 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollWheelEvent, Window, point, px, size,
+    Bounds, ClipboardItem, Context, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollDelta, ScrollWheelEvent, Window, point, px, size,
 };
 
 use super::{GridLayout, PaneEvent, PaneView, lock};
 use crate::core::keys::KeyMods;
 use crate::core::links::{Files, Link, LinkTarget, Osc8, editor_command, link_at, pick_editor};
+use crate::core::menus::PaneMenuItem;
 use crate::core::mouse::{
     DRAG_SCROLL_MS, MouseButton, MouseKind, drag_scroll_lines, encode_mouse, wheel_as_arrows,
 };
@@ -64,20 +65,14 @@ impl PaneView {
         self.hover
     }
 
-    /// The link under `pos`, if any, on the line it is on.
-    fn link_under(&self, pos: Point<Pixels>) -> Option<(LineRef, Link)> {
-        let l = self.layout?;
+    /// The link under `pos`, if any, on the line it is on. `probed`: take
+    /// whether a path is a file from [`Self::file_probes`] (hovering),
+    /// rather than from the disk each time.
+    fn link_under(&self, pos: Point<Pixels>, probed: bool) -> Option<(LineRef, Link)> {
         let model = self.model();
+        let (col, row) = grid_cell_at(self.layout, &model, pos)?;
         let term = model.terminal();
-        let (cols, rows) = term.size();
-        let grid = Bounds::new(
-            l.origin,
-            size(l.cell_w * f32::from(cols), l.line_h * f32::from(rows)),
-        );
-        if !grid.contains(&pos) {
-            return None;
-        }
-        let (col, row) = point_to_cell(pos, grid, l.cell_w, l.line_h, cols, rows);
+        let cols = term.size().0;
         let mut cells = Vec::with_capacity(usize::from(cols));
         let (line, osc8) = match model.view_row(row) {
             ViewRow::History(abs) => {
@@ -95,7 +90,13 @@ impl PaneView {
             end: *end,
         });
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let is_file = |p: &std::path::Path| p.is_file();
+        let is_file = |p: &std::path::Path| {
+            if !probed {
+                return p.is_file();
+            }
+            let mut probes = self.file_probes.borrow_mut();
+            *probes.entry(p.to_path_buf()).or_insert_with(|| p.is_file())
+        };
         let files = self.chrome.link_dir.as_deref().map(|cwd| Files {
             cwd: std::path::Path::new(cwd),
             home: home.as_deref(),
@@ -104,10 +105,15 @@ impl PaneView {
         link_at(&cells, col, osc8, files.as_ref()).map(|link| (line, link))
     }
 
-    /// Underlines the link under `pos` while ⌘ is held and no drag is on.
+    /// Underlines the link under `pos` while ⌘ is held, no drag is on and
+    /// nothing in front covers the grid there.
     fn update_hover(&mut self, pos: Point<Pixels>, m: Modifiers, cx: &mut Context<Self>) {
-        let hover = (m.platform && self.drag.is_none())
-            .then(|| self.link_under(pos))
+        if !m.platform {
+            // The next ⌘ looks at the disk afresh.
+            self.file_probes.get_mut().clear();
+        }
+        let hover = (m.platform && self.drag.is_none() && self.pointer_over)
+            .then(|| self.link_under(pos, true))
             .flatten()
             .map(|(line, l)| (line, l.start, l.end));
         if hover != self.hover {
@@ -123,6 +129,39 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) {
         self.update_hover(pos, m, cx);
+    }
+
+    /// One of the context menu's link items, for the link right-clicked
+    /// (ADR 0151): open it, copy it, or show the file in Finder.
+    pub(crate) fn link_menu_pick(
+        &mut self,
+        item: PaneMenuItem,
+        target: &LinkTarget,
+        cx: &mut Context<Self>,
+    ) {
+        match (item, target) {
+            (PaneMenuItem::OpenLink | PaneMenuItem::OpenFile, _) => {
+                self.open_link(target.clone(), cx);
+            }
+            (PaneMenuItem::CopyLink | PaneMenuItem::CopyPath, LinkTarget::Url(url)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+            }
+            (PaneMenuItem::CopyLink | PaneMenuItem::CopyPath, LinkTarget::File { path, .. }) => {
+                let path = path.to_string_lossy().into_owned();
+                cx.write_to_clipboard(ClipboardItem::new_string(path));
+            }
+            (PaneMenuItem::RevealInFinder, LinkTarget::File { path, .. }) => {
+                let path = path.to_string_lossy().into_owned();
+                let dir = std::path::Path::new(&path)
+                    .parent()
+                    .map_or_else(|| path.clone(), |d| d.to_string_lossy().into_owned());
+                (self.open_file)(
+                    vec!["open".to_owned(), "-R".to_owned(), path],
+                    vec!["open".to_owned(), dir],
+                );
+            }
+            _ => {}
+        }
     }
 
     /// Opens a link: URLs through the system, files in the editor.
@@ -270,7 +309,7 @@ impl PaneView {
         }
         // ⌘-click on a link opens it, even when the agent reports the mouse.
         let link = (button == MouseButton::Left && ev.modifiers.platform)
-            .then(|| self.link_under(ev.position))
+            .then(|| self.link_under(ev.position, false))
             .flatten();
         if let Some((_, link)) = link {
             self.drag = None;
@@ -300,7 +339,11 @@ impl PaneView {
         }
         if button == MouseButton::Right {
             drop(model);
-            cx.emit(PaneEvent::ContextMenu { on_grid: true });
+            let link = self.link_under(ev.position, false).map(|(_, l)| l.target);
+            cx.emit(PaneEvent::ContextMenu {
+                on_grid: true,
+                link,
+            });
             return;
         }
         if button != MouseButton::Left {
@@ -320,12 +363,16 @@ impl PaneView {
         cx.notify();
     }
 
+    /// The pointer moved; `over`: onto (or within) the grid's hitbox, with
+    /// nothing in front covering it.
     pub(crate) fn mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
+        over: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pointer_over = over;
         let Some(drag) = self.drag else {
             // Over a showing scrollbar, it stays.
             if self.fade.is_active() {
@@ -342,6 +389,7 @@ impl PaneView {
                 }
             }
             self.update_hover(ev.position, ev.modifiers, cx);
+            self.report_motion(ev, cx);
             return;
         };
         let pressed = ev.pressed_button.and_then(to_button);
@@ -385,6 +433,32 @@ impl PaneView {
                     self.send(bytes, cx);
                 }
             }
+        }
+    }
+
+    /// Reports the pointer's move to a new cell, with no button held, to a
+    /// program that asked for any-motion tracking (DECSET 1003): once per
+    /// cell, over the uncovered grid of the live view.
+    fn report_motion(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let model = lock(&self.model);
+        let modes = model.terminal().modes();
+        let at = (self.pointer_over && modes.mouse_motion && reports(&model, ev.modifiers))
+            .then(|| grid_cell_at(self.layout, &model, ev.position))
+            .flatten();
+        drop(model);
+        let Some(at) = at else {
+            self.motion_at = None;
+            return;
+        };
+        if self.motion_at == Some(at) {
+            return;
+        }
+        self.motion_at = Some(at);
+        let kind = MouseKind::Motion;
+        // No button is held; Left stands in.
+        let button = MouseButton::Left;
+        if let Some(bytes) = encode_mouse(button, kind, at.0, at.1, mods(ev.modifiers), &modes) {
+            self.send(bytes, cx);
         }
     }
 
@@ -573,6 +647,23 @@ fn cell_at(
         size(l.cell_w * f32::from(cols), l.line_h * f32::from(rows)),
     );
     Some(point_to_cell(pos, grid, l.cell_w, l.line_h, cols, rows))
+}
+
+/// The drawn grid's cell under `pos`; `None` off the grid (its header,
+/// or what is left over at its edges).
+fn grid_cell_at(
+    layout: Option<GridLayout>,
+    model: &PaneModel,
+    pos: Point<Pixels>,
+) -> Option<(u16, u16)> {
+    let l = layout?;
+    let (cols, rows) = model.terminal().size();
+    let grid = Bounds::new(
+        l.origin,
+        size(l.cell_w * f32::from(cols), l.line_h * f32::from(rows)),
+    );
+    grid.contains(&pos)
+        .then(|| point_to_cell(pos, grid, l.cell_w, l.line_h, cols, rows))
 }
 
 /// The line and column visible cell `(col, row)` shows.

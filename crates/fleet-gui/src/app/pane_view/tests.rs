@@ -16,6 +16,8 @@ use crate::app::theme::Theme;
 use crate::core::config::GuiConfig;
 use crate::core::cursor_blink::{self, Blink, BlinkChoice};
 use crate::core::drop_paste::{DROP_NEEDS_LOCAL, IMAGE_NEEDS_LOCAL, shell_quote};
+use crate::core::links::LinkTarget;
+use crate::core::menus::PaneMenuItem;
 use crate::core::pane::{PaneModel, ViewRow};
 use crate::core::selection::{LineRef, SelPoint};
 use crate::core::session::PaneId;
@@ -269,6 +271,31 @@ fn drag_selects_and_cmd_c_copies(cx: &mut TestAppContext) {
     // A plain click clears the selection.
     cx.simulate_click(from, Modifiers::none());
     assert_eq!(selected(&view, cx), None);
+}
+
+#[gpui::test]
+fn a_drag_select_survives_agent_output_in_between(cx: &mut TestAppContext) {
+    let mut model = blank_model();
+    model.on_output(b"hello world\r\nsecond line\r\n");
+    let (view, _sink, cx) = pane(cx, model);
+    let (from, mid, to) = (
+        cell(&view, cx, 2, 0),
+        cell(&view, cx, 4, 0),
+        cell(&view, cx, 5, 1),
+    );
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(mid, MouseButton::Left, Modifiers::none());
+    // A spinner repaints on another row mid-drag.
+    view.update(cx, |v, _| {
+        v.model().on_output(b"\x1b[5;1H\xe2\xa0\x8b working")
+    });
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    view.update(cx, |v, _| v.model().on_output(b"\x1b[5;1H\xe2\xa0\x99"));
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    assert_eq!(selected(&view, cx).as_deref(), Some("llo world\nsecond"));
+    cx.simulate_keystrokes("cmd-c");
+    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(clip.as_deref(), Some("llo world\nsecond"));
 }
 
 #[gpui::test]
@@ -1237,4 +1264,225 @@ fn the_focus_ring_takes_the_agent_colour() {
     assert_eq!(header_icon_color(&empty, &theme), theme.accent);
     let empty_unfocused = PaneChrome::default();
     assert_eq!(header_icon_color(&empty_unfocused, &theme), theme.tertiary);
+}
+
+#[gpui::test]
+fn ime_follows_a_hidden_cursor(cx: &mut TestAppContext) {
+    // Ink apps (Claude Code) hide the cursor but keep it on the input line.
+    let mut model = blank_model();
+    model.on_output(b"\x1b[11;6H\x1b[?25l");
+    let (view, _sink, cx) = pane(cx, model);
+    let l = view.read_with(cx, |v, _| v.layout).expect("laid out");
+    let (at, ime) = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "に", None, window, cx);
+            let at = v.bounds_for_range(0..1, Bounds::default(), window, cx);
+            (at.map(|b| b.origin), ime_cell(&v.model()))
+        })
+    });
+    assert_eq!(ime, (5, 10));
+    assert_eq!(
+        at,
+        Some(point(
+            l.origin.x + l.cell_w * 5.0,
+            l.origin.y + l.line_h * 10.0
+        ))
+    );
+    cx.run_until_parked();
+}
+
+/// A live pane with history whose program turned on `modes`.
+fn mouse_pane<'a>(
+    cx: &'a mut TestAppContext,
+    modes: &[u8],
+) -> (Entity<PaneView>, Arc<Recorder>, &'a mut VisualTestContext) {
+    let mut model = model_with_history(50);
+    model.on_output(modes);
+    let (view, sink, cx) = pane(cx, model);
+    sink.take();
+    (view, sink, cx)
+}
+
+#[gpui::test]
+fn any_motion_mode_reports_each_new_cell_once(cx: &mut TestAppContext) {
+    let (view, sink, cx) = mouse_pane(cx, b"\x1b[?1003h\x1b[?1006h");
+    let a = cell(&view, cx, 3, 2);
+    cx.simulate_mouse_move(a, None, Modifiers::none());
+    assert_eq!(sink.take(), vec![b"\x1b[<35;4;3M".to_vec()]);
+    // Elsewhere in the same cell: nothing more.
+    cx.simulate_mouse_move(point(a.x + px(1.0), a.y), None, Modifiers::none());
+    assert!(sink.take().is_empty());
+    let b = cell(&view, cx, 4, 2);
+    cx.simulate_mouse_move(b, None, Modifiers::none());
+    assert_eq!(sink.take(), vec![b"\x1b[<35;5;3M".to_vec()]);
+    // Off the grid (over the header): nothing; back on, the cell again.
+    let l = view.read_with(cx, |v, _| v.layout).expect("laid out");
+    let off = point(l.origin.x + px(4.0), l.origin.y - px(4.0));
+    cx.simulate_mouse_move(off, None, Modifiers::none());
+    assert!(sink.take().is_empty());
+    cx.simulate_mouse_move(b, None, Modifiers::none());
+    assert_eq!(sink.take(), vec![b"\x1b[<35;5;3M".to_vec()]);
+    // Shift takes the mouse back for the selection.
+    cx.simulate_mouse_move(a, None, Modifiers::shift());
+    assert!(sink.take().is_empty());
+}
+
+#[gpui::test]
+fn any_motion_mode_reports_nothing_while_scrolled_up(cx: &mut TestAppContext) {
+    let (view, sink, cx) = mouse_pane(cx, b"\x1b[?1003h\x1b[?1006h");
+    cx.simulate_keystrokes("shift-pageup");
+    assert!(offset(&view, cx) > 0);
+    sink.take();
+    for col in [3, 4] {
+        let p = cell(&view, cx, col, 2);
+        cx.simulate_mouse_move(p, None, Modifiers::none());
+    }
+    assert!(sink.take().is_empty());
+}
+
+#[gpui::test]
+fn click_and_drag_modes_report_no_motion(cx: &mut TestAppContext) {
+    for modes in [&b"\x1b[?1000h\x1b[?1006h"[..], b"\x1b[?1002h\x1b[?1006h"] {
+        let (view, sink, cx) = mouse_pane(cx, modes);
+        for col in [3, 4, 5] {
+            let p = cell(&view, cx, col, 2);
+            cx.simulate_mouse_move(p, None, Modifiers::none());
+        }
+        assert!(sink.take().is_empty());
+    }
+}
+
+/// Moves the pointer to `at` as the window would with something in front
+/// of the grid (`over`: false) or not.
+fn move_over(
+    view: &Entity<PaneView>,
+    cx: &mut VisualTestContext,
+    at: Point<Pixels>,
+    modifiers: Modifiers,
+    over: bool,
+) {
+    let ev = gpui::MouseMoveEvent {
+        position: at,
+        pressed_button: None,
+        modifiers,
+    };
+    cx.update(|window, cx| view.update(cx, |v, cx| v.mouse_move(&ev, over, window, cx)));
+}
+
+#[gpui::test]
+fn a_covered_grid_reports_no_motion_and_underlines_no_link(cx: &mut TestAppContext) {
+    let mut model = blank_model();
+    model.on_output(b"\x1b[?1003h\x1b[?1006hhttps://a.io");
+    let (view, sink, cx) = pane(cx, model);
+    sink.take();
+    let p = cell(&view, cx, 2, 0);
+    move_over(&view, cx, p, Modifiers::none(), false);
+    assert!(sink.take().is_empty());
+    move_over(&view, cx, p, Modifiers::command(), false);
+    assert_eq!(hovered(&view, cx), None);
+    // ⌘ pressed with the pointer still over what covers the grid.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.modifiers_changed(Modifiers::command(), p, cx);
+            let _ = window;
+        })
+    });
+    assert_eq!(hovered(&view, cx), None);
+    move_over(&view, cx, p, Modifiers::command(), true);
+    assert_eq!(hovered(&view, cx), Some((LineRef::Grid(0), 0, 12)));
+}
+
+/// Context-menu requests seen: on the grid, and the link.
+type MenuRequests = Arc<Mutex<Vec<(bool, Option<LinkTarget>)>>>;
+
+/// The pane's context-menu requests, as they are emitted.
+fn menu_requests(view: &Entity<PaneView>, cx: &mut VisualTestContext) -> MenuRequests {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(view, move |_, e: &PaneEvent, _| {
+            if let PaneEvent::ContextMenu { on_grid, link } = e {
+                log.lock().unwrap().push((*on_grid, link.clone()));
+            }
+        })
+        .detach();
+    });
+    seen
+}
+
+fn right_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+}
+
+fn clipboard_text(cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+}
+
+#[gpui::test]
+fn right_click_on_a_url_offers_it_and_copy_link_copies_it(cx: &mut TestAppContext) {
+    let mut model = blank_model();
+    model.on_output(b"PR https://a.io/p/1 ok");
+    let (view, _sink, cx) = pane(cx, model);
+    let menus = menu_requests(&view, cx);
+    let on = cell(&view, cx, 6, 0);
+    right_click(cx, on);
+    let off = cell(&view, cx, 21, 0);
+    right_click(cx, off);
+    let url = LinkTarget::Url("https://a.io/p/1".to_owned());
+    assert_eq!(
+        *menus.lock().unwrap(),
+        [(true, Some(url.clone())), (true, None)]
+    );
+    view.update(cx, |v, cx| {
+        v.link_menu_pick(PaneMenuItem::CopyLink, &url, cx)
+    });
+    assert_eq!(clipboard_text(cx).as_deref(), Some("https://a.io/p/1"));
+    view.update(cx, |v, cx| {
+        v.link_menu_pick(PaneMenuItem::OpenLink, &url, cx)
+    });
+    assert_eq!(cx.opened_url().as_deref(), Some("https://a.io/p/1"));
+}
+
+#[gpui::test]
+fn a_file_link_opens_copies_its_path_and_reveals_in_finder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.rs"), "").unwrap();
+    let mut model = blank_model();
+    model.on_output(b"--> main.rs:10:5");
+    let (view, _sink, cx) = pane(cx, model);
+    let opened = record_opens(&view, cx);
+    let cwd = dir.path().to_string_lossy().into_owned();
+    view.update(cx, |v, _| {
+        v.chrome.link_dir = Some(cwd.clone());
+        v.editor = "zed".to_owned();
+    });
+    let menus = menu_requests(&view, cx);
+    let on = cell(&view, cx, 6, 0);
+    right_click(cx, on);
+    let path = dir.path().join("main.rs");
+    let file = LinkTarget::File {
+        path: path.clone(),
+        line: Some(10),
+        col: Some(5),
+    };
+    assert_eq!(*menus.lock().unwrap(), [(true, Some(file.clone()))]);
+    let path = path.to_string_lossy().into_owned();
+    view.update(cx, |v, cx| {
+        v.link_menu_pick(PaneMenuItem::CopyPath, &file, cx)
+    });
+    assert_eq!(clipboard_text(cx), Some(path.clone()));
+    view.update(cx, |v, cx| {
+        v.link_menu_pick(PaneMenuItem::OpenFile, &file, cx)
+    });
+    view.update(cx, |v, cx| {
+        v.link_menu_pick(PaneMenuItem::RevealInFinder, &file, cx);
+    });
+    assert_eq!(
+        *opened.lock().unwrap(),
+        [
+            vec!["zed".to_owned(), format!("{path}:10:5")],
+            vec!["open".to_owned(), "-R".to_owned(), path]
+        ]
+    );
 }

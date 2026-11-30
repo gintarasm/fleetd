@@ -56,6 +56,67 @@ pub struct FileEntry {
     /// Over the reply's cap: no hunks; expanding it asks for this file.
     pub omitted: bool,
     pub collapsed: bool,
+    /// Its hunks were asked for on their own (an omitted file the user
+    /// opened): a refresh asks for them again.
+    pub opened: bool,
+    /// Where asking for its hunks is.
+    pub load: Load,
+}
+
+/// Where asking for an omitted file's hunks is (shown as a note row).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Load {
+    #[default]
+    Idle,
+    Loading,
+    Failed(String),
+}
+
+impl Load {
+    /// The note row it adds under the file's header.
+    fn note(&self) -> Option<String> {
+        match self {
+            Load::Idle => None,
+            Load::Loading => Some("Loading\u{2026}".into()),
+            Load::Failed(e) => Some(format!("Cannot load this file: {e}")),
+        }
+    }
+}
+
+/// The files whose hunks were asked for on their own and not yet
+/// answered: by key, the request's id and the `against` it was asked
+/// under. A reply counts only if it is the newest for its key under the
+/// `against` shown (issue #231).
+#[derive(Clone, Debug, Default)]
+pub struct FileLoads {
+    pending: std::collections::HashMap<String, (u64, usize)>,
+}
+
+impl FileLoads {
+    /// Request `id` asks for `key` under `against`.
+    pub fn ask(&mut self, key: &str, id: u64, against: usize) {
+        self.pending.insert(key.to_owned(), (id, against));
+    }
+
+    /// `key` is being asked for under `against`.
+    pub fn is_pending(&self, key: &str, against: usize) -> bool {
+        self.pending.get(key).is_some_and(|&(_, a)| a == against)
+    }
+
+    /// The reply to request `id` for `key` arrived while `against` is
+    /// shown: `true` when it is to be used (it is then no longer pending).
+    pub fn take(&mut self, key: &str, id: u64, against: usize) -> bool {
+        let fresh = self.pending.get(key) == Some(&(id, against));
+        if fresh {
+            self.pending.remove(key);
+        }
+        fresh
+    }
+
+    /// Forgets every request (another `against` is shown).
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
 }
 
 /// A diff laid out for display.
@@ -119,29 +180,119 @@ impl DiffDoc {
     }
 
     /// Collapses or expands file `file`. `true` when an omitted file was
-    /// expanded: its hunks are to be asked for (`file` param).
+    /// expanded and is not already being loaded: its hunks are to be
+    /// asked for (`file` param); it shows a loading note until they come.
     pub fn toggle(&mut self, file: usize) -> bool {
         let Some(f) = self.files.get_mut(file) else {
             return false;
         };
         f.collapsed = !f.collapsed;
-        let ask = !f.collapsed && f.omitted;
+        let ask = !f.collapsed && f.omitted && f.load != Load::Loading;
         if ask {
-            // It stays collapsed until its hunks arrive.
-            f.collapsed = true;
+            self.set_load(file, Load::Loading);
         }
         self.relayout();
         ask
     }
 
-    /// Puts the hunks of one file, asked for on its own, in place of
-    /// `file`'s, expanded.
-    pub fn replace_file(&mut self, file: usize, diff: &FileDiff) {
-        if file >= self.files.len() {
-            return;
+    /// Collapses every file, or expands every file when all are collapsed
+    /// (an omitted file not asked for stays collapsed).
+    pub fn toggle_all(&mut self) {
+        let collapse = self.files.iter().any(|f| !f.collapsed);
+        for f in &mut self.files {
+            if collapse {
+                f.collapsed = true;
+            } else if !f.omitted || f.load != Load::Idle {
+                f.collapsed = false;
+            }
         }
+        self.relayout();
+    }
+
+    /// The file whose `key` is `key`.
+    pub fn file_of(&self, key: &str) -> Option<usize> {
+        self.files.iter().position(|f| f.key == key)
+    }
+
+    /// Puts the hunks of the file `key`, asked for on its own, in place of
+    /// its omitted ones. `false` when no file has that key (a refresh
+    /// dropped it).
+    pub fn fill_file(&mut self, key: &str, diff: &FileDiff) -> bool {
+        let Some(file) = self.file_of(key) else {
+            return false;
+        };
         let mut rows = Vec::new();
         push_rows(&mut rows, file, diff);
+        self.splice(file, rows);
+        let collapsed = self.files[file].collapsed;
+        let mut e = entry(diff);
+        e.collapsed = collapsed;
+        e.omitted = diff.hunks_omitted;
+        e.opened = true;
+        self.files[file] = e;
+        self.relayout();
+        true
+    }
+
+    /// The file `key`'s hunks could not be loaded: a note says why.
+    /// `false` when no file has that key.
+    pub fn fail_file(&mut self, key: &str, error: &str) -> bool {
+        let Some(file) = self.file_of(key) else {
+            return false;
+        };
+        self.set_load(file, Load::Failed(error.to_owned()));
+        self.relayout();
+        true
+    }
+
+    /// After a refresh, `old` being the diff shown before it: files the
+    /// user collapsed stay collapsed, and omitted files the user opened
+    /// open again, loading. Returns the keys to ask for.
+    pub fn carry_over(&mut self, old: &DiffDoc) -> Vec<String> {
+        let mut ask = Vec::new();
+        for i in 0..self.files.len() {
+            let Some(was) = old.file_of(&self.files[i].key).map(|o| &old.files[o]) else {
+                continue;
+            };
+            let f = &mut self.files[i];
+            if !f.omitted {
+                if was.collapsed && !was.omitted {
+                    f.collapsed = true;
+                }
+            } else if (was.opened || was.load != Load::Idle) && !was.collapsed {
+                f.collapsed = false;
+                f.opened = true;
+                ask.push(f.key.clone());
+                self.set_load(i, Load::Loading);
+            }
+        }
+        self.relayout();
+        ask
+    }
+
+    /// Sets file `file`'s load state and its note row (the last of its
+    /// rows while not idle).
+    fn set_load(&mut self, file: usize, load: Load) {
+        let (from, to) = self.spans[file];
+        let mut rows: Vec<Row> = self.rows[from..to].to_vec();
+        if self.files[file].load.note().is_some() {
+            rows.pop();
+        }
+        if let Some(text) = load.note() {
+            rows.push(Row {
+                kind: RowKind::Note,
+                file,
+                old: None,
+                new: None,
+                text,
+            });
+        }
+        self.splice(file, rows);
+        self.files[file].load = load;
+    }
+
+    /// Puts `rows` in place of file `file`'s.
+    fn splice(&mut self, file: usize, rows: Vec<Row>) {
         let (from, to) = self.spans[file];
         let grown = rows.len() as isize - (to - from) as isize;
         self.rows.splice(from..to, rows);
@@ -150,11 +301,49 @@ impl DiffDoc {
             span.0 = (span.0 as isize + grown) as usize;
             span.1 = (span.1 as isize + grown) as usize;
         }
-        let mut e = entry(diff);
-        e.collapsed = false;
-        e.omitted = diff.hunks_omitted;
-        self.files[file] = e;
-        self.relayout();
+    }
+
+    /// The shown hunk headers' rows, in order.
+    pub fn hunk_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.visible
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| self.rows[**r as usize].kind == RowKind::Hunk)
+            .map(|(i, _)| i)
+    }
+
+    /// The first shown hunk header after shown row `from`.
+    pub fn next_hunk(&self, from: usize) -> Option<usize> {
+        self.hunk_rows().find(|&i| i > from)
+    }
+
+    /// The last shown hunk header before shown row `from`.
+    pub fn prev_hunk(&self, from: usize) -> Option<usize> {
+        self.hunk_rows().take_while(|&i| i < from).last()
+    }
+
+    /// The hunk shown row `at` is in (on a file's header or note, the
+    /// file's first hunk), as a unified diff writes it.
+    pub fn hunk_text(&self, at: usize) -> Option<String> {
+        let file = self.row(at)?.file;
+        let in_file = |i: &usize| self.row(*i).is_some_and(|r| r.file == file);
+        let is_hunk = |i: &usize| self.row(*i).is_some_and(|r| r.kind == RowKind::Hunk);
+        let start = (0..=at)
+            .rev()
+            .take_while(in_file)
+            .find(is_hunk)
+            .or_else(|| (at..self.len()).take_while(in_file).find(is_hunk))?;
+        let end = (start + 1..self.len())
+            .take_while(in_file)
+            .find(is_hunk)
+            .unwrap_or_else(|| {
+                (start..self.len())
+                    .take_while(in_file)
+                    .last()
+                    .unwrap_or(start)
+                    + 1
+            });
+        Some(self.copy_text(start, end - 1))
     }
 
     /// The shown row of `file`'s header.
@@ -218,6 +407,8 @@ fn entry(f: &FileDiff) -> FileEntry {
         binary: f.binary,
         omitted: f.hunks_omitted,
         collapsed: f.hunks_omitted,
+        opened: false,
+        load: Load::Idle,
     }
 }
 
@@ -650,12 +841,198 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert!(d.toggle(0), "an omitted file is asked for");
         let full = modified("big.rs", vec![hunk((1, 1), (1, 1), "", "-x\n+y\n")]);
-        d.replace_file(0, &full);
+        assert!(d.fill_file("big.rs", &full));
         assert!(!d.files()[0].omitted && !d.files()[0].collapsed);
         assert_eq!(d.len(), 4);
         // Collapsing and expanding it again asks for nothing.
         d.toggle(0);
         assert!(!d.toggle(0));
+    }
+
+    fn omitted(path: &str) -> FileDiff {
+        FileDiff {
+            hunks_omitted: true,
+            ..modified(path, vec![])
+        }
+    }
+
+    fn texts(d: &DiffDoc) -> Vec<String> {
+        (0..d.len())
+            .map(|i| d.row(i).unwrap().text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_files_reply_lands_on_its_key_after_a_refresh_inserted_an_earlier_file() {
+        let mut old = DiffDoc::new(&view(vec![omitted("b.rs")]));
+        assert!(old.toggle(0));
+        // A refresh: a.rs now sorts before b.rs.
+        let mut d = DiffDoc::new(&view(vec![
+            modified("a.rs", vec![hunk((1, 1), (1, 1), "", "-x\n+y\n")]),
+            omitted("b.rs"),
+        ]));
+        let ask = d.carry_over(&old);
+        assert_eq!(
+            ask,
+            ["b.rs".to_owned()],
+            "the opened file is asked for again"
+        );
+        let full = modified("b.rs", vec![hunk((5, 1), (5, 1), "", "-p\n+q\n")]);
+        assert!(d.fill_file("b.rs", &full));
+        assert_eq!(
+            texts(&d),
+            [
+                "a.rs",
+                "@@ -1,1 +1,1 @@",
+                "x",
+                "y",
+                "b.rs",
+                "@@ -5,1 +5,1 @@",
+                "p",
+                "q"
+            ]
+        );
+        assert!((0..d.len()).all(|i| {
+            let r = d.row(i).unwrap();
+            d.files()[r.file].key == if i < 4 { "a.rs" } else { "b.rs" }
+        }));
+        // A file no longer in the diff: nothing changes.
+        assert!(!d.fill_file("gone.rs", &full));
+        assert_eq!(d.len(), 8);
+    }
+
+    #[test]
+    fn a_file_being_loaded_shows_a_note_and_a_failed_load_shows_why() {
+        let mut d = DiffDoc::new(&view(vec![omitted("big.rs"), omitted("c.rs")]));
+        assert!(d.toggle(0));
+        assert_eq!(texts(&d), ["big.rs", "Loading\u{2026}", "c.rs"]);
+        assert_eq!(d.row(1).unwrap().kind, RowKind::Note);
+        // Expanding it again while it loads asks for nothing more.
+        d.toggle(0);
+        assert!(!d.toggle(0));
+        assert!(d.fail_file("big.rs", "timed out"));
+        assert_eq!(
+            texts(&d),
+            ["big.rs", "Cannot load this file: timed out", "c.rs"]
+        );
+        assert_eq!(d.row(1).unwrap().kind, RowKind::Note);
+        assert!(!d.files()[0].collapsed);
+        // Collapsing and expanding it tries again.
+        assert!(!d.toggle(0));
+        assert!(d.toggle(0));
+        assert_eq!(texts(&d), ["big.rs", "Loading\u{2026}", "c.rs"]);
+        assert!(!d.fail_file("gone.rs", "x"));
+    }
+
+    #[test]
+    fn a_refresh_keeps_collapsed_files_and_reopens_opened_omitted_ones() {
+        let mut old = DiffDoc::new(&view(vec![
+            modified("a.rs", vec![hunk((1, 1), (1, 1), "", "-x\n+y\n")]),
+            omitted("big.rs"),
+            omitted("closed.rs"),
+        ]));
+        old.toggle(0);
+        assert!(old.toggle(1));
+        let full = modified("big.rs", vec![hunk((1, 1), (1, 1), "", "-x\n+y\n")]);
+        old.fill_file("big.rs", &full);
+        let mut d = DiffDoc::new(&view(vec![
+            modified("a.rs", vec![hunk((1, 1), (1, 1), "", "-x\n+y\n")]),
+            omitted("big.rs"),
+            omitted("closed.rs"),
+        ]));
+        assert_eq!(d.carry_over(&old), ["big.rs".to_owned()]);
+        assert!(d.files()[0].collapsed, "collapsed by the user");
+        assert!(!d.files()[1].collapsed, "opened by the user");
+        assert!(d.files()[2].collapsed, "never opened");
+        assert_eq!(
+            texts(&d),
+            ["a.rs", "big.rs", "Loading\u{2026}", "closed.rs"]
+        );
+        // An opened file the user collapsed again is not asked for.
+        let mut shut = d.clone();
+        shut.fill_file("big.rs", &full);
+        shut.toggle(1);
+        let mut e = DiffDoc::new(&view(vec![omitted("big.rs")]));
+        assert!(e.carry_over(&shut).is_empty());
+        assert!(e.files()[0].collapsed);
+    }
+
+    fn two_files() -> DiffDoc {
+        DiffDoc::new(&view(vec![
+            modified(
+                "a",
+                vec![
+                    hunk((1, 1), (1, 1), "", "-x\n+y\n"),
+                    hunk((9, 1), (9, 1), "", "-p\n+q\n"),
+                ],
+            ),
+            modified("b", vec![hunk((1, 1), (1, 1), "", "-x\n+y\n")]),
+        ]))
+    }
+
+    #[test]
+    fn hunk_navigation_steps_through_shown_hunks_and_skips_collapsed_files() {
+        // a: 0 header, 1 @@, 2-3, 4 @@, 5-6; b: 7 header, 8 @@, 9-10.
+        let mut d = two_files();
+        assert_eq!(d.next_hunk(0), Some(1));
+        assert_eq!(d.next_hunk(1), Some(4));
+        assert_eq!(d.next_hunk(5), Some(8));
+        assert_eq!(d.next_hunk(8), None);
+        assert_eq!(d.prev_hunk(8), Some(4));
+        assert_eq!(d.prev_hunk(5), Some(4));
+        assert_eq!(d.prev_hunk(1), None);
+        d.toggle(0);
+        // a collapsed: 0 header; b: 1 header, 2 @@.
+        assert_eq!(d.next_hunk(0), Some(2));
+        assert_eq!(d.prev_hunk(2), None);
+        assert_eq!(d.hunk_rows().collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn the_hunk_under_a_row_copies_as_a_unified_diff() {
+        let d = two_files();
+        assert_eq!(d.hunk_text(5).unwrap(), "@@ -9,1 +9,1 @@\n-p\n+q\n");
+        assert_eq!(d.hunk_text(4).unwrap(), "@@ -9,1 +9,1 @@\n-p\n+q\n");
+        // On a file's header: its first hunk.
+        assert_eq!(d.hunk_text(7).unwrap(), "@@ -1,1 +1,1 @@\n-x\n+y\n");
+        assert_eq!(d.hunk_text(99), None);
+        let empty = DiffDoc::new(&view(vec![omitted("big.rs")]));
+        assert_eq!(empty.hunk_text(0), None);
+    }
+
+    #[test]
+    fn only_the_newest_reply_under_the_shown_against_counts() {
+        let mut loads = FileLoads::default();
+        loads.ask("a.rs", 3, 0);
+        assert!(loads.is_pending("a.rs", 0));
+        assert!(!loads.is_pending("a.rs", 1));
+        loads.ask("a.rs", 5, 0);
+        assert!(!loads.take("a.rs", 3, 0), "an older request's reply");
+        assert!(!loads.take("a.rs", 5, 1), "asked under another against");
+        assert!(loads.take("a.rs", 5, 0));
+        assert!(!loads.take("a.rs", 5, 0), "taken once");
+        loads.ask("b.rs", 6, 0);
+        loads.clear();
+        assert!(!loads.take("b.rs", 6, 0));
+    }
+
+    #[test]
+    fn collapse_all_then_expand_all() {
+        let mut d = DiffDoc::new(&view(vec![
+            modified("a", vec![hunk((1, 1), (1, 1), "", "-x\n+y\n")]),
+            modified("b", vec![hunk((1, 1), (1, 1), "", "-x\n+y\n")]),
+            omitted("big.rs"),
+        ]));
+        d.toggle(1);
+        // Something is open: everything collapses.
+        d.toggle_all();
+        assert_eq!(d.len(), 3);
+        assert!(d.files().iter().all(|f| f.collapsed));
+        // Everything collapsed: everything expands, but an omitted file
+        // is not asked for.
+        d.toggle_all();
+        assert_eq!(d.len(), 9);
+        assert!(d.files()[2].collapsed);
     }
 
     #[test]

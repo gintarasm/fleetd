@@ -81,6 +81,9 @@ pub struct ActionSheet {
     errors: Vec<FieldError>,
     /// The last failure (not a refusal).
     pub error: Option<String>,
+    /// The question or refusal being run: shown again if it fails with no
+    /// form to go back to.
+    asked: Option<Stage>,
     home: String,
     /// Agent choices for `agent` fields: id and name.
     agents: Vec<(u64, String)>,
@@ -102,6 +105,7 @@ impl ActionSheet {
             controls: Vec::new(),
             errors: Vec::new(),
             error: None,
+            asked: None,
             home,
             agents,
             target: None,
@@ -208,7 +212,10 @@ impl ActionSheet {
 
     /// The action is running: the buttons wait.
     pub fn running(&mut self, cx: &mut Context<Self>) {
-        self.stage = Stage::Running;
+        let was = std::mem::replace(&mut self.stage, Stage::Running);
+        if matches!(was, Stage::Confirm { .. } | Stage::Refused { .. }) {
+            self.asked = Some(was);
+        }
         self.error = None;
         cx.notify();
     }
@@ -230,21 +237,14 @@ impl ActionSheet {
         cx.notify();
     }
 
-    /// The action failed: the form (or question) again, with `error`.
-    pub fn failed(
-        &mut self,
-        error: String,
-        params: HashMap<String, ParamValue>,
-        cx: &mut Context<Self>,
-    ) {
-        self.stage = if self.form.is_some() {
-            Stage::Form
-        } else {
-            Stage::Confirm {
-                message: String::new(),
-                params,
-            }
-        };
+    /// The action failed: the form again, or else the question or refusal
+    /// as it was, with `error`.
+    pub fn failed(&mut self, error: String, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            self.stage = Stage::Form;
+        } else if let Some(asked) = self.asked.take() {
+            self.stage = asked;
+        }
         self.error = Some(error);
         cx.notify();
     }
@@ -324,6 +324,29 @@ impl ActionSheet {
         });
     }
 
+    /// The question came from the form: Back (or Escape) returns to it.
+    fn can_go_back(&self) -> bool {
+        self.form.is_some() && matches!(self.stage, Stage::Confirm { .. })
+    }
+
+    /// From the question to the form, its fields as typed.
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stage = Stage::Form;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// [`ActionSheet::submit`] from the keyboard or the button. The focused
+    /// field goes when the form turns into a question: the sheet takes the
+    /// keyboard, so Return and Escape still reach it.
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_form = self.stage == Stage::Form;
+        self.submit(cx);
+        if was_form && self.can_go_back() {
+            self.focus(window, cx);
+        }
+    }
+
     fn cancel(&mut self, cx: &mut Context<Self>) {
         cx.emit(ActionSheetEvent::Cancel);
     }
@@ -334,7 +357,8 @@ impl ActionSheet {
             return;
         }
         match ev.keystroke.key.as_str() {
-            "enter" if !matches!(self.stage, Stage::Choose(_)) => self.submit(cx),
+            "enter" if !matches!(self.stage, Stage::Choose(_)) => self.run(window, cx),
+            "escape" if self.can_go_back() => self.back(window, cx),
             "escape" => self.cancel(cx),
             _ => return,
         }
@@ -482,6 +506,16 @@ impl ActionSheet {
                 .debug_selector(|| "action-cancel".to_owned())
                 .on_click(cx.listener(|s, _, _, cx| s.cancel(cx))),
             )
+            .when(self.can_go_back(), |d| {
+                d.child(
+                    tab_stop(
+                        button("back", "Back", theme, ButtonKind::Secondary, true),
+                        theme,
+                    )
+                    .debug_selector(|| "action-back".to_owned())
+                    .on_click(cx.listener(|s, _, window, cx| s.back(window, cx))),
+                )
+            })
             .when(!choosing, |d| {
                 d.child(
                     tab_stop(
@@ -489,7 +523,7 @@ impl ActionSheet {
                         theme,
                     )
                     .debug_selector(|| "action-run".to_owned())
-                    .on_click(cx.listener(|s, _, _, cx| s.submit(cx))),
+                    .on_click(cx.listener(|s, _, window, cx| s.run(window, cx))),
                 )
             })
     }
@@ -620,4 +654,166 @@ pub fn render_over(sheet: &Entity<ActionSheet>, reduce_motion: bool) -> AnyEleme
     )
     .with_priority(2)
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use fleet_proto::param_value::Value;
+    use fleet_proto::{ActionSpec, ParamKind, ParamSpec, ParamValue};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+    use super::{ActionSheet, ActionSheetEvent, Stage};
+    use crate::app::keymap::bind_keys;
+    use crate::app::theme::Theme;
+
+    fn open(
+        cx: &mut TestAppContext,
+        make: impl FnOnce(&mut gpui::Context<ActionSheet>) -> ActionSheet + 'static,
+    ) -> (Entity<ActionSheet>, &mut VisualTestContext) {
+        cx.update(bind_keys);
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (view, cx) = cx.add_window_view(|_, cx| make(cx));
+        cx.update(|window, cx| view.read(cx).focus(window, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn stage(view: &Entity<ActionSheet>, cx: &mut VisualTestContext) -> Stage {
+        view.read_with(cx, |s, _| s.stage.clone())
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.run_until_parked();
+        let at = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// A failed run asks the same question again (#234).
+    #[gpui::test]
+    fn a_failure_keeps_the_question(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, |cx| {
+            ActionSheet::confirm(
+                "w.archive".into(),
+                "Archive Worktree".into(),
+                "Archive the worktree of x?".into(),
+                "Archive".into(),
+                HashMap::new(),
+                cx,
+            )
+        });
+        let asked = stage(&view, cx);
+        // Twice: a retry that fails too.
+        for _ in 0..2 {
+            view.update(cx, |s, cx| {
+                s.submit(cx);
+                s.running(cx);
+                s.failed("it broke".into(), cx);
+            });
+            assert_eq!(stage(&view, cx), asked);
+        }
+        let error = view.read_with(cx, |s, _| s.error.clone());
+        assert_eq!(error.as_deref(), Some("it broke"));
+    }
+
+    /// A failed "… Anyway" with no form (from New agent) shows the
+    /// refusal again.
+    #[gpui::test]
+    fn a_failed_retry_keeps_the_refusal(cx: &mut TestAppContext) {
+        let retry = HashMap::from([(
+            "force".to_owned(),
+            ParamValue {
+                value: Some(Value::Bool(true)),
+            },
+        )]);
+        let (view, cx) = open(cx, move |cx| {
+            ActionSheet::refused(
+                "w.new".into(),
+                "New Agent in Worktree".into(),
+                "the branch exists".into(),
+                HashMap::new(),
+                &retry,
+                cx,
+            )
+        });
+        let refused = stage(&view, cx);
+        view.update(cx, |s, cx| {
+            s.running(cx);
+            s.failed("it broke".into(), cx);
+        });
+        assert_eq!(stage(&view, cx), refused);
+    }
+
+    fn destructive() -> ActionSpec {
+        ActionSpec {
+            name: "w.drop".into(),
+            title: "Drop".into(),
+            destructive: true,
+            params: vec![ParamSpec {
+                key: "what".into(),
+                kind: ParamKind::ParamString as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// From a destructive form's question, Escape and Back return to the
+    /// form with what was typed; Escape there cancels (#234).
+    #[gpui::test]
+    fn escape_and_back_return_to_the_form(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, |cx| {
+            let mut s = ActionSheet::choose(Vec::new(), String::new(), Vec::new(), cx);
+            s.pick(&destructive(), None, cx);
+            s
+        });
+        let cancels = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = cancels.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, e: &ActionSheetEvent, _| {
+                if *e == ActionSheetEvent::Cancel {
+                    seen.set(seen.get() + 1);
+                }
+            })
+        });
+        cx.simulate_input("it all");
+        for back in ["escape", "button"] {
+            cx.simulate_keystrokes("enter");
+            assert!(matches!(stage(&view, cx), Stage::Confirm { .. }), "{back}");
+            match back {
+                "escape" => cx.simulate_keystrokes("escape"),
+                _ => click(cx, "action-back"),
+            }
+            assert_eq!(stage(&view, cx), Stage::Form, "{back}");
+            // The field has the keyboard again, with its text.
+            cx.simulate_input("!");
+        }
+        let params = view.update(cx, |s, cx| s.form_params(cx)).unwrap();
+        assert_eq!(params["what"].value, Some(Value::String("it all!!".into())));
+        assert_eq!(cancels.get(), 0);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(cancels.get(), 1);
+    }
+
+    /// A question with no form behind it has no Back: Escape cancels.
+    #[gpui::test]
+    fn a_plain_question_has_no_back(cx: &mut TestAppContext) {
+        let (_view, cx) = open(cx, |cx| {
+            ActionSheet::confirm(
+                "w.archive".into(),
+                "Archive".into(),
+                "Sure?".into(),
+                "Archive".into(),
+                HashMap::new(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("action-back").is_none());
+    }
 }

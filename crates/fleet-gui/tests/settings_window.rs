@@ -239,10 +239,59 @@ fn a_command_that_does_not_parse_is_shown_not_applied(cx: &mut TestAppContext) {
         w.set_field_text(TextSetting::DefaultCommand, "claude 'open".into(), cx);
         w.commit(TextSetting::DefaultCommand, cx);
     });
-    let error = view.read_with(cx, |w, _| w.error().map(str::to_owned));
+    let error = view.read_with(cx, |w, _| {
+        w.field_error(TextSetting::DefaultCommand)
+            .map(str::to_owned)
+    });
     assert!(error.is_some_and(|e| e.contains("cannot parse")));
     assert_eq!(config(cx, &s).default_command, ["claude"]);
     assert!(!dir.path().join("config.toml").exists());
+}
+
+/// Each field keeps its own error, under it, until it is valid (#239).
+#[gpui::test]
+fn a_field_error_stays_until_that_field_is_valid(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-tab-Agents");
+    let view = s.settings.root(cx).unwrap();
+    view.update(cx, |w, cx| {
+        w.set_field_text(TextSetting::DefaultCommand, "claude 'open".into(), cx);
+        w.commit(TextSetting::DefaultCommand, cx);
+    });
+    let error = |cx: &mut TestAppContext| {
+        view.read_with(cx, |w, _| {
+            w.field_error(TextSetting::DefaultCommand)
+                .map(str::to_owned)
+        })
+    };
+    let bad = error(cx);
+    assert!(bad.is_some());
+    let drawn = |cx: &mut TestAppContext| {
+        let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+        vcx.run_until_parked();
+        vcx.debug_bounds("settings-error-DefaultCommand").is_some()
+    };
+    assert!(drawn(cx));
+
+    // Another field applying, and a switch, leave it.
+    view.update(cx, |w, cx| {
+        w.set_field_text(TextSetting::DefaultDir, "~/work".into(), cx);
+        w.commit(TextSetting::DefaultDir, cx);
+    });
+    assert_eq!(error(cx), bad);
+    show(cx, &s, "settings-tab-Behaviour");
+    click(cx, &s, "switch-confirm-kill");
+    assert!(!config(cx, &s).confirm_kill);
+    assert_eq!(error(cx), bad);
+    show(cx, &s, "settings-tab-Agents");
+    assert!(drawn(cx));
+
+    view.update(cx, |w, cx| {
+        w.set_field_text(TextSetting::DefaultCommand, "codex".into(), cx);
+        w.commit(TextSetting::DefaultCommand, cx);
+    });
+    assert_eq!(error(cx), None);
 }
 
 #[gpui::test]
