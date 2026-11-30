@@ -263,6 +263,21 @@ fn focus_mode_and_celebration_are_off_by_default_and_saved() {
 }
 
 #[test]
+fn agent_clipboard_is_on_by_default_and_saved_when_turned_off() {
+    let mut c = GuiConfig::default();
+    assert!(c.agent_clipboard);
+    let keys: Vec<_> = Change::AgentClipboard(false)
+        .apply(&mut c)
+        .into_iter()
+        .collect();
+    assert_eq!(keys, vec!["agent_clipboard"]);
+    let dir = tempfile::tempdir().unwrap();
+    save_changes(dir.path(), &c, &keys).unwrap();
+    assert!(read(dir.path()).contains("agent_clipboard = false"));
+    assert!(!load_config(dir.path()).unwrap().agent_clipboard);
+}
+
+#[test]
 fn glass_is_read_written_and_rejects_unknown_values() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "[gui]\nglass = \"chrome\"\n");

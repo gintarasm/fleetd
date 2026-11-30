@@ -114,7 +114,7 @@ impl Render for PaneView {
             sink: Arc::clone(&self.sink),
             focus: self.focus.clone(),
             theme,
-            font: self.font.clone(),
+            fonts: Arc::clone(&self.fonts),
             font_size: self.font_size,
             focused,
             show_cursor,
@@ -123,6 +123,7 @@ impl Render for PaneView {
             selection_glow: glow,
             link: self.hover,
             scrollbar,
+            bufs: std::mem::take(&mut self.paint_bufs),
         };
         let chrome = &self.chrome;
         let HeaderParts {

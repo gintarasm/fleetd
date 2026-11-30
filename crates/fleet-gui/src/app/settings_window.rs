@@ -742,6 +742,18 @@ impl SettingsWindow {
                     cx,
                 )
                 .hint("A soft sound and a small burst when an agent exits with code 0"),
+            )
+            .row(
+                self.switch_row(
+                    "agent-clipboard",
+                    "Agents may copy",
+                    c.agent_clipboard,
+                    Change::AgentClipboard,
+                    theme,
+                    cx,
+                )
+                // ADR 0168: write only, always with a notice.
+                .hint("OSC 52 copies reach the clipboard, with a notice; agents never read it"),
             );
         let window = setting_group("general-window", theme)
             .title("Window")

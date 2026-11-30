@@ -257,6 +257,7 @@ pub enum Change {
     FocusMode(bool),
     Celebrate(bool),
     Glass(GlassChoice),
+    AgentClipboard(bool),
 }
 
 /// Rounds to two decimals, so repeated steps do not drift.
@@ -304,6 +305,7 @@ impl Change {
             Change::FocusMode(v) => set(&mut c.focus_mode, v, "focus_mode"),
             Change::Celebrate(v) => set(&mut c.celebrate, v, "celebrate"),
             Change::Glass(v) => set(&mut c.glass, v, "glass"),
+            Change::AgentClipboard(v) => set(&mut c.agent_clipboard, v, "agent_clipboard"),
         }
     }
 }
@@ -339,6 +341,7 @@ fn value_of(c: &GuiConfig, key: &str) -> Option<toml_edit::Value> {
         "focus_mode" => c.focus_mode.into(),
         "celebrate" => c.celebrate.into(),
         "glass" => c.glass.as_str().into(),
+        "agent_clipboard" => c.agent_clipboard.into(),
         _ => return None,
     })
 }
