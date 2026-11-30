@@ -311,3 +311,86 @@ fn each_frame_draws_the_current_titles_statuses_bells_and_marks(cx: &mut TestApp
         "one drawn row per agent"
     );
 }
+
+/// The palette's and the View menu's sidebar commands (#230): group by,
+/// the status filter, and every group collapsed or expanded.
+#[gpui::test]
+fn sidebar_commands_group_filter_and_fold(cx: &mut TestAppContext) {
+    use crate::app::keymap::{
+        CollapseAllGroups, ExpandAllGroups, GroupByFolder, GroupByRepo, ShowAll, ShowExited,
+        ShowNeedsYou, ShowRunning,
+    };
+    use crate::core::sidebar::{GroupBy, StatusFilter};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    let mut quiet = project(row(3, "/b", 3), "beta");
+    quiet.last_line = "Continue? (y/n)".into();
+    quiet.last_output_unix_ms = Some(1);
+    agents(
+        &mut s,
+        &fake,
+        vec![
+            project(row(1, "/a", 1), "alpha"),
+            project(ended(2, "/a", 2, AgentState::Exited), "alpha"),
+            quiet,
+        ],
+    );
+    let state = |s: &mut Setup<'_>| s.ws.read_with(s.cx, |w, cx| w.palette_state(cx));
+    let sorted = |s: &mut Setup<'_>| {
+        let mut t = tabs_drawn(s);
+        t.sort_unstable();
+        t
+    };
+    assert_eq!(
+        (
+            state(&mut s).expanded_groups,
+            state(&mut s).collapsed_groups
+        ),
+        (2, 0)
+    );
+
+    s.cx.dispatch_action(CollapseAllGroups);
+    assert_eq!(sorted(&mut s), Vec::<u64>::new());
+    assert_eq!(
+        (
+            state(&mut s).expanded_groups,
+            state(&mut s).collapsed_groups
+        ),
+        (0, 2)
+    );
+    s.cx.dispatch_action(ExpandAllGroups);
+    assert_eq!(sorted(&mut s), [1, 2, 3]);
+    assert!(
+        s.app
+            .read_with(s.cx, |a, _| a.collapsed_groups().is_empty())
+    );
+    // One collapsed by hand: Collapse All folds the other.
+    click(&mut s, "group-alpha");
+    assert_eq!(
+        (
+            state(&mut s).expanded_groups,
+            state(&mut s).collapsed_groups
+        ),
+        (1, 1)
+    );
+    s.cx.dispatch_action(CollapseAllGroups);
+    assert_eq!(sorted(&mut s), Vec::<u64>::new());
+    s.cx.dispatch_action(ExpandAllGroups);
+
+    s.cx.dispatch_action(ShowExited);
+    assert_eq!(sorted(&mut s), [2]);
+    assert_eq!(state(&mut s).status_filter, StatusFilter::Exited);
+    s.cx.dispatch_action(ShowRunning);
+    assert_eq!(sorted(&mut s), [1, 3]);
+    s.cx.dispatch_action(ShowNeedsYou);
+    assert_eq!(sorted(&mut s), [3]);
+    s.cx.dispatch_action(ShowAll);
+    assert_eq!(sorted(&mut s), [1, 2, 3]);
+
+    s.cx.dispatch_action(GroupByRepo);
+    assert_eq!(s.app.read_with(s.cx, |a, _| a.group_by()), GroupBy::Repo);
+    assert_eq!(state(&mut s).group_by, GroupBy::Repo);
+    s.cx.dispatch_action(GroupByFolder);
+    assert_eq!(s.app.read_with(s.cx, |a, _| a.group_by()), GroupBy::Folder);
+}
