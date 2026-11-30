@@ -35,8 +35,8 @@ use crate::core::style::{space, text};
 use crate::core::target::Target;
 use crate::core::worktree::{NewWorktree, in_git_checkout, slug_error, slug_from_name};
 
-use crate::core::spawn::{NameDraft, parse_label_list};
-pub use crate::core::spawn::{SpawnRequest, parse_command};
+use crate::core::spawn::{NameDraft, check_dir, expand_home, parse_label_list};
+pub use crate::core::spawn::{SpawnRequest, dir_hint, parse_command};
 
 pub enum SheetEvent {
     /// Spawn `req`; `command` is the Command field as typed (without the
@@ -66,6 +66,9 @@ pub enum SheetEvent {
 
 /// The folder is still this long before its project roles are listed.
 const FOLDER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The first task box's height in rows.
+const PROMPT_ROWS: usize = 3;
 
 /// Where the keyboard goes when a role is selected.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,16 +112,6 @@ pub(crate) struct WorktreeFields {
     _observers: [Subscription; 2],
 }
 
-/// `dir` with a leading `~` as the home directory (local folders).
-fn expand_home(dir: &str) -> String {
-    match (dir.strip_prefix('~'), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => {
-            format!("{home}{rest}")
-        }
-        _ => dir.to_owned(),
-    }
-}
-
 /// The sheet's directory list: the recent directories for the target,
 /// then the other directories of its agents, newest agent first.
 pub fn dir_choices(recent: &[String], agents: &[AgentRow]) -> Vec<String> {
@@ -136,18 +129,6 @@ pub fn dir_choices(recent: &[String], agents: &[AgentRow]) -> Vec<String> {
         }
     }
     out
-}
-
-/// The note under the directory field: a remote daemon's paths are the
-/// remote host's, passed as typed.
-pub fn dir_hint(target: &Target) -> Option<String> {
-    match target {
-        Target::Local => None,
-        Target::Ssh { dest } => {
-            let host = dest.rsplit_once('@').map_or(dest.as_str(), |(_, h)| h);
-            Some(format!("paths on {host}; ~ is not expanded"))
-        }
-    }
 }
 
 pub struct NewAgentSheet {
@@ -190,6 +171,8 @@ pub struct NewAgentSheet {
     folder_task: Option<gpui::Task<()>>,
     folder_pending: String,
     home: std::path::PathBuf,
+    /// Whose folders the Directory field names.
+    target: Target,
     /// The native folder picker is offered (local daemon only).
     pub(crate) can_choose: bool,
     /// [`dir_hint`] for the target.
@@ -246,6 +229,9 @@ impl NewAgentSheet {
             .clone()
             .unwrap_or_else(|| shell_words::join(&default_command));
         let draft = NameDraft::new(&command, &first, taken);
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
         let generated = draft.generated().to_owned();
         let generated_name = generated.clone();
         let first_dir = first.clone();
@@ -253,9 +239,10 @@ impl NewAgentSheet {
         let dir = cx.new(|cx| TextField::new(first, DIR_PLACEHOLDER, cx).tab_stop());
         let command = cx.new(|cx| TextField::new(command, "Command", cx).tab_stop());
         let prompt = cx.new(|cx| {
-            TextField::new(
+            TextField::multiline(
                 String::new(),
                 "Optional: the agent's first task, as its last argument",
+                PROMPT_ROWS,
                 cx,
             )
             .tab_stop()
@@ -323,7 +310,7 @@ impl NewAgentSheet {
                 base,
                 slug_edited: false,
                 in_checkout: !local
-                    || in_git_checkout(std::path::Path::new(&expand_home(&first_dir))),
+                    || in_git_checkout(std::path::Path::new(&expand_home(&first_dir, &home))),
                 local,
                 _observers: observers,
             }
@@ -349,9 +336,8 @@ impl NewAgentSheet {
             dir_explicit,
             folder_task: None,
             folder_pending: String::new(),
-            home: std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default(),
+            home,
+            target: target.clone(),
             can_choose: *target == Target::Local,
             hint: dir_hint(target),
             error: None,
@@ -367,7 +353,7 @@ impl NewAgentSheet {
         if let Some(w) = &mut self.worktree
             && w.local
         {
-            let expanded = expand_home(&cwd);
+            let expanded = expand_home(&cwd, &self.home);
             let in_checkout = in_git_checkout(std::path::Path::new(&expanded));
             if in_checkout != w.in_checkout {
                 w.in_checkout = in_checkout;
@@ -735,7 +721,11 @@ impl NewAgentSheet {
                 r.selection.role.name()
             ));
         }
-        let dir = self.dir.read(cx).text().to_owned();
+        // Blank: the role's own folder.
+        let mut dir = self.dir.read(cx).text().trim().to_owned();
+        if !dir.is_empty() {
+            dir = check_dir(&dir, &self.target, &self.home)?;
+        }
         // The folder the role was listed from.
         let lookup = self.asked_dir.clone();
         sheet_request(
@@ -766,12 +756,13 @@ impl NewAgentSheet {
             }
             return;
         }
-        let cwd = self.dir.read(cx).text().trim().to_owned();
-        if cwd.is_empty() {
-            self.error = Some("enter a directory".into());
-            cx.notify();
-            return;
-        }
+        let cwd = match check_dir(self.dir.read(cx).text(), &self.target, &self.home) {
+            Ok(cwd) => cwd,
+            Err(e) => {
+                self.set_error(e, cx);
+                return;
+            }
+        };
         let command = self.command.read(cx).text().to_owned();
         let request = || -> Result<SpawnRequest, String> {
             let (program, mut args) = parse_command(&command)?;
@@ -1164,7 +1155,13 @@ impl Render for NewAgentSheet {
                     .flex_col()
                     .gap(px(space::SM - space::XXS))
                     .child(field_label("Prompt", &theme))
-                    .child(self.prompt.clone()),
+                    .child(self.prompt.clone())
+                    .child(
+                        div()
+                            .type_style(text::SUBHEADLINE)
+                            .text_color(theme.tertiary)
+                            .child("⌘↩ spawns"),
+                    ),
             )
             .child(
                 div()

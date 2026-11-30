@@ -1,6 +1,7 @@
 //! The Answer sheet (ADR 0078): an agent's open question with its choices
-//! as buttons and a free-text field. A choice sends at once; Return or
-//! Send sends the text; Escape cancels.
+//! as buttons and a free-text box. A choice sends at once; in the box
+//! Return adds a line (ADR 0152); ⌘Return or Send sends the text; Escape
+//! cancels.
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -17,6 +18,9 @@ use super::text_field::TextField;
 use super::theme::{Typography, current as theme};
 use crate::core::question::{OpenQuestion, check_answer};
 use crate::core::style::{space, text};
+
+/// The answer box's height in rows.
+const REPLY_ROWS: usize = 4;
 
 pub enum AnswerEvent {
     Send {
@@ -49,7 +53,9 @@ impl AnswerSheet {
             agent_id,
             what,
             question,
-            reply: cx.new(|cx| TextField::new(String::new(), "Your answer", cx).tab_stop()),
+            reply: cx.new(|cx| {
+                TextField::multiline(String::new(), "Your answer", REPLY_ROWS, cx).tab_stop()
+            }),
             error: None,
         }
     }
@@ -162,7 +168,13 @@ impl Render for AnswerSheet {
                     .flex_col()
                     .gap(px(space::SM - space::XXS))
                     .child(field_label("Or answer in your own words", &theme))
-                    .child(self.reply.clone()),
+                    .child(self.reply.clone())
+                    .child(
+                        div()
+                            .type_style(text::SUBHEADLINE)
+                            .text_color(theme.tertiary)
+                            .child("⌘↩ sends"),
+                    ),
             )
             .children(self.error.clone().map(|e| error_text(e, &theme)))
             .child(

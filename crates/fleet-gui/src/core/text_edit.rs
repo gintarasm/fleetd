@@ -1,7 +1,7 @@
 //! A text field's editing model: the text, the selection (an anchor and
 //! a caret), the IME's marked text and undo/redo, with the macOS editing
 //! commands (⌥ moves by word, ⌘ to the ends, ⌘⌫ deletes to the start).
-//! One line unless made [`TextEdit::multiline`] (the Send sheet's
+//! One line (line breaks become spaces) unless made [`TextEdit::multiline`] (the Send sheet's
 //! message, ADR 0083). Offsets are byte offsets on char boundaries; the
 //! IME's UTF-16 offsets are converted at the edge.
 
@@ -59,9 +59,20 @@ pub struct TextEdit {
     multiline: bool,
 }
 
-/// `text` without line breaks.
+/// `text` on one line: each run of line breaks is one space.
 fn one_line(text: &str) -> String {
-    text.replace(['\r', '\n'], "")
+    let mut out = String::with_capacity(text.len());
+    let mut in_break = false;
+    for c in text.chars() {
+        let is_break = matches!(c, '\r' | '\n');
+        if !is_break {
+            out.push(c);
+        } else if !in_break {
+            out.push(' ');
+        }
+        in_break = is_break;
+    }
+    out
 }
 
 /// `text` with its line breaks as `\n`.
@@ -76,7 +87,11 @@ fn is_word(c: char) -> bool {
 impl TextEdit {
     /// `text` with the caret at its end.
     pub fn new(text: impl Into<String>) -> Self {
-        let text = text.into();
+        Self::holding(one_line(&text.into()))
+    }
+
+    /// `text`, as it is, with the caret at its end.
+    fn holding(text: String) -> Self {
         let end = text.len();
         TextEdit {
             text,
@@ -88,10 +103,9 @@ impl TextEdit {
 
     /// `text`, keeping line breaks, with the caret at its end.
     pub fn multiline(text: impl Into<String>) -> Self {
-        let text = unix_lines(&text.into());
         TextEdit {
             multiline: true,
-            ..TextEdit::new(text)
+            ..TextEdit::holding(unix_lines(&text.into()))
         }
     }
 
@@ -153,11 +167,7 @@ impl TextEdit {
     /// Replaces all the text (a pick from a list); undoable.
     pub fn set_text(&mut self, text: &str) {
         self.checkpoint(EditKind::Other);
-        self.text = if self.multiline {
-            unix_lines(text)
-        } else {
-            text.to_owned()
-        };
+        self.text = self.clean(text);
         self.anchor = self.text.len();
         self.caret = self.anchor;
         self.marked = None;
@@ -233,8 +243,8 @@ impl TextEdit {
         self.set_caret(to, extend);
     }
 
-    /// Types `text` over the selection (line breaks dropped unless
-    /// multi-line).
+    /// Types `text` over the selection (in one line, line breaks become
+    /// spaces).
     pub fn insert(&mut self, text: &str) {
         let text = &self.clean(text);
         let kind = if text.chars().count() == 1 && !text.contains(char::is_whitespace) {
@@ -651,10 +661,18 @@ mod tests {
     #[test]
     fn the_field_stays_one_line() {
         let mut e = TextEdit::new("");
-        e.insert("a\nb\r\n");
-        assert_eq!(e.text(), "ab");
-        e.replace_and_mark_utf16(None, "c\n", None);
-        assert_eq!(e.text(), "abc");
+        e.insert("a\nb");
+        assert_eq!(e.text(), "a b");
+        // A run of breaks is one space.
+        e.set_caret(e.text().len(), false);
+        e.insert("\r\n\n\rc");
+        assert_eq!(e.text(), "a b c");
+        e.replace_and_mark_utf16(None, "d\n", None);
+        assert_eq!(e.text(), "a b cd ");
+        // Replacing all the text (a pick from a list) does it too.
+        e.set_text("x\r\ny");
+        assert_eq!(e.text(), "x y");
+        assert_eq!(TextEdit::new("x\ny").text(), "x y");
     }
 
     #[test]

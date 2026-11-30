@@ -575,6 +575,15 @@ fn spawn_via_sheet(s: &mut Setup<'_>, dir: &str) {
     s.cx.simulate_keystrokes("enter");
 }
 
+/// A folder named `name` under `root`, as fleetd gets it (its real path):
+/// New agent only spawns into folders that exist.
+fn real_dir(root: &Path, name: &str) -> String {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = std::fs::canonicalize(dir).unwrap();
+    real.to_string_lossy().into_owned()
+}
+
 fn attach_model(fake: &Fake, pane: PaneId, agent_id: u64) {
     fake.model(pane).lock().unwrap().on_attached(&AttachOk {
         agent_id,

@@ -3,6 +3,7 @@
 //! labelled `kind=shell`).
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use fleet_client::names::{NAME_LABEL, check_name, default_name};
 
@@ -20,6 +21,55 @@ pub struct SpawnRequest {
     pub args: Vec<String>,
     pub cwd: String,
     pub labels: HashMap<String, String>,
+}
+
+/// `dir` with a leading `~` as `home` (local folders).
+pub fn expand_home(dir: &str, home: &Path) -> String {
+    match dir.strip_prefix('~') {
+        Some(rest)
+            if !home.as_os_str().is_empty() && (rest.is_empty() || rest.starts_with('/')) =>
+        {
+            format!("{}{rest}", home.display())
+        }
+        _ => dir.to_owned(),
+    }
+}
+
+/// The note under New agent's folder field: a remote daemon's paths are
+/// the remote host's, passed as typed.
+pub fn dir_hint(target: &Target) -> Option<String> {
+    match target {
+        Target::Local => None,
+        Target::Ssh { dest } => {
+            let host = dest.rsplit_once('@').map_or(dest.as_str(), |(_, h)| h);
+            Some(format!("paths on {host}; ~ is not expanded"))
+        }
+    }
+}
+
+/// New agent's folder as it is sent to fleetd, which uses it as given
+/// (ADR 0152). Locally: `~` expanded, then a full path to a folder that
+/// exists. Remote: as typed, but a leading `~` is refused.
+pub fn check_dir(dir: &str, target: &Target, home: &Path) -> Result<String, String> {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return Err("enter a directory".into());
+    }
+    if let Some(hint) = dir_hint(target) {
+        return if dir.starts_with('~') {
+            Err(hint)
+        } else {
+            Ok(dir.to_owned())
+        };
+    }
+    let path = expand_home(dir, home);
+    if !path.starts_with('/') {
+        return Err("not a full path (start with / or ~)".into());
+    }
+    if !Path::new(&path).is_dir() {
+        return Err(format!("no such folder: {path}"));
+    }
+    Ok(path)
 }
 
 /// `$SHELL` (passed in as `shell`), else [`DEFAULT_SHELL`].
@@ -169,6 +219,43 @@ pub fn new_terminal(
 
 #[cfg(test)]
 mod tests {
+    /// New agent's folder (#232): locally `~` is expanded and the folder
+    /// must be a full path that exists.
+    #[test]
+    fn a_local_folder_is_expanded_and_must_exist() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("x")).unwrap();
+        std::fs::write(home.path().join("file"), "").unwrap();
+        let h = home.path().to_str().unwrap();
+        let check = |d: &str| super::check_dir(d, &super::Target::Local, home.path());
+        assert_eq!(check("~/x"), Ok(format!("{h}/x")));
+        assert_eq!(check("~"), Ok(h.to_owned()));
+        assert_eq!(check(&format!("  {h}/x ")), Ok(format!("{h}/x")));
+        for (dir, why) in [
+            ("", "enter a directory"),
+            ("src/x", "full path"),
+            ("~other/x", "full path"),
+            ("~/missing", "no such folder"),
+            ("~/file", "no such folder"),
+        ] {
+            let e = check(dir).unwrap_err();
+            assert!(e.contains(why), "{dir:?}: {e}");
+        }
+    }
+
+    /// A remote folder is passed as typed, but a leading `~` is refused.
+    #[test]
+    fn a_remote_folder_refuses_a_tilde() {
+        let remote = super::Target::Ssh {
+            dest: "me@box".into(),
+        };
+        let check = |d: &str| super::check_dir(d, &remote, std::path::Path::new("/h"));
+        assert_eq!(check("/no/such/here"), Ok("/no/such/here".into()));
+        assert_eq!(check("src/x"), Ok("src/x".into()));
+        assert_eq!(check("~/x"), Err("paths on box; ~ is not expanded".into()));
+        assert!(check(" ").is_err());
+    }
+
     use super::*;
 
     #[test]
