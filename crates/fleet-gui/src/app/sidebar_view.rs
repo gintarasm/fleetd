@@ -8,15 +8,17 @@
 //! by git repository (ADR 0085). A row's second line shows its git
 //! checkout and branch when the node reports one.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use fleet_client::names::name_of;
 use fleet_proto::{AgentState, PendingSpawn};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Action, Context, Div, Entity, ExternalPaths, FocusHandle, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    div, px,
+    MouseButton, MouseDownEvent, ParentElement, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, canvas, div, px,
 };
 
 use super::agent_mark::{MARK_SLOT, agent_mark};
@@ -141,6 +143,10 @@ pub struct SidebarData<'a> {
     pub status_filter: StatusFilter,
     /// The tabs' focus: a key typed while it has it goes to the filter.
     pub focus: FocusHandle,
+    /// The keyboard row's ring, while the tabs have the focus (ADR 0172).
+    pub ring: Option<SidebarRing>,
+    /// The tabs' scroll, which follows the ring.
+    pub scroll: CursorScroll,
     /// The rows picked with ⌘-click and ⇧-click (ADR 0083).
     pub selected: &'a [u64],
     /// Agents' spawns waiting for the user's approval (ADR 0079).
@@ -149,6 +155,71 @@ pub struct SidebarData<'a> {
     pub fresh: &'a HashMap<u64, f32>,
     /// Each agent's role chip text (ADR 0135).
     pub role_chips: &'a HashMap<u64, SharedString>,
+}
+
+/// What has the sidebar's keyboard focus ring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidebarRing {
+    Row(u64),
+    /// The header of a collapsed group hiding the keyboard row.
+    Group(String),
+}
+
+/// The tabs' scroll, and whether it has yet to follow a keyboard move.
+/// Only a move scrolls, so scrolling by hand is left alone.
+#[derive(Clone, Default)]
+pub struct CursorScroll {
+    handle: ScrollHandle,
+    wanted: Rc<Cell<bool>>,
+}
+
+impl CursorScroll {
+    /// The next frame brings the ringed element into view.
+    pub fn request(&self) {
+        self.wanted.set(true);
+    }
+}
+
+/// The ring drawn over the keyboard row or header: a border, so nothing
+/// moves. A wanted scroll to it happens once its bounds are known.
+fn ring(selector: String, scroll: CursorScroll, theme: &Theme) -> Div {
+    div()
+        .debug_selector(move || selector.clone())
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(radius::MD))
+                .border_2()
+                .border_color(theme.accent.opacity(0.7)),
+        )
+        // The element's own bounds, for the scroll.
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    if !scroll.wanted.replace(false) {
+                        return;
+                    }
+                    let view = scroll.handle.bounds();
+                    let by = if bounds.top() < view.top() {
+                        view.top() - bounds.top()
+                    } else if bounds.bottom() > view.bottom() {
+                        view.bottom() - bounds.bottom()
+                    } else {
+                        return;
+                    };
+                    let mut offset = scroll.handle.offset();
+                    offset.y += by;
+                    scroll.handle.set_offset(offset);
+                    // This frame is already laid out: draw one more.
+                    window.defer(cx, |window, _| window.refresh());
+                },
+                |_, _, _, _| {},
+            )
+            .size_full(),
+        )
 }
 
 /// A tab's title: the agent's name (ADR 0052), else its OSC title if a
@@ -210,6 +281,7 @@ pub fn render_sidebar(
                 .id("tabs")
                 .debug_selector(|| "sidebar".to_owned())
                 .track_focus(&data.focus)
+                .track_scroll(&data.scroll.handle)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.focus_sidebar(window, cx)),
@@ -392,6 +464,7 @@ fn render_filter(
         .child(
             div()
                 .debug_selector(|| "sidebar-filter".to_owned())
+                .capture_key_down(cx.listener(Workspace::filter_capture_key_down))
                 .on_key_down(cx.listener(Workspace::filter_key_down))
                 .child(data.filter_field.clone()),
         )
@@ -433,9 +506,15 @@ fn render_group(
                     .child(SharedString::from(group.count.to_string())),
             )
     });
+    let ringed =
+        matches!(&data.ring, Some(SidebarRing::Group(t)) if *t == group.title).then(|| {
+            let selector = format!("group-{}-focus", group.title);
+            ring(selector, data.scroll.clone(), theme)
+        });
     let header = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -455,6 +534,7 @@ fn render_group(
         )
         .child(div().flex_1().min_w_0().child(tail_text(group.title)))
         .children(count)
+        .children(ringed)
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&title, cx)))
         // Group by folder or repository (ADR 0085).
         .on_mouse_down(
@@ -783,6 +863,10 @@ fn render_tab(
         .child(line2)
         .children(line3)
         .children(question)
+        .children(
+            (data.ring == Some(SidebarRing::Row(id)))
+                .then(|| ring(format!("tab-{id}-focus"), data.scroll.clone(), theme)),
+        )
         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
             // A drag that ends on its own row is not a click.
             if this.pane_drag.is_click() {

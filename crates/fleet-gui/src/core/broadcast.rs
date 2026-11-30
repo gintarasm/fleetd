@@ -259,12 +259,16 @@ pub enum RowClick {
 }
 
 /// The sidebar rows picked with ⌘-click (one at a time) and ⇧-click (a
-/// run from the last row clicked), as Finder's list does.
+/// run from the last row clicked), as Finder's list does; and with ⇧↑
+/// and ⇧↓ (ADR 0172).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RowSelection {
     ids: Vec<u64>,
-    /// Where a ⇧-click's run starts: the last row clicked.
+    /// Where a ⇧-click's run starts: the last row clicked. The arrow
+    /// keys move it: the sidebar's keyboard row.
     anchor: Option<u64>,
+    /// Where the run ⇧↑ and ⇧↓ are extending started.
+    pivot: Option<u64>,
 }
 
 impl RowSelection {
@@ -281,7 +285,8 @@ impl RowSelection {
         self.ids.is_empty()
     }
 
-    /// The last row clicked (with or without ⌘ or ⇧), if still listed.
+    /// The last row clicked (with or without ⌘ or ⇧) or moved to with
+    /// the arrows, if still listed.
     pub fn anchor(&self) -> Option<u64> {
         self.anchor
     }
@@ -297,6 +302,7 @@ impl RowSelection {
         order: &[u64],
         current: Option<u64>,
     ) -> RowClick {
+        self.pivot = None;
         if shift {
             let from = self.anchor.or(current).filter(|a| order.contains(a));
             let run: Vec<u64> = match (from, order.iter().position(|&o| o == id)) {
@@ -336,9 +342,45 @@ impl RowSelection {
         RowClick::Show
     }
 
+    /// ↑ or ↓: the anchor goes to `id` and the picks are dropped.
+    pub fn move_to(&mut self, id: u64) {
+        self.ids.clear();
+        self.anchor = Some(id);
+        self.pivot = None;
+    }
+
+    /// ⇧↑ or ⇧↓ onto row `id`: the run from where the extending started
+    /// (the anchor, else `current`) now ends at `id`, growing or
+    /// shrinking; rows picked outside it stay. `order` is the rows as
+    /// drawn.
+    pub fn extend_to(&mut self, id: u64, order: &[u64], current: Option<u64>) {
+        let cursor = self.anchor.or(current);
+        let at = |row: u64| order.iter().position(|&o| o == row);
+        let pivot = self
+            .pivot
+            .or(cursor)
+            .filter(|&p| at(p).is_some())
+            .unwrap_or(id);
+        let run = |end: u64| match (at(pivot), at(end)) {
+            (Some(a), Some(b)) => &order[a.min(b)..=a.max(b)],
+            _ => &order[0..0],
+        };
+        if let Some(old) = self.pivot.and(cursor).map(run) {
+            self.ids.retain(|r| !old.contains(r));
+        }
+        for &r in run(id) {
+            if !self.ids.contains(&r) {
+                self.ids.push(r);
+            }
+        }
+        self.anchor = Some(id);
+        self.pivot = Some(pivot);
+    }
+
     /// Clears the selection (Esc, or a plain click).
     pub fn clear(&mut self) {
         self.ids.clear();
+        self.pivot = None;
     }
 
     /// Drops rows that are gone (`keep` says which stay).
@@ -346,6 +388,9 @@ impl RowSelection {
         self.ids.retain(|&id| keep(id));
         if self.anchor.is_some_and(|a| !keep(a)) {
             self.anchor = None;
+        }
+        if self.pivot.is_some_and(|p| !keep(p)) {
+            self.pivot = None;
         }
     }
 
@@ -561,5 +606,43 @@ mod tests {
         let mut one = RowSelection::default();
         one.click(12, true, false, &order, None);
         assert_eq!(one.targets_from(12), [12]);
+    }
+
+    #[test]
+    fn a_keyboard_move_drops_the_picks_and_moves_the_anchor() {
+        let mut s = RowSelection::default();
+        s.click(2, true, false, &[1, 2, 3], None);
+        s.move_to(3);
+        assert!(s.is_empty());
+        assert_eq!(s.anchor(), Some(3));
+    }
+
+    #[test]
+    fn extending_grows_and_shrinks_a_run_from_where_it_started() {
+        let order = [1, 2, 3, 4];
+        let mut s = RowSelection::default();
+        s.move_to(2);
+        s.extend_to(3, &order, None);
+        s.extend_to(4, &order, None);
+        assert_eq!(s.ids(), [2, 3, 4]);
+        assert_eq!(s.anchor(), Some(4));
+        s.extend_to(3, &order, None);
+        assert_eq!(s.ids(), [2, 3]);
+        s.extend_to(2, &order, None);
+        s.extend_to(1, &order, None);
+        assert_eq!(s.ids(), [1, 2]);
+    }
+
+    #[test]
+    fn extending_keeps_other_picks_and_starts_at_the_shown_row_without_an_anchor() {
+        let order = [1, 2, 3, 4];
+        let mut s = RowSelection::default();
+        s.extend_to(3, &order, Some(2));
+        assert_eq!(s.ids(), [2, 3]);
+        let mut s = RowSelection::default();
+        s.click(1, true, false, &order, None);
+        s.click(3, true, false, &order, None);
+        s.extend_to(4, &order, None);
+        assert_eq!(s.ids(), [1, 3, 4]);
     }
 }
