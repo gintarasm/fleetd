@@ -3,17 +3,17 @@
 //! sends is `core::projects::ProjectForm`; this only draws it.
 
 use gpui::{
-    AppContext, Context, Div, Entity, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::controls::{ButtonKind, button, error_text, tab_stop};
-use super::settings_window::{SettingsWindow, dim_line, section_body, settings_window};
+use super::controls::{ButtonKind, button, error_text, setting_group, setting_row, tab_stop};
+use super::settings_window::{SettingsWindow, dim_line, settings_window};
 use super::text_field::TextField;
 use super::theme::{Theme, Typography};
 use crate::core::projects::{ProjectForm, delete_call};
 use crate::core::sidebar::tilde;
-use crate::core::style::{radius, space, text};
+use crate::core::style::{space, text};
 
 /// The open form's fields.
 pub(crate) struct FormFields {
@@ -62,7 +62,9 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.section = crate::core::settings::Section::Projects;
+        if self.section != crate::core::settings::Section::Projects {
+            self.show_section(crate::core::settings::Section::Projects, cx);
+        }
         let name = cx.new(|cx| TextField::new(form.name, "rent-web", cx).tab_stop());
         let folders = cx.new(|cx| {
             TextField::new(
@@ -170,30 +172,23 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Settings › Projects.
-    pub(crate) fn projects_section(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    /// Settings › Projects: the projects in a group, then the open form
+    /// in another, with the shared rows (ADR 0163).
+    pub(crate) fn projects_section(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let app = self.app.read(cx);
         let home = app.home.clone();
-        let mut list = div()
-            .id("projects")
-            .debug_selector(|| "settings-projects".to_owned())
-            .flex()
-            .flex_col()
-            .gap(px(space::XS))
-            .p(px(space::XS))
-            .rounded(px(radius::MD))
-            .border_1()
-            .border_color(theme.separator)
-            .bg(theme.field)
-            .max_h(px(220.))
-            .overflow_y_scroll();
+        let mut list = setting_group("projects", theme).title("Projects");
         if !app.has_projects() {
-            list = list.child(dim_line(
+            list = list.row(dim_line(
                 "This fleetd has no projects workflow (update fleetd)",
                 theme,
             ));
         } else if let Some(e) = app.projects_error() {
-            list = list.child(
+            list = list.row(
                 error_text(
                     SharedString::from(format!("Cannot list projects: {e}")),
                     theme,
@@ -201,9 +196,9 @@ impl SettingsWindow {
                 .debug_selector(|| "projects-list-error".to_owned()),
             );
         } else if !app.projects_listed() {
-            list = list.child(dim_line("Listing…", theme));
+            list = list.row(dim_line("Listing…", theme));
         } else if app.projects().is_empty() {
-            list = list.child(dim_line("No projects yet", theme));
+            list = list.row(dim_line("No projects yet", theme));
         }
         for (i, p) in app.projects().iter().enumerate() {
             let folders: Vec<String> = p.folders.iter().map(|f| tilde(f, &home)).collect();
@@ -219,7 +214,7 @@ impl SettingsWindow {
             } else {
                 "Delete".to_owned()
             };
-            list = list.child(
+            list = list.row(
                 div()
                     .id(("project-row", i))
                     .debug_selector(move || format!("project-row-{i}"))
@@ -227,8 +222,6 @@ impl SettingsWindow {
                     .flex_row()
                     .items_center()
                     .gap(px(space::SM))
-                    .px(px(space::SM))
-                    .py(px(space::XXS))
                     .child(
                         div()
                             .flex_1()
@@ -284,76 +277,79 @@ impl SettingsWindow {
                     ),
             );
         }
-        let mut body = section_body().child(list);
+        let mut body: Vec<AnyElement> = Vec::new();
         match &self.projects.form {
             Some(f) => {
+                body.push(list.into_any_element());
                 let title = match &f.editing {
                     Some(n) => format!("Edit {n}"),
                     None => "New project".to_owned(),
                 };
-                let field_row = |label: &'static str, field: &Entity<TextField>| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(space::MD))
-                        .child(div().w(px(120.)).flex_none().child(label))
-                        .child(div().flex_1().child(field.clone()))
-                };
-                body = body.child(
+                let field = |field: &Entity<TextField>| div().w_full().child(field.clone());
+                body.push(
                     div()
                         .debug_selector(|| "project-form".to_owned())
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::SM))
                         .child(
-                            div()
-                                .type_style(text::SUBHEADLINE)
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(SharedString::from(title)),
-                        )
-                        .child(field_row("Name", &f.name))
-                        .child(field_row("Folders", &f.folders))
-                        .child(field_row("New agents in", &f.default_folder))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(space::SM))
-                                .child(
-                                    tab_stop(
-                                        button(
-                                            "project-save",
-                                            "Save",
-                                            theme,
-                                            ButtonKind::Primary,
-                                            !self.projects.busy,
+                            setting_group("project-form", theme)
+                                .title(title)
+                                .row(setting_row("project-name", "Name", field(&f.name), theme))
+                                .row(setting_row(
+                                    "project-folders",
+                                    "Folders",
+                                    field(&f.folders),
+                                    theme,
+                                ))
+                                .row(setting_row(
+                                    "project-default-folder",
+                                    "New agents in",
+                                    field(&f.default_folder),
+                                    theme,
+                                ))
+                                .below(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(space::SM))
+                                        .child(
+                                            tab_stop(
+                                                button(
+                                                    "project-save",
+                                                    "Save",
+                                                    theme,
+                                                    ButtonKind::Primary,
+                                                    !self.projects.busy,
+                                                ),
+                                                theme,
+                                            )
+                                            .debug_selector(|| "project-save".to_owned())
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.save_project(cx)),
+                                            ),
+                                        )
+                                        .child(
+                                            tab_stop(
+                                                button(
+                                                    "project-cancel",
+                                                    "Cancel",
+                                                    theme,
+                                                    ButtonKind::Secondary,
+                                                    true,
+                                                ),
+                                                theme,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.cancel_project(cx)
+                                                }),
+                                            ),
                                         ),
-                                        theme,
-                                    )
-                                    .debug_selector(|| "project-save".to_owned())
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_project(cx))),
-                                )
-                                .child(
-                                    tab_stop(
-                                        button(
-                                            "project-cancel",
-                                            "Cancel",
-                                            theme,
-                                            ButtonKind::Secondary,
-                                            true,
-                                        ),
-                                        theme,
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.cancel_project(cx)),
-                                    ),
                                 ),
-                        ),
+                        )
+                        .into_any_element(),
                 );
             }
             None => {
-                body = body.child(
+                list = list.below(
                     div().flex().flex_row().child(
                         tab_stop(
                             button(
@@ -369,23 +365,27 @@ impl SettingsWindow {
                         .on_click(cx.listener(|this, _, window, cx| this.new_project(window, cx))),
                     ),
                 );
+                body.push(list.into_any_element());
             }
         }
         if let Some(e) = &self.projects.error {
-            body = body.child(
+            body.push(
                 error_text(SharedString::from(e.clone()), theme)
-                    .debug_selector(|| "project-error".to_owned()),
+                    .debug_selector(|| "project-error".to_owned())
+                    .into_any_element(),
             );
         }
-        body.child(
+        body.push(
             div()
                 .type_style(text::SUBHEADLINE)
                 .text_color(theme.tertiary)
                 .child(
                     "Folders are the daemon's: ~ is its home. An agent belongs by its project \
                      label, else by its folder.",
-                ),
-        )
+                )
+                .into_any_element(),
+        );
+        body
     }
 }
 

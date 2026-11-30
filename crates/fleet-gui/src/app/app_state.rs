@@ -50,7 +50,8 @@ use crate::core::state::{
     GuiState, MAX_RECENT_COMMANDS, MAX_RECENT_DIRS, MAX_RECENT_TARGETS, push_recent,
 };
 use crate::core::status::{
-    AgentStatus, Alerts, DotFill, alert_text, dot_fill, live_report, statuses,
+    AgentStatus, Alerts, DotFill, NotifyAuth, alert_text, dot_fill, live_report,
+    notify_auth_notice, statuses, withdrawals,
 };
 use crate::core::style::chrome;
 use crate::core::tabs::Tabs;
@@ -584,6 +585,11 @@ pub struct AppState {
     /// Children spawned while the GUI watched, highlighted briefly.
     pub(super) new_children: NewChildren,
     alerts: Alerts,
+    /// What macOS last answered when asked to let fleetd notify, while
+    /// notifications are on (#243); `None` until it answers.
+    notify_auth: Option<NotifyAuth>,
+    /// How that is asked ([`super::attention::authorize`]; a fake in tests).
+    authorizer: super::attention::Authorizer,
     /// Since when each agent has had its status: what "next agent that
     /// needs you" orders by (ADR 0100).
     since: Since,
@@ -726,6 +732,8 @@ impl AppState {
             pending_spawns: Vec::new(),
             new_children: NewChildren::default(),
             alerts: Alerts::default(),
+            notify_auth: None,
+            authorizer: std::rc::Rc::new(super::attention::authorize),
             since: Since::default(),
             window_active: false,
             error: state_error,
@@ -776,6 +784,9 @@ impl AppState {
             s.open(pane, agent, cx);
         }
         s.refresh_chrome(cx);
+        if s.config.notifications {
+            s.ask_to_notify(cx);
+        }
         s
     }
 
@@ -820,6 +831,8 @@ impl AppState {
         old.shutdown();
         self.live = true;
         self.session_epoch += 1;
+        // The old target's notifications are not about the new one (#242).
+        super::attention::withdraw_all(cx);
         self.target = target;
         self.session.set_palette(self.theme.palette);
         self._events = follow(ui, cx);
@@ -1074,6 +1087,42 @@ impl AppState {
         self.gui_state.sidebar_group_by = by;
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// The Settings section shown last (ADR 0163); the first one before
+    /// Settings was ever opened.
+    pub fn settings_section(&self) -> crate::core::settings::Section {
+        self.gui_state.settings_section.unwrap_or_default()
+    }
+
+    /// Remembers `section` as the Settings section shown last. Nothing
+    /// is drawn from it, so no view is notified.
+    pub fn set_settings_section(
+        &mut self,
+        section: crate::core::settings::Section,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gui_state.settings_section != Some(section) {
+            self.gui_state.settings_section = Some(section);
+            self.schedule_save(cx);
+        }
+    }
+
+    /// The Settings window's last frame (ADR 0163), if it was ever open.
+    pub fn settings_frame(&self) -> Option<&crate::core::state::SavedFrame> {
+        self.gui_state.settings_frame.as_ref()
+    }
+
+    /// Remembers the Settings window's frame.
+    pub fn set_settings_frame(
+        &mut self,
+        frame: crate::core::state::SavedFrame,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gui_state.settings_frame.as_ref() != Some(&frame) {
+            self.gui_state.settings_frame = Some(frame);
+            self.schedule_save(cx);
+        }
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -1466,6 +1515,8 @@ impl AppState {
         let alerts = self.alerts.update(&now);
         self.since.update(&now, unix_ms());
         if now != self.statuses {
+            let gone = withdrawals(&self.statuses, &now);
+            super::attention::withdraw(&self.target.to_string(), &gone, cx);
             self.refresh_diffs_on(&now, cx);
             self.statuses = now;
             self.refresh_badges();
@@ -1499,7 +1550,7 @@ impl AppState {
                     r.message.clone()
                 };
             }
-            super::attention::post(self.session_epoch, id, &title, &body, cx);
+            super::attention::post(&self.target.to_string(), id, &title, &body, cx);
         }
     }
 
@@ -1521,14 +1572,17 @@ impl AppState {
         self.see_focused(cx);
     }
 
-    /// A bell in the focused pane is seen once the window is active.
+    /// A bell in the focused pane is seen once the window is active, and
+    /// the agent's notification is withdrawn (#242).
     fn see_focused(&mut self, cx: &mut Context<Self>) {
         if !self.window_active {
             return;
         }
-        if let Some(id) = self.tabs.agent(self.tabs.focused())
-            && self.bells.remove(&id)
-        {
+        let Some(id) = self.tabs.agent(self.tabs.focused()) else {
+            return;
+        };
+        super::attention::withdraw(&self.target.to_string(), &[id], cx);
+        if self.bells.remove(&id) {
             self.refresh_status(cx);
         }
     }
@@ -1540,10 +1594,53 @@ impl AppState {
         if let Err(e) = crate::core::config::save_notifications(&self.state_dir, on) {
             self.error = Some(format!("cannot save notifications setting: {e}"));
         }
-        if on {
-            super::attention::request_permission(cx);
-        }
+        self.notifications_turned(on, cx);
         cx.notify();
+    }
+
+    /// Notifications were turned on (ask macOS) or off (forget its answer).
+    fn notifications_turned(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.notify_auth = None;
+        if on {
+            self.ask_to_notify(cx);
+        }
+    }
+
+    /// Asks macOS whether fleetd may notify; a refusal, or a run outside
+    /// the app bundle, is shown as a notice and next to the Settings
+    /// toggle (#243, ADR 0159).
+    fn ask_to_notify(&mut self, cx: &mut Context<Self>) {
+        let answer = (self.authorizer)(cx);
+        cx.spawn(async move |this, cx| {
+            if let Ok(auth) = answer.recv().await {
+                let _ = this.update(cx, |s, cx| s.notify_answered(auth, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn notify_answered(&mut self, auth: NotifyAuth, cx: &mut Context<Self>) {
+        // Turned off again before macOS answered.
+        if !self.config.notifications {
+            return;
+        }
+        self.notify_auth = Some(auth);
+        match notify_auth_notice(auth) {
+            Some(text) => self.show_notice(text.to_owned(), cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// Why notifications that are on cannot be shown, if macOS said so
+    /// (for the Settings toggle).
+    pub fn notifications_notice(&self) -> Option<&'static str> {
+        self.notify_auth.and_then(notify_auth_notice)
+    }
+
+    /// Replaces how macOS is asked to let fleetd notify (tests).
+    #[cfg(test)]
+    pub fn set_authorizer(&mut self, authorizer: super::attention::Authorizer) {
+        self.authorizer = authorizer;
     }
 
     /// Tells each pane its number, agent and connection facts.
@@ -2601,7 +2698,12 @@ impl AppState {
     }
 
     fn set_config(&mut self, config: GuiConfig, cx: &mut Context<Self>) {
+        let turned =
+            (config.notifications != self.config.notifications).then_some(config.notifications);
         self.config = config;
+        if let Some(on) = turned {
+            self.notifications_turned(on, cx);
+        }
         self.apply_pane_config(cx);
         // Focus mode dims the panes without focus.
         self.refresh_chrome(cx);
