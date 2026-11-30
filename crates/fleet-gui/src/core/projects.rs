@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fleet_client::projects::{
-    LS_ACTION, PROJECT_LABEL, Project, parse_projects, project_of_agent, stamp_for,
+    LS_ACTION, Listing, PROJECT_LABEL, Project, parse_listing, project_of_agent, stamp_for,
 };
 use fleet_client::tree::{PARENT_LABEL, parent_of};
 use fleet_proto::action_result::Outcome;
@@ -370,10 +370,11 @@ pub fn ls_call() -> RunAction {
     }
 }
 
-/// `projects.ls`'s answer as projects.
-pub fn ls_outcome(result: Result<ActionResult, String>) -> Result<Vec<Project>, String> {
+/// `projects.ls`'s answer: the projects, and whether the daemon stamps
+/// `project` at spawn itself (ADR 0144).
+pub fn ls_outcome(result: Result<ActionResult, String>) -> Result<Listing, String> {
     match result?.outcome {
-        Some(Outcome::Data(d)) => parse_projects(&d.json),
+        Some(Outcome::Data(d)) => parse_listing(&d.json),
         Some(Outcome::Refused(r)) => Err(r.reason),
         _ => Err(format!("{LS_ACTION} answered no data")),
     }
@@ -964,8 +965,11 @@ mod tests {
         let data = |json: &str| ActionResult {
             outcome: Some(Outcome::Data(ActionData { json: json.into() })),
         };
-        let ps = ls_outcome(Ok(data(r#"{"projects":[{"name":"a","folders":["/a"]}]}"#))).unwrap();
-        assert_eq!(ps[0].name, "a");
+        let old = ls_outcome(Ok(data(r#"{"projects":[{"name":"a","folders":["/a"]}]}"#))).unwrap();
+        assert_eq!(old.projects[0].name, "a");
+        assert!(!old.stamps_at_spawn);
+        let new = ls_outcome(Ok(data(r#"{"projects":[],"stamps_at_spawn":true}"#))).unwrap();
+        assert!(new.stamps_at_spawn);
         assert!(ls_outcome(Ok(data("nope"))).is_err());
         assert_eq!(ls_outcome(Err("down".into())).unwrap_err(), "down");
         let done = ActionResult {

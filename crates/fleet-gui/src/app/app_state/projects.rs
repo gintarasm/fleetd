@@ -205,9 +205,10 @@ impl AppState {
                     return;
                 }
                 match projects::ls_outcome(listed) {
-                    Ok(ps) => {
+                    Ok(listing) => {
                         s.projects_error = None;
-                        s.set_projects(ps, cx);
+                        s.daemon_stamps = listing.stamps_at_spawn;
+                        s.set_projects(listing.projects, cx);
                     }
                     Err(e) => {
                         eprintln!("fleet-gui: cannot list projects: {e}");
@@ -300,7 +301,8 @@ impl AppState {
         true
     }
 
-    /// The user's spawn `agent` landed: it gets `project=` once listed.
+    /// The user's spawn `agent` landed: it gets `project=` once listed,
+    /// unless the daemon stamped it at spawn (ADR 0144).
     pub fn stamp_later(&mut self, agent: u64) {
         self.to_stamp.insert(agent, Instant::now());
         self.stamp_spawns();
@@ -312,8 +314,16 @@ impl AppState {
     /// no parent (ADR 0140). One whose folder is in no project waits for
     /// its git facts (a worktree's main checkout) for up to
     /// [`STAMP_WAIT`]; then it is left to membership by folder.
+    ///
+    /// This is the fallback for an older daemon: one whose `projects.ls`
+    /// says `stamps_at_spawn` stamps the user's spawns itself, and then
+    /// the GUI stamps nothing (ADR 0144), as `fleet` does.
     pub(super) fn stamp_spawns(&mut self) {
         if self.to_stamp.is_empty() || !self.projects_listed {
+            return;
+        }
+        if self.daemon_stamps {
+            self.to_stamp.clear();
             return;
         }
         let local = self.target == Target::Local;
