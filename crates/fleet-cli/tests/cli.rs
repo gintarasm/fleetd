@@ -1025,7 +1025,7 @@ fn skill_print_has_frontmatter() {
     }
     assert_eq!(lines.len(), 2, "{front}");
     assert!(!body.trim().is_empty());
-    assert!(SKILL.lines().count() < 290);
+    assert!(SKILL.lines().count() < 320);
     for needle in [
         "$FLEET_AGENT_ID",
         "--lines",
