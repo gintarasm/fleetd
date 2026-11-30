@@ -647,6 +647,12 @@ impl SettingsWindow {
             theme,
             cx,
         );
+        // Why notifications that are on cannot be shown (#243).
+        let notifications_hint = self
+            .app
+            .read(cx)
+            .notifications_notice()
+            .unwrap_or("When an agent needs you or finishes");
         let system_hint = if native::reduce_motion() {
             "System: Reduce Motion is on in System Settings"
         } else {
@@ -670,7 +676,7 @@ impl SettingsWindow {
             ))
             .child(setting_row(
                 "Notifications",
-                Some("When an agent needs you or finishes"),
+                Some(notifications_hint),
                 switch("notifications", c.notifications, theme).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.change(Change::Notifications(!c.notifications), cx);
