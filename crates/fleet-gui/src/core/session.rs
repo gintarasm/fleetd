@@ -44,6 +44,9 @@ const SEARCH_CLIENT_NAME: &str = "gui-search";
 const ACTION_CLIENT_NAME: &str = "gui-action";
 /// The client name of a roles request's connection (ADR 0135).
 const ROLES_CLIENT_NAME: &str = "gui-roles";
+/// The client name of a Rename, Edit Labels or Answer sheet's request,
+/// which waits for fleetd's reply (#235).
+const EDIT_CLIENT_NAME: &str = "gui-edit";
 
 /// What an old daemon answers a request it does not know with.
 const UNKNOWN_REQUEST: &str = "empty request";
@@ -706,6 +709,62 @@ impl Session {
             question,
             text,
         });
+    }
+
+    /// A job that sets, then removes, an agent's labels (Rename, Edit
+    /// Labels) over a connection of its own and waits for fleetd's reply,
+    /// so a sheet can show a refusal (#235); the sidebar lists again once
+    /// it is done. It blocks: run it off the UI thread.
+    pub fn set_labels_job(
+        &self,
+        agent_id: u64,
+        set: HashMap<String, String>,
+        remove: Vec<String>,
+    ) -> impl FnOnce() -> Result<(), String> + Send + use<> {
+        let req = request::Kind::SetLabels(SetLabels {
+            agent_id,
+            set,
+            remove,
+        });
+        self.edit_job(req)
+    }
+
+    /// A job that answers `agent_id`'s open question `question` (ADR
+    /// 0078) and waits for fleetd's reply: a refusal (the question closed
+    /// first) comes back as the error (#235). It blocks.
+    pub fn answer_job(
+        &self,
+        agent_id: u64,
+        question: u64,
+        text: String,
+    ) -> impl FnOnce() -> Result<(), String> + Send + use<> {
+        let req = request::Kind::Answer(fleet_proto::AnswerQuestion {
+            agent_id,
+            text,
+            question_id: Some(question),
+        });
+        self.edit_job(req)
+    }
+
+    /// Sends `req` over an [`EDIT_CLIENT_NAME`] connection; an `Ack` is
+    /// done, and the control connection lists again.
+    fn edit_job(&self, req: request::Kind) -> impl FnOnce() -> Result<(), String> + Send + use<> {
+        let ctx = Arc::clone(&self.inner.ctx);
+        let control = lock(&self.inner.control).clone();
+        move || {
+            let mut c = connect(&ctx.target, &ctx.state_dir, EDIT_CLIENT_NAME)
+                .map_err(|e| e.to_string())?;
+            let reply = c.conn.call(req);
+            drop(c);
+            match reply {
+                Ok(fleet_proto::response::Kind::Ack(_)) => {
+                    let _ = control.send(ControlCmd::List);
+                    Ok(())
+                }
+                Ok(_) => Err("unexpected reply from fleetd".into()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
     }
 
     /// Types `data` into an agent on the control connection, as `fleet

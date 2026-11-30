@@ -1,13 +1,15 @@
 //! The Answer sheet (ADR 0078): an agent's open question with its choices
 //! as buttons and a free-text box. A choice sends at once; in the box
 //! Return adds a line (ADR 0152); ⌘Return or Send sends the text; Escape
-//! cancels.
+//! cancels. A send waits for fleetd's reply: a refusal shows in the
+//! sheet, and a question that closes meanwhile leaves the sheet open with
+//! the typed answer to copy (#235).
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, px,
+    App, AppContext, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 
 use super::controls::{
@@ -38,7 +40,15 @@ pub struct AnswerSheet {
     pub(crate) question: OpenQuestion,
     pub(crate) reply: Entity<TextField>,
     pub(crate) error: Option<String>,
+    /// Sent, waiting for fleetd's reply: Send and the choices are off.
+    pub(crate) saving: bool,
+    /// The question closed (answered elsewhere, or its agent went): no
+    /// send, only Copy.
+    pub(crate) closed: bool,
 }
+
+/// What an Answer sheet shows once its question closed.
+pub const QUESTION_CLOSED: &str = "Question closed; answer not sent.";
 
 impl EventEmitter<AnswerEvent> for AnswerSheet {}
 
@@ -57,6 +67,8 @@ impl AnswerSheet {
                 TextField::multiline(String::new(), "Your answer", REPLY_ROWS, cx).tab_stop()
             }),
             error: None,
+            saving: false,
+            closed: false,
         }
     }
 
@@ -65,14 +77,23 @@ impl AnswerSheet {
     }
 
     fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.saving || self.closed {
+            return;
+        }
+        self.error = None;
+        self.saving = true;
         cx.emit(AnswerEvent::Send {
             agent_id: self.agent_id,
             question: self.question.id,
             text,
         });
+        cx.notify();
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.closed {
+            return;
+        }
         match check_answer(self.reply.read(cx).text()) {
             Ok(text) => self.send_text(text, cx),
             Err(e) => {
@@ -80,6 +101,32 @@ impl AnswerSheet {
                 cx.notify();
             }
         }
+    }
+
+    /// fleetd refused the answer: the error shows, the text stays.
+    pub fn failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.saving = false;
+        if !self.closed {
+            self.error = Some(error);
+        }
+        cx.notify();
+    }
+
+    /// The question closed before an answer went: the sheet stays, with
+    /// the typed text to copy.
+    pub fn question_closed(&mut self, cx: &mut Context<Self>) {
+        if !self.closed {
+            self.closed = true;
+            self.saving = false;
+            self.error = Some(QUESTION_CLOSED.to_owned());
+            cx.notify();
+        }
+    }
+
+    /// Copies the typed answer (after its question closed).
+    pub fn copy(&mut self, cx: &mut Context<Self>) {
+        let text = self.reply.read(cx).text().to_owned();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -108,6 +155,7 @@ impl AnswerSheet {
 impl Render for AnswerSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
+        let can_send = !self.saving && !self.closed;
         let choices: Vec<_> = self
             .question
             .choices
@@ -121,7 +169,7 @@ impl Render for AnswerSheet {
                         SharedString::from(c.clone()),
                         &theme,
                         ButtonKind::Secondary,
-                        true,
+                        can_send,
                     ),
                     &theme,
                 )
@@ -186,14 +234,29 @@ impl Render for AnswerSheet {
                     .pt(px(space::XS))
                     .child(
                         tab_stop(
-                            button("cancel", "Cancel", &theme, ButtonKind::Secondary, true),
+                            button(
+                                "cancel",
+                                if self.closed { "Close" } else { "Cancel" },
+                                &theme,
+                                ButtonKind::Secondary,
+                                true,
+                            ),
                             &theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     )
+                    .when(self.closed, |d| {
+                        d.child(
+                            tab_stop(
+                                button("copy-answer", "Copy", &theme, ButtonKind::Secondary, true),
+                                &theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                        )
+                    })
                     .child(
                         tab_stop(
-                            button("send-answer", "Send", &theme, ButtonKind::Primary, true),
+                            button("send-answer", "Send", &theme, ButtonKind::Primary, can_send),
                             &theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
