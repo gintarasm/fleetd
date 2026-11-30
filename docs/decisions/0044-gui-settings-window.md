@@ -2,6 +2,8 @@
 
 **Status:** accepted · 2026-11-16 (M2d, issue #28)
 
+**Amended by:** [0163](0163-gui-settings-layout.md) (sidebar, sections, resizable window).
+
 **Amends:** [0028](0028-gui-client.md) (the GUI now writes `[gui]` keys besides `connection`; new keys below). Builds on [0029](0029-gui-core-toolkit-free.md) and [0031](0031-native-look.md).
 
 ## Context
@@ -30,7 +32,7 @@ New `[gui]` keys:
 | `window_opacity` | number, 0.76–1.0 | `0.84` |
 | `reduce_motion` | `"system"`, `"on"` or `"off"` | `"system"` |
 | `confirm_kill` | bool (Kill asks first) | `true` |
-| `notifications` | bool | `true` |
+| `notifications` | bool | `false` (corrected by [0163](0163-gui-settings-layout.md)) |
 | `default_dir` | string (New agent's folder; empty: the most recent) | `""` |
 
 ## Consequences
