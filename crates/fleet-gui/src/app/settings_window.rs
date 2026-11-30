@@ -859,6 +859,11 @@ impl SettingsWindow {
         } else {
             "System: Reduce Motion is off in System Settings"
         };
+        let notifications_hint = self
+            .app
+            .read(cx)
+            .notifications_notice()
+            .unwrap_or("When an agent needs you or finishes");
         let agents = setting_group("general-agents", theme)
             .title("Agents")
             .row(
@@ -881,7 +886,8 @@ impl SettingsWindow {
                     theme,
                     cx,
                 )
-                .hint("When an agent needs you or finishes"),
+                // Why notifications that are on cannot be shown (#243).
+                .hint(notifications_hint),
             )
             .row(
                 self.switch_row(

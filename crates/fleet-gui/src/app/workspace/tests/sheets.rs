@@ -392,3 +392,117 @@ fn many_label_chips_stay_on_one_line(cx: &mut TestAppContext) {
     let exact: &'static str = Box::leak(format!("tab-1-chip-more-{}", 10 - drawn.len()).into());
     assert!(s.cx.debug_bounds(exact).is_some(), "{exact}");
 }
+
+/// A refused rename (#235) keeps the sheet open with fleetd's error and
+/// the typed name; Rename is off while it waits.
+#[gpui::test]
+fn a_refused_rename_keeps_its_sheet(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![named(3, "old-name", &[])]);
+    fake.refuse_next_edit("name \"taken\" is in use");
+    pick_row(&mut s, 3, RowMenuItem::Rename);
+    rename_to(&mut s, "taken");
+    assert!(fake.calls().contains(&Call::Rename(3, "taken".into())));
+    let sheet =
+        s.ws.read_with(s.cx, |w, _| w.rename_sheet().cloned())
+            .expect("still open");
+    sheet.read_with(s.cx, |sh, cx| {
+        assert_eq!(sh.error.as_deref(), Some("name \"taken\" is in use"));
+        assert_eq!(sh.name.read(cx).text(), "taken");
+        assert!(!sh.saving);
+    });
+    // Fixed, it goes and closes.
+    rename_to(&mut s, "fresh");
+    assert!(fake.calls().contains(&Call::Rename(3, "fresh".into())));
+    assert!(s.ws.read_with(s.cx, |w, _| w.rename_sheet().is_none()));
+}
+
+/// A refused label edit (#235) keeps the sheet open with the error and
+/// the rows as typed.
+#[gpui::test]
+fn a_refused_label_edit_keeps_its_sheet(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![named(3, "otter", &[("role", "coder")])]);
+    fake.refuse_next_edit("no agent 3");
+    pick_row(&mut s, 3, RowMenuItem::EditLabels);
+    set_label_row(&mut s, 0, "role=reviewer");
+    s.cx.simulate_keystrokes("enter");
+    assert!(matches!(fake.calls().last(), Some(Call::SetLabels(3, ..))));
+    let sheet = labels_sheet(&mut s);
+    sheet.read_with(s.cx, |sh, _| {
+        assert_eq!(sh.error.as_deref(), Some("no agent 3"));
+        assert!(!sh.saving);
+    });
+    assert_eq!(label_rows(&mut s), ["role=reviewer"]);
+}
+
+/// A refused answer (#235) keeps the sheet open with the error and the
+/// typed answer.
+#[gpui::test]
+fn a_refused_answer_keeps_its_sheet(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![asking(3, 9)]);
+    fake.refuse_next_edit("agent 3 is not running");
+    click(&mut s, "row-reply-3");
+    let sheet =
+        s.ws.read_with(s.cx, |w, _| w.answer_sheet().cloned())
+            .expect("answer sheet open");
+    let field = sheet.read_with(s.cx, |sh, _| sh.reply.clone());
+    field.update(s.cx, |f, cx| f.set_text("rebase first".into(), cx));
+    sheet.update(s.cx, |sh, cx| sh.submit(cx));
+    s.cx.run_until_parked();
+    assert!(
+        fake.calls()
+            .contains(&Call::Answer(3, 9, "rebase first".into()))
+    );
+    let open = s.ws.read_with(s.cx, |w, _| w.answer_sheet().cloned());
+    assert_eq!(open.as_ref(), Some(&sheet));
+    sheet.read_with(s.cx, |sh, cx| {
+        assert_eq!(sh.error.as_deref(), Some("agent 3 is not running"));
+        assert_eq!(sh.reply.read(cx).text(), "rebase first");
+    });
+}
+
+/// The question closing under an open Answer sheet (#235) keeps it open
+/// with the typed answer: it says the answer was not sent, Send is off,
+/// and Copy puts the answer on the clipboard.
+#[gpui::test]
+fn the_answer_sheet_survives_its_question_closing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![asking(3, 9)]);
+    click(&mut s, "row-reply-3");
+    let sheet =
+        s.ws.read_with(s.cx, |w, _| w.answer_sheet().cloned())
+            .expect("answer sheet open");
+    let field = sheet.read_with(s.cx, |sh, _| sh.reply.clone());
+    field.update(s.cx, |f, cx| f.set_text("half written".into(), cx));
+    // Answered elsewhere: the question goes.
+    agents(&mut s, &fake, vec![row(3, "/w", 3)]);
+    let open = s.ws.read_with(s.cx, |w, _| w.answer_sheet().cloned());
+    assert_eq!(open.as_ref(), Some(&sheet));
+    sheet.read_with(s.cx, |sh, cx| {
+        assert!(sh.closed);
+        assert_eq!(
+            sh.error.as_deref(),
+            Some(crate::app::answer_sheet::QUESTION_CLOSED)
+        );
+        assert_eq!(sh.reply.read(cx).text(), "half written");
+    });
+    // Send does nothing now.
+    sheet.update(s.cx, |sh, cx| sh.submit(cx));
+    s.cx.run_until_parked();
+    assert!(!fake.calls().iter().any(|c| matches!(c, Call::Answer(..))));
+    sheet.update(s.cx, |sh, cx| sh.copy(cx));
+    let copied = s.cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some("half written"));
+    s.cx.simulate_keystrokes("escape");
+    assert!(s.ws.read_with(s.cx, |w, _| w.answer_sheet().is_none()));
+}

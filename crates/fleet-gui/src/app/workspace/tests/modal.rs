@@ -87,31 +87,41 @@ fn the_bulk_kill_question_closes_when_one_of_its_agents_goes(cx: &mut TestAppCon
     assert!(kills(&fake).is_empty());
 }
 
-/// Issue #143: the Answer sheet closes when its question closes (the
-/// agent reported on, or asked another), or its agent goes.
+/// Issue #143, then #235: when its question closes (the agent reported
+/// on, or asked another) or its agent goes, the Answer sheet stays open
+/// with the typed answer, says it was not sent, and sends nothing;
+/// Escape closes it.
 #[gpui::test]
-fn the_answer_sheet_closes_with_its_question(cx: &mut TestAppContext) {
+fn the_answer_sheet_survives_its_question(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
     let mut s = setup(cx, &fake, dir.path());
     let open = |s: &mut Setup<'_>| {
         s.ws.update_in(s.cx, |w, window, cx| w.open_answer(3, window, cx));
         s.cx.run_until_parked();
-        s.ws.read_with(s.cx, |w, _| w.answer_sheet().is_some())
+        s.ws.read_with(s.cx, |w, _| w.answer_sheet().cloned())
     };
-    let still_open = |s: &mut Setup<'_>| s.ws.read_with(s.cx, |w, _| w.answer_sheet().is_some());
+    let closed = |s: &mut Setup<'_>| {
+        s.ws.read_with(s.cx, |w, cx| w.answer_sheet().map(|a| a.read(cx).closed))
+    };
     for after in [
         vec![asking(3, 10)],
         vec![row(3, "/w", 3)],
         vec![row(4, "/w", 4)],
     ] {
         agents(&mut s, &fake, vec![asking(3, 9), row(4, "/w", 4)]);
-        assert!(open(&mut s));
+        let sheet = open(&mut s).expect("answer sheet open");
+        let field = sheet.read_with(s.cx, |sh, _| sh.reply.clone());
+        field.update(s.cx, |f, cx| f.set_text("typed".into(), cx));
         // Another agent going changes nothing.
         agents(&mut s, &fake, vec![asking(3, 9)]);
-        assert!(still_open(&mut s));
+        assert_eq!(closed(&mut s), Some(false));
         agents(&mut s, &fake, after);
-        assert!(!still_open(&mut s));
+        assert_eq!(closed(&mut s), Some(true));
+        assert_eq!(field.read_with(s.cx, |f, _| f.text().to_owned()), "typed");
+        sheet.update(s.cx, |sh, cx| sh.submit(cx));
+        s.cx.simulate_keystrokes("escape");
+        assert_eq!(closed(&mut s), None);
         assert!(pane_has_keyboard(&mut s, PaneId(1)));
     }
     assert!(!fake.calls().iter().any(|c| matches!(c, Call::Answer(..))));

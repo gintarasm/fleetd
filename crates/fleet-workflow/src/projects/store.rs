@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ActionError;
-use crate::host::{Host, HostResult};
+use crate::host::{Host, HostResult, Storage};
 
 /// Storage keys of projects: `project/<name>`.
 pub const KEY_PREFIX: &str = "project/";
@@ -79,9 +79,15 @@ fn key(name: &str) -> String {
 /// Every project, sorted by name. A record this build cannot read is
 /// skipped.
 pub async fn all(host: &dyn Host) -> HostResult<Vec<Project>> {
+    all_in(host.storage()).await
+}
+
+/// [`all`], from the workflow's storage itself (its spawn hook has no
+/// host).
+pub async fn all_in(storage: &dyn Storage) -> HostResult<Vec<Project>> {
     let mut out = Vec::new();
-    for k in host.storage().keys(KEY_PREFIX).await? {
-        if let Some(bytes) = host.storage().get(&k).await?
+    for k in storage.keys(KEY_PREFIX).await? {
+        if let Some(bytes) = storage.get(&k).await?
             && let Ok(p) = serde_json::from_slice::<Project>(&bytes)
         {
             out.push(p);

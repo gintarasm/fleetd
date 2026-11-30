@@ -163,7 +163,7 @@ impl GraphView {
         self.viewport
     }
 
-    /// The message line under the pointer: `(sender, recipient)`.
+    /// The message line under the pointer: its pair `(a, b)`, `a < b`.
     pub fn hovered_line(&self) -> Option<(u64, u64)> {
         self.lines.hovered_line()
     }
@@ -780,10 +780,11 @@ impl Render for GraphView {
                 live_edges.push(pts);
             }
         }
-        // Message lines (ADRs 0089, 0106): routed around the cards.
+        // Message lines (ADRs 0089, 0106, 0164): lit tree edges and curves.
         let msg_lines =
             self.lines
                 .prepare(self.layouts, &layout, &app.message_edges, now, &view, vp);
+        let line_badges = msg_lines.badges(&theme);
         let msg_colour = theme.accent;
         let area = self.area.clone();
         let (box_fill, box_border, edge, edge_ended) = (
@@ -984,8 +985,8 @@ impl Render for GraphView {
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     this.hover.cancel();
                     window.focus(&this.focus);
-                    // A click on a message line selects its sender.
-                    if let Some((from, _)) = this.lines.hovered_line() {
+                    // A click on a message line selects its newest sender.
+                    if let Some(from) = this.lines.hovered_sender() {
                         this.select(from, window, cx);
                         return;
                     }
@@ -1028,6 +1029,7 @@ impl Render for GraphView {
             .child(paint)
             .children(titles)
             .children(cards)
+            .children(line_badges)
             .children(placeholder)
             .children(line_tip)
             .child(end);

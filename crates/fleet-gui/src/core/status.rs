@@ -199,17 +199,91 @@ pub fn dot_dimmed(status: AgentStatus, now_ms: i64, reduce_motion: bool) -> bool
     status == AgentStatus::Working && !reduce_motion && now_ms.div_euclid(1000) % 2 == 1
 }
 
-/// The notification identifier for agent `agent_id` of session `epoch`
-/// (`AppState::session_epoch`): a newer notification for the same agent
-/// replaces the older one.
-pub fn alert_id(epoch: u64, agent_id: u64) -> String {
-    format!("fleet-agent-{epoch}-{agent_id}")
+/// A number drawn once per launch, in every notification id: a
+/// notification left from an earlier run (whose agent ids may be another
+/// daemon's) is never taken for one of this run's (#242).
+pub fn run_nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NONCE.get_or_init(|| {
+        // `RandomState` is seeded from the OS's randomness.
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        h.write_u32(std::process::id());
+        h.finish()
+    })
 }
 
-/// The `(epoch, agent_id)` of an [`alert_id`].
-pub fn alert_agent(identifier: &str) -> Option<(u64, u64)> {
-    let (epoch, id) = identifier.strip_prefix("fleet-agent-")?.split_once('-')?;
-    Some((epoch.parse().ok()?, id.parse().ok()?))
+/// FNV-1a: stable across runs and Rust versions, unlike `DefaultHasher`.
+fn target_hash(target: &str) -> u64 {
+    target.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The notification identifier for agent `agent_id` of `target` (its
+/// `Display`), in the run with `nonce` ([`run_nonce`]): a newer
+/// notification for the same agent replaces the older one.
+pub fn alert_id(nonce: u64, target: &str, agent_id: u64) -> String {
+    format!(
+        "fleet-agent-{nonce:016x}-{:016x}-{agent_id}",
+        target_hash(target)
+    )
+}
+
+/// The agent of an [`alert_id`], if it was made by this run (`nonce`) for
+/// `target`; `None` for another run's, another target's or a foreign id.
+pub fn alert_agent(identifier: &str, nonce: u64, target: &str) -> Option<u64> {
+    let mut parts = identifier.strip_prefix("fleet-agent-")?.splitn(3, '-');
+    let (n, t, id) = (parts.next()?, parts.next()?, parts.next()?);
+    let ours = u64::from_str_radix(n, 16).ok()? == nonce
+        && u64::from_str_radix(t, 16).ok()? == target_hash(target);
+    ours.then(|| id.parse().ok()).flatten()
+}
+
+/// The agents whose delivered notification goes, from statuses `prev` to
+/// `now` (#242): those that stopped needing you, and those removed.
+/// Sorted by id.
+pub fn withdrawals(prev: &HashMap<u64, AgentStatus>, now: &HashMap<u64, AgentStatus>) -> Vec<u64> {
+    let mut out: Vec<u64> = prev
+        .iter()
+        .filter(|(id, s)| match now.get(id) {
+            None => true,
+            Some(n) => **s == AgentStatus::NeedsYou && *n != AgentStatus::NeedsYou,
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// What macOS answered when asked to let fleetd notify (#243).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyAuth {
+    Granted,
+    /// Turned off for fleetd in System Settings, or refused at the prompt.
+    Denied,
+    /// A run outside the app bundle (`cargo run`): UserNotifications
+    /// refuses it.
+    Unbundled,
+}
+
+/// The line shown (a notice, and next to the Settings toggle) when
+/// notifications are on but cannot be shown; `None` when they can.
+pub fn notify_auth_notice(auth: NotifyAuth) -> Option<&'static str> {
+    match auth {
+        NotifyAuth::Granted => None,
+        NotifyAuth::Denied => {
+            Some("Notifications are off for fleetd in System Settings › Notifications")
+        }
+        NotifyAuth::Unbundled => {
+            Some("Notifications need the app bundle (fleetd.app); this run has none")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -455,12 +529,69 @@ mod tests {
     }
 
     #[test]
-    fn alert_ids_round_trip() {
-        assert_eq!(alert_id(3, 42), "fleet-agent-3-42");
-        assert_eq!(alert_agent(&alert_id(3, 42)), Some((3, 42)));
-        assert_eq!(alert_agent("fleet-agent-3"), None);
-        assert_eq!(alert_agent("other-3-42"), None);
-        assert_eq!(alert_agent("fleet-agent-x-42"), None);
+    fn alert_ids_round_trip_with_the_nonce() {
+        let id = alert_id(0xabc, "ssh://h", 42);
+        assert!(id.starts_with("fleet-agent-0000000000000abc-"));
+        assert_eq!(alert_agent(&id, 0xabc, "ssh://h"), Some(42));
+        assert_eq!(alert_id(0xabc, "ssh://h", 42), id);
+        // Another target's agent 42 is another agent.
+        assert_eq!(alert_agent(&id, 0xabc, "local"), None);
+        assert_ne!(alert_id(0xabc, "local", 42), id);
+        assert_eq!(alert_agent("fleet-agent-3", 3, "local"), None);
+        assert_eq!(alert_agent("other-3-42", 3, "local"), None);
+        assert_eq!(
+            alert_agent(&alert_id(1, "local", 42).replace("-42", "-x"), 1, "local"),
+            None
+        );
+    }
+
+    #[test]
+    fn ids_from_another_run_are_rejected() {
+        // Every run's first target used to be epoch 1: yesterday's
+        // notification opened today's agent with the same id.
+        let old = alert_id(1, "local", 7);
+        assert_eq!(alert_agent(&old, 2, "local"), None);
+        assert_eq!(alert_agent("fleet-agent-1-7", 1, "local"), None);
+        assert_eq!(run_nonce(), run_nonce());
+        let id = alert_id(run_nonce(), "local", 7);
+        assert_eq!(alert_agent(&id, run_nonce(), "local"), Some(7));
+    }
+
+    #[test]
+    fn the_withdraw_list_follows_status_changes() {
+        use AgentStatus::*;
+        let prev = HashMap::from([
+            (1, NeedsYou),
+            (2, NeedsYou),
+            (3, Done),
+            (4, Working),
+            (5, NeedsYou),
+        ]);
+        // 1 answered, 2 still waits, 3 removed, 4 removed, 5 ended.
+        let now = HashMap::from([(1, Working), (2, NeedsYou), (5, Failed), (6, NeedsYou)]);
+        assert_eq!(withdrawals(&prev, &now), vec![1, 3, 4, 5]);
+        assert!(withdrawals(&now, &now).is_empty());
+        assert!(withdrawals(&HashMap::new(), &now).is_empty());
+        // Idle after a bell is seen.
+        assert_eq!(
+            withdrawals(&HashMap::from([(9, NeedsYou)]), &HashMap::from([(9, Idle)])),
+            vec![9]
+        );
+    }
+
+    #[test]
+    fn denied_and_unbundled_have_a_notice() {
+        assert_eq!(notify_auth_notice(NotifyAuth::Granted), None);
+        assert!(
+            notify_auth_notice(NotifyAuth::Denied)
+                .unwrap()
+                .contains("System Settings › Notifications")
+        );
+        assert!(
+            notify_auth_notice(NotifyAuth::Unbundled)
+                .unwrap()
+                .contains("app bundle")
+        );
     }
 
     #[test]

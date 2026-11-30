@@ -83,7 +83,7 @@ impl Actions {
 
     /// The registry; `Err` (logged once) if a built-in is malformed, which
     /// a test catches before it ships.
-    fn registry(&self) -> Result<&Registry, String> {
+    pub(super) fn registry(&self) -> Result<&Registry, String> {
         self.registry
             .get_or_init(|| {
                 let built = Registry::new(builtin_workflows(&self.config));
@@ -528,13 +528,19 @@ impl Host for NodeHost {
             let caller = self.caller;
             let owned = self.owned_prefix.clone();
             let stamp = self.role.as_ref().map(|r| r.stamp.clone());
-            let info = admitted(&self.shared, &self.node, move |n| match (&owned, &stamp) {
-                (Some(prefix), Some(stamp)) => {
-                    n.spawn_role_for_workflow(caller, req, prefix, stamp)
+            let shared = Arc::clone(&self.shared);
+            let info = admitted(&self.shared, &self.node, move |n| {
+                // The user's spawn, in the folder it starts in (a new
+                // worktree): the workflows' spawn hooks (ADR 0144).
+                super::stamp::stamp(&shared, n, caller, &mut req);
+                match (&owned, &stamp) {
+                    (Some(prefix), Some(stamp)) => {
+                        n.spawn_role_for_workflow(caller, req, prefix, stamp)
+                    }
+                    (Some(prefix), None) => n.spawn_for_workflow(caller, req, prefix),
+                    (None, Some(stamp)) => n.spawn_role_by(caller, req, stamp),
+                    (None, None) => n.spawn_by(caller, req),
                 }
-                (Some(prefix), None) => n.spawn_for_workflow(caller, req, prefix),
-                (None, Some(stamp)) => n.spawn_role_by(caller, req, stamp),
-                (None, None) => n.spawn_by(caller, req),
             })
             .await?;
             info!(agent = info.id, "spawned by an action");

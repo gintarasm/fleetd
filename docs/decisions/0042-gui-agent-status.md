@@ -1,6 +1,6 @@
 # 0042 — GUI agent status: a client-side heuristic until hooks
 
-**Status:** accepted · 2026-11-16 (M2d, issue #32)
+**Status:** accepted · 2026-11-16 (M2d, issue #32); notification ids, withdrawal and the permission state amended by [0159](0159-gui-notification-ids-and-permission.md)
 
 Builds on [0008](0008-agent-status-detection.md) (hooks first, heuristics fallback) and [0029](0029-gui-core-toolkit-free.md) (the GUI core stays toolkit-free).
 

@@ -41,6 +41,7 @@ mod kill;
 mod menus;
 mod modal;
 mod new_agent;
+mod notifications;
 mod output;
 mod palette;
 mod panes;
@@ -124,6 +125,9 @@ struct Fake {
     snapshot: Mutex<Option<fleet_proto::RoleSnapshot>>,
     /// What the next `SaveRole`s answer (empty: Ok).
     save_results: Mutex<Vec<Result<(), String>>>,
+    /// What the next renames, label edits and answers from a sheet
+    /// answer (empty: Ok).
+    edit_results: Mutex<Vec<Result<(), String>>>,
     /// The workflow actions `ListActions` answers (empty: an old daemon).
     actions: Mutex<Vec<fleet_proto::ActionSpec>>,
     /// What `RunAction` answers, by action name (unset: an error).
@@ -134,6 +138,21 @@ struct Fake {
 impl Fake {
     fn calls(&self) -> Vec<Call> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// The next rename, label edit or answer from a sheet fails with `e`.
+    fn refuse_next_edit(&self, e: &str) {
+        self.edit_results.lock().unwrap().push(Err(e.to_owned()));
+    }
+
+    fn edit_reply(&self) -> crate::app::app_state::ReplyJob {
+        let mut results = self.edit_results.lock().unwrap();
+        let result = if results.is_empty() {
+            Ok(())
+        } else {
+            results.remove(0)
+        };
+        Box::new(move || result)
     }
 
     fn model(&self, pane: PaneId) -> Arc<Mutex<PaneModel>> {
@@ -304,6 +323,31 @@ impl SessionApi for Fake {
             .lock()
             .unwrap()
             .push(Call::Answer(agent_id, question, text));
+    }
+
+    fn rename_job(&self, agent_id: u64, name: String) -> crate::app::app_state::ReplyJob {
+        self.rename(agent_id, name);
+        self.edit_reply()
+    }
+
+    fn set_labels_job(
+        &self,
+        agent_id: u64,
+        set: HashMap<String, String>,
+        remove: Vec<String>,
+    ) -> crate::app::app_state::ReplyJob {
+        self.set_labels(agent_id, set, remove);
+        self.edit_reply()
+    }
+
+    fn answer_job(
+        &self,
+        agent_id: u64,
+        question: u64,
+        text: String,
+    ) -> crate::app::app_state::ReplyJob {
+        self.answer(agent_id, question, text);
+        self.edit_reply()
     }
 
     fn clear_exited(&self) {
