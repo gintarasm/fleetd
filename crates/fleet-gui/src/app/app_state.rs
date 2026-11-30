@@ -594,6 +594,9 @@ pub struct AppState {
     pub(super) window: Option<WindowHandle<Workspace>>,
     /// Saved state not yet written.
     dirty: bool,
+    /// The last save failed: its error was shown, and is not shown again
+    /// until a save works.
+    save_failing: bool,
     save_task: Option<Task<()>>,
     /// Diff panes (ADR 0094): layout leaves with no terminal behind them.
     diff_panes: HashMap<PaneId, Entity<DiffPane>>,
@@ -647,7 +650,9 @@ impl AppState {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Self {
-        let gui_state = GuiState::load(&state_dir);
+        // A bad state file is moved aside and shown in the error toast:
+        // launched from the Dock, stderr is unseen (issue #241).
+        let (gui_state, state_error) = GuiState::load_reporting(&state_dir);
         let (project, tabs) = view_tabs(&gui_state, &target);
         session.set_palette(theme.palette);
         cx.set_global(theme);
@@ -680,7 +685,7 @@ impl AppState {
             alerts: Alerts::default(),
             since: Since::default(),
             window_active: false,
-            error: None,
+            error: state_error,
             error_is_connection: false,
             config_error: None,
             notice: None,
@@ -701,6 +706,7 @@ impl AppState {
             updating: false,
             window: None,
             dirty: false,
+            save_failing: false,
             save_task: None,
             diff_panes: HashMap::new(),
             actions: Actions::Unknown,
@@ -1175,6 +1181,7 @@ impl AppState {
                         }
                     }
                     layout |= self.follow_removed(agent_id, replaced_by, cx);
+                    self.observers_follow_removed(agent_id, replaced_by, cx);
                     // A restart the user asked for: its successor is a
                     // user spawn, stamped like one (ADR 0143).
                     if self.restarted.remove(&agent_id)
@@ -1227,17 +1234,15 @@ impl AppState {
                     chrome = true;
                 }
                 UiEvent::Notice(text) => self.show_notice(text, cx),
-                UiEvent::Error(e) => {
-                    eprintln!("fleet-gui: {e}");
-                    // A spawn on its way may be what failed: stop saying
-                    // "starting…". Should it land after all, the pane still
-                    // adopts its agent. A pane restart may have failed too:
-                    // its pane then attaches to a successor it is told of.
-                    self.pane_sync.launch_failed();
-                    self.error = Some(e);
-                    self.error_is_connection = false;
+                UiEvent::Error(e) => self.show_error(e, cx),
+                UiEvent::LaunchFailed { pane, text } => {
+                    // Only that pane stops saying "starting…". Should its
+                    // spawn land after all, the pane still adopts its
+                    // agent; after a failed restart it attaches to a
+                    // successor it is told of.
+                    self.pane_sync.launch_failed(pane);
+                    self.show_error(text, cx);
                     chrome = true;
-                    cx.notify();
                 }
             }
         }
@@ -1272,6 +1277,37 @@ impl AppState {
         let panes = self.pane_snaps(cx);
         let actions = self.pane_sync.follow_removed(old, new, &panes);
         self.apply_sync(actions, cx)
+    }
+
+    /// `old` was removed, restarted as `new` if set: the peek and the
+    /// graph's terminal panel showing it show `new` on their connection,
+    /// or close with none (issue #244).
+    fn observers_follow_removed(&mut self, old: u64, new: Option<u64>, cx: &mut Context<Self>) {
+        let peek = self.peek.as_ref().is_some_and(|(id, _)| *id == old);
+        let panel = self.graph_panel.as_ref().is_some_and(|(id, _)| *id == old);
+        match new {
+            Some(new) => {
+                if peek && let Some((id, _)) = &mut self.peek {
+                    *id = new;
+                    self.session.attach(PEEK_PANE, new);
+                }
+                if panel && let Some((id, _)) = &mut self.graph_panel {
+                    *id = new;
+                    self.session.attach(GRAPH_PANEL_PANE, new);
+                }
+                if peek || panel {
+                    cx.notify();
+                }
+            }
+            None => {
+                if peek {
+                    self.close_peek(cx);
+                }
+                if panel {
+                    self.close_graph_panel(cx);
+                }
+            }
+        }
     }
 
     /// `pane`'s connection dropped before its spawn or restart was
@@ -1549,17 +1585,32 @@ impl AppState {
         self.dirty = true;
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DEBOUNCE).await;
-            let _ = this.update(cx, |s, _| s.save_now());
+            let _ = this.update(cx, |s, cx| {
+                let failing = s.save_failing;
+                s.save_now();
+                if s.save_failing && !failing {
+                    cx.notify();
+                }
+            });
         }));
     }
 
-    /// Writes the saved state if it changed (also at quit).
+    /// Writes the saved state if it changed (also at quit). A failure
+    /// shows in the error toast, once until a save works again.
     pub fn save_now(&mut self) {
         if !std::mem::take(&mut self.dirty) {
             return;
         }
-        if let Err(e) = self.gui_state.save(&self.state_dir) {
-            eprintln!("fleet-gui: cannot save the GUI state: {e}");
+        match self.gui_state.save(&self.state_dir) {
+            Ok(()) => self.save_failing = false,
+            Err(e) => {
+                let text = format!("cannot save the GUI state: {e}");
+                eprintln!("fleet-gui: {text}");
+                if !std::mem::replace(&mut self.save_failing, true) {
+                    self.error = Some(text);
+                    self.error_is_connection = false;
+                }
+            }
         }
     }
 

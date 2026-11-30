@@ -43,6 +43,9 @@ pub enum GraphPanelEvent {
     OpenInPane(u64),
     /// Actions…: the agent's row menu.
     Menu(u64),
+    /// The agent was removed and the app closed the panel's connection
+    /// (issue #244): the graph drops the panel.
+    Gone,
 }
 
 pub struct GraphPanel {
@@ -51,6 +54,7 @@ pub struct GraphPanel {
     pub(crate) pane: Entity<PaneView>,
     /// The panel's width this frame (the graph sets it).
     width: f32,
+    _follow: Subscription,
 }
 
 impl EventEmitter<GraphPanelEvent> for GraphPanel {}
@@ -59,11 +63,24 @@ impl GraphPanel {
     /// Opens the panel's connection on `agent`.
     fn new(app: Entity<AppState>, agent: u64, cx: &mut Context<Self>) -> Self {
         let pane = app.update(cx, |a, cx| a.show_in_graph_panel(agent, cx));
+        // The app moves the panel to a restarted agent's successor, or
+        // closes it when the agent is removed (issue #244).
+        let follow = cx.observe(&app, |this: &mut Self, app, cx| {
+            match app.read(cx).graph_panel().map(|(id, _)| id) {
+                None => cx.emit(GraphPanelEvent::Gone),
+                Some(id) if id != this.agent => {
+                    this.agent = id;
+                    cx.notify();
+                }
+                Some(_) => {}
+            }
+        });
         GraphPanel {
             app,
             agent,
             pane,
             width: 0.0,
+            _follow: follow,
         }
     }
 
@@ -320,6 +337,7 @@ impl GraphView {
             }
             GraphPanelEvent::OpenInPane(id) => cx.emit(GraphEvent::Open(id)),
             GraphPanelEvent::Menu(id) => cx.emit(GraphEvent::Menu(id)),
+            GraphPanelEvent::Gone => self.close_panel(window, cx),
         }
     }
 

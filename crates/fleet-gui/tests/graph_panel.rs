@@ -399,3 +399,46 @@ fn an_agent_that_exits_keeps_its_panel_marked_exited(cx: &mut TestAppContext) {
     assert!(s.cx.debug_bounds("graph-panel-exited").is_some());
     assert!(!s.calls().contains(&Call::Close(GRAPH_PANEL_PANE)));
 }
+
+/// Issue #244: the panel follows its agent's restart onto the successor,
+/// on the same connection, and closes when its agent is removed.
+#[gpui::test]
+fn the_panel_follows_a_restart_and_closes_on_removal(cx: &mut TestAppContext) {
+    let mut s = setup(cx);
+    s.keys("space");
+    assert_eq!(s.panel(), Some(1));
+
+    // Restarted as 9 (from the row menu): the list no longer has 1.
+    *s.fake.agents.lock().unwrap() = vec![agent(2, Some(1)), agent(3, Some(1))];
+    s.ui.try_send(UiEvent::AgentRemoved {
+        agent_id: 1,
+        replaced_by: Some(9),
+    })
+    .unwrap();
+    s.ui.try_send(UiEvent::AgentsChanged).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(s.panel(), Some(9));
+    let app_panel = s
+        .app
+        .read_with(s.cx, |a, _| a.graph_panel().map(|(id, _)| id));
+    assert_eq!(app_panel, Some(9));
+    assert_eq!(s.calls().last(), Some(&Call::Attach(GRAPH_PANEL_PANE, 9)));
+    assert!(s.cx.debug_bounds("graph-panel").is_some());
+
+    // Removed: the panel closes, and its connection with it; the graph
+    // takes the keys back.
+    s.ui.try_send(UiEvent::AgentRemoved {
+        agent_id: 9,
+        replaced_by: None,
+    })
+    .unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(s.panel(), None);
+    let app_panel = s
+        .app
+        .read_with(s.cx, |a, _| a.graph_panel().map(|(id, _)| id));
+    assert_eq!(app_panel, None);
+    assert_eq!(s.calls().last(), Some(&Call::Close(GRAPH_PANEL_PANE)));
+    assert!(!s.panel_focused());
+    assert!(s.graph_shown());
+}

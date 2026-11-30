@@ -122,13 +122,13 @@ impl PaneSync {
         self.restarting.remove(&pane);
     }
 
-    /// An error came back, perhaps for a spawn or restart on its way: no
-    /// pane says "starting…" any more. Should a spawn land after all, its
-    /// pane still adopts its agent; a pane whose restart failed attaches
-    /// to a successor it is told of.
-    pub fn launch_failed(&mut self) {
-        self.starting.clear();
-        self.restarting.clear();
+    /// The spawn or restart into `pane` failed: it no longer says
+    /// "starting…" (other panes' launches go on, issue #240). Should a
+    /// spawn land after all, the pane still adopts its agent; a pane whose
+    /// restart failed attaches to a successor it is told of.
+    pub fn launch_failed(&mut self, pane: PaneId) {
+        self.starting.remove(&pane);
+        self.restarting.remove(&pane);
     }
 
     /// A spawn is on its way into `pane`.
@@ -305,6 +305,7 @@ mod tests {
 
     const P1: PaneId = PaneId(1);
     const P2: PaneId = PaneId(2);
+    const P3: PaneId = PaneId(3);
 
     fn snap(pane: PaneId, layout: Option<u64>, state: PaneState, shown: Option<u64>) -> PaneSnap {
         PaneSnap {
@@ -519,7 +520,7 @@ mod tests {
     fn a_failed_launch_keeps_the_directory_for_a_late_spawn() {
         let mut s = PaneSync::default();
         s.spawn_started(P1, "/d".into());
-        s.launch_failed();
+        s.launch_failed(P1);
         assert!(!s.is_starting(P1));
         assert_eq!(
             s.adopt(P1, None, Some(3)),
@@ -538,11 +539,28 @@ mod tests {
     fn a_failed_launch_ends_a_pane_restart() {
         let mut s = PaneSync::default();
         s.restart_started(P1, 1);
-        s.launch_failed();
+        s.launch_failed(P1);
         let panes = [snap(P1, Some(1), PaneState::Exited(0), Some(1))];
         assert!(
             s.follow_removed(1, Some(2), &panes)
                 .contains(&Action::Attach(P1, 2))
+        );
+    }
+
+    #[test]
+    fn a_failed_launch_leaves_other_panes_starting() {
+        let mut s = PaneSync::default();
+        s.spawn_started(P1, "/a".into());
+        s.spawn_started(P2, "/b".into());
+        s.restart_started(P3, 7);
+        s.launch_failed(P1);
+        assert!(!s.is_starting(P1));
+        assert!(s.is_starting(P2));
+        // P3 still restarts agent 7 itself: it is not told to attach 8.
+        let panes = [snap(P3, Some(7), PaneState::Exited(0), Some(7))];
+        assert!(
+            !s.follow_removed(7, Some(8), &panes)
+                .contains(&Action::Attach(P3, 8))
         );
     }
 
