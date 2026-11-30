@@ -414,15 +414,36 @@ impl Workspace {
 
     fn rename_event(
         &mut self,
-        _sheet: &Entity<RenameSheet>,
+        sheet: &Entity<RenameSheet>,
         event: &RenameEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let RenameEvent::Rename { agent_id, name } = event {
-            self.app.read(cx).rename(*agent_id, name.clone());
-        }
-        self.close_modal(window, cx);
+        let RenameEvent::Rename { agent_id, name } = event else {
+            self.close_modal(window, cx);
+            return;
+        };
+        let job = self.app.read(cx).rename_job(*agent_id, name.clone());
+        let sheet = sheet.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let done = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let open = this.rename_sheet() == Some(&sheet);
+                match done {
+                    Ok(()) if open => this.close_modal(window, cx),
+                    Ok(()) => {}
+                    Err(e) if open => sheet.update(cx, |s, cx| s.failed(e, cx)),
+                    Err(e) => this.show_refusal("rename", e, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A sheet's request failed after the sheet closed: a toast.
+    fn show_refusal(&mut self, verb: &str, e: String, cx: &mut Context<Self>) {
+        self.app
+            .update(cx, |a, cx| a.show_error(format!("{verb} failed: {e}"), cx));
     }
 
     /// Opens the Answer sheet for an agent's open question (Reply… on its
@@ -465,20 +486,66 @@ impl Workspace {
 
     fn answer_event(
         &mut self,
-        _sheet: &Entity<AnswerSheet>,
+        sheet: &Entity<AnswerSheet>,
         event: &AnswerEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let AnswerEvent::Send {
+        let AnswerEvent::Send {
             agent_id,
             question,
             text,
         } = event
-        {
-            self.app.read(cx).answer(*agent_id, *question, text.clone());
+        else {
+            self.close_modal(window, cx);
+            return;
+        };
+        let job = self
+            .app
+            .read(cx)
+            .answer_job(*agent_id, *question, text.clone());
+        let sheet = sheet.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let done = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let open = this.answer_sheet() == Some(&sheet);
+                match done {
+                    Ok(()) if open => this.close_modal(window, cx),
+                    Ok(()) => {}
+                    Err(e) if open => {
+                        sheet.update(cx, |s, cx| s.failed(e, cx));
+                        this.follow_answer_question(cx);
+                    }
+                    Err(e) => this.show_refusal("answer", e, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The open Answer sheet's question closed (answered elsewhere, or
+    /// its agent went): the sheet stays with the typed answer, saying it
+    /// was not sent (#235). Not while its own answer is on the way: that
+    /// closes the question too.
+    pub(super) fn follow_answer_question(&mut self, cx: &mut Context<Self>) {
+        let Some(sheet) = self.answer_sheet().cloned() else {
+            return;
+        };
+        let s = sheet.read(cx);
+        if s.saving || s.closed {
+            return;
         }
-        self.close_modal(window, cx);
+        let open = self
+            .app
+            .read(cx)
+            .agents
+            .iter()
+            .find(|r| r.info.id == s.agent_id)
+            .and_then(|r| open_question(&r.info))
+            .is_some_and(|q| q.id == s.question.id);
+        if !open {
+            sheet.update(cx, |s, cx| s.question_closed(cx));
+        }
     }
 
     /// A click on a choice button: answers question `question` of
@@ -522,19 +589,37 @@ impl Workspace {
 
     fn labels_event(
         &mut self,
-        _sheet: &Entity<LabelsSheet>,
+        sheet: &Entity<LabelsSheet>,
         event: &LabelsEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let LabelsEvent::Save { agent_id, edit } = event
-            && !edit.is_empty()
-        {
-            self.app
-                .read(cx)
-                .set_labels(*agent_id, edit.set.clone(), edit.remove.clone());
+        let LabelsEvent::Save { agent_id, edit } = event else {
+            self.close_modal(window, cx);
+            return;
+        };
+        if edit.is_empty() {
+            self.close_modal(window, cx);
+            return;
         }
-        self.close_modal(window, cx);
+        let job = self
+            .app
+            .read(cx)
+            .labels_job(*agent_id, edit.set.clone(), edit.remove.clone());
+        let sheet = sheet.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let done = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let open = this.labels_sheet() == Some(&sheet);
+                match done {
+                    Ok(()) if open => this.close_modal(window, cx),
+                    Ok(()) => {}
+                    Err(e) if open => sheet.update(cx, |s, cx| s.failed(e, cx)),
+                    Err(e) => this.show_refusal("edit labels", e, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens Send to Agents… with `preselect` checked (those running).

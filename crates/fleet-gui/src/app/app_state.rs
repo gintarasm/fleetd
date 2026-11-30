@@ -102,6 +102,10 @@ pub type AgentRoleJob =
 /// A blocking job writing a user role (see [`SessionApi::save_role`]).
 pub type SaveRoleJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
+/// A blocking request fleetd acks or refuses: a Rename, Edit Labels or
+/// Answer sheet waits for it, and shows a refusal (#235).
+pub type ReplyJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 /// A blocking job running one workflow action (see
 /// [`SessionApi::run_action`]).
 pub type ActionJob = Box<dyn FnOnce() -> Result<fleet_proto::ActionResult, String> + Send>;
@@ -181,6 +185,27 @@ pub trait SessionApi: InputSink {
     fn send_input(&self, _agent_id: u64, _data: Vec<u8>) {}
     /// Answers an agent's open question (ADR 0078).
     fn answer(&self, _agent_id: u64, _question: u64, _text: String) {}
+    /// [`SessionApi::rename`] as a job that waits for fleetd's reply
+    /// (#235); it blocks.
+    fn rename_job(&self, agent_id: u64, name: String) -> ReplyJob {
+        self.rename(agent_id, name);
+        Box::new(|| Ok(()))
+    }
+    /// [`SessionApi::set_labels`] as a job that waits for fleetd's reply.
+    fn set_labels_job(
+        &self,
+        agent_id: u64,
+        set: HashMap<String, String>,
+        remove: Vec<String>,
+    ) -> ReplyJob {
+        self.set_labels(agent_id, set, remove);
+        Box::new(|| Ok(()))
+    }
+    /// [`SessionApi::answer`] as a job that waits for fleetd's reply.
+    fn answer_job(&self, agent_id: u64, question: u64, text: String) -> ReplyJob {
+        self.answer(agent_id, question, text);
+        Box::new(|| Ok(()))
+    }
     /// Forgets every exited or lost agent on the target.
     fn clear_exited(&self);
     /// The graph is shown or hidden: message lines are polled while shown
@@ -324,6 +349,24 @@ impl SessionApi for Session {
 
     fn answer(&self, agent_id: u64, question: u64, text: String) {
         Session::answer(self, agent_id, question, text);
+    }
+
+    fn rename_job(&self, agent_id: u64, name: String) -> ReplyJob {
+        let set = HashMap::from([(fleet_client::names::NAME_LABEL.to_owned(), name)]);
+        Box::new(Session::set_labels_job(self, agent_id, set, Vec::new()))
+    }
+
+    fn set_labels_job(
+        &self,
+        agent_id: u64,
+        set: HashMap<String, String>,
+        remove: Vec<String>,
+    ) -> ReplyJob {
+        Box::new(Session::set_labels_job(self, agent_id, set, remove))
+    }
+
+    fn answer_job(&self, agent_id: u64, question: u64, text: String) -> ReplyJob {
+        Box::new(Session::answer_job(self, agent_id, question, text))
     }
 
     fn send_input(&self, agent_id: u64, data: Vec<u8>) {
@@ -2581,6 +2624,28 @@ impl AppState {
     /// A job writing a user role (Save as role).
     pub fn save_role_job(&self, req: fleet_proto::SaveRole) -> SaveRoleJob {
         self.session.save_role(req)
+    }
+
+    /// A job renaming an agent that waits for fleetd's reply (Rename).
+    pub fn rename_job(&self, agent_id: u64, name: String) -> ReplyJob {
+        self.session.rename_job(agent_id, name)
+    }
+
+    /// A job editing an agent's labels that waits for fleetd's reply
+    /// (Edit Labels).
+    pub fn labels_job(
+        &self,
+        agent_id: u64,
+        set: HashMap<String, String>,
+        remove: Vec<String>,
+    ) -> ReplyJob {
+        self.session.set_labels_job(agent_id, set, remove)
+    }
+
+    /// A job answering an agent's open question that waits for fleetd's
+    /// reply (the Answer sheet).
+    pub fn answer_job(&self, agent_id: u64, question: u64, text: String) -> ReplyJob {
+        self.session.answer_job(agent_id, question, text)
     }
 
     pub fn config(&self) -> &GuiConfig {
