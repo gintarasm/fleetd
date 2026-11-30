@@ -209,18 +209,28 @@ fn saving_creates_the_file_when_missing() {
 }
 
 #[test]
-fn sections_are_appearance_behaviour_agents_keys() {
+fn sections_are_general_appearance_terminal_agents_roles_projects_keys() {
     assert_eq!(
         Section::ALL.map(Section::title),
         [
+            "General",
             "Appearance",
-            "Behaviour",
+            "Terminal",
             "Agents",
             "Roles",
             "Projects",
             "Keys"
         ]
     );
+    assert_eq!(Section::default(), Section::General);
+}
+
+#[test]
+fn sections_step_without_wrapping() {
+    assert_eq!(Section::General.step(1), Section::Appearance);
+    assert_eq!(Section::General.step(-1), Section::General);
+    assert_eq!(Section::Keys.step(1), Section::Keys);
+    assert_eq!(Section::Keys.step(-1), Section::Projects);
 }
 
 #[test]

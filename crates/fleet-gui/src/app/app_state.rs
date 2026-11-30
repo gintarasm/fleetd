@@ -1033,6 +1033,42 @@ impl AppState {
         cx.notify();
     }
 
+    /// The Settings section shown last (ADR 0163); the first one before
+    /// Settings was ever opened.
+    pub fn settings_section(&self) -> crate::core::settings::Section {
+        self.gui_state.settings_section.unwrap_or_default()
+    }
+
+    /// Remembers `section` as the Settings section shown last. Nothing
+    /// is drawn from it, so no view is notified.
+    pub fn set_settings_section(
+        &mut self,
+        section: crate::core::settings::Section,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gui_state.settings_section != Some(section) {
+            self.gui_state.settings_section = Some(section);
+            self.schedule_save(cx);
+        }
+    }
+
+    /// The Settings window's last frame (ADR 0163), if it was ever open.
+    pub fn settings_frame(&self) -> Option<&crate::core::state::SavedFrame> {
+        self.gui_state.settings_frame.as_ref()
+    }
+
+    /// Remembers the Settings window's frame.
+    pub fn set_settings_frame(
+        &mut self,
+        frame: crate::core::state::SavedFrame,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gui_state.settings_frame.as_ref() != Some(&frame) {
+            self.gui_state.settings_frame = Some(frame);
+            self.schedule_save(cx);
+        }
+    }
+
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
