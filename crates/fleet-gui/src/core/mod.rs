@@ -66,6 +66,7 @@ pub mod target;
 pub mod text_edit;
 pub mod theme;
 pub mod titlebar;
+pub mod toasts;
 pub mod truncate;
 pub mod underline;
 pub mod worktree;
