@@ -131,7 +131,7 @@ impl Render for PaneView {
         let icon_button = |id: &'static str, icon: Icon, event: PaneEvent| {
             controls::icon_button(id, icon, &theme, true)
                 .debug_selector(move || format!("pane-{}-{id}", chrome.number))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event)))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone())))
         };
         // Stop for a running agent, Restart and Remove for an ended one:
         // always on the focused pane, on hover on the others.
@@ -179,7 +179,12 @@ impl Render for PaneView {
             .group(PANE_HEADER_GROUP)
             .on_mouse_down(
                 gpui::MouseButton::Right,
-                cx.listener(|_, _, _, cx| cx.emit(PaneEvent::ContextMenu { on_grid: false })),
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(PaneEvent::ContextMenu {
+                        on_grid: false,
+                        link: None,
+                    });
+                }),
             )
             .flex()
             .flex_row()
@@ -607,7 +612,7 @@ fn welcome(theme: &Theme, cx: &mut Context<PaneView>) -> impl IntoElement {
     let button = |id: &'static str, label: &'static str, kind, event: PaneEvent| {
         controls::button(id, label, theme, kind, true)
             .debug_selector(move || format!("welcome-{id}"))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(event)))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone())))
     };
     let new_agent = button(
         "new-agent",
