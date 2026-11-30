@@ -36,7 +36,7 @@ pub struct TerminalElement {
     pub(crate) sink: Arc<dyn InputSink>,
     pub(crate) focus: FocusHandle,
     pub(crate) theme: Theme,
-    pub(crate) font: Font,
+    pub(crate) fonts: Arc<TermFonts>,
     pub(crate) font_size: Pixels,
     /// The pane has keyboard focus in the active window.
     pub(crate) focused: bool,
@@ -53,6 +53,56 @@ pub struct TerminalElement {
     /// The scrollbar's opacity while it shows (`None` hidden: nothing is
     /// drawn or computed for it).
     pub(crate) scrollbar: Option<f32>,
+    /// Buffers kept on the view between frames, so painting reuses them
+    /// (#224); handed back at the end of [`Element::paint`].
+    pub(crate) bufs: PaintBufs,
+}
+
+/// The terminal font's four faces, resolved once per font change (#224):
+/// regular, bold, italic, bold italic, indexed by [`TermFonts::variant`].
+#[derive(Clone, PartialEq)]
+pub struct TermFonts([Font; 4]);
+
+impl TermFonts {
+    pub fn new(base: Font) -> Self {
+        let face = |bold: bool, italic: bool| {
+            let mut f = base.clone();
+            if bold {
+                f.weight = FontWeight::BOLD;
+            }
+            if italic {
+                f.style = FontStyle::Italic;
+            }
+            f
+        };
+        TermFonts([
+            face(false, false),
+            face(true, false),
+            face(false, true),
+            face(true, true),
+        ])
+    }
+
+    /// The index of the face for `bold` and `italic`.
+    const fn variant(bold: bool, italic: bool) -> u8 {
+        bold as u8 | ((italic as u8) << 1)
+    }
+
+    pub fn regular(&self) -> &Font {
+        &self.0[0]
+    }
+
+    fn get(&self, variant: u8) -> &Font {
+        &self.0[usize::from(variant & 3)]
+    }
+}
+
+/// Per-frame buffers a pane's view keeps between frames: the copied rows
+/// and one row's resolved looks.
+#[derive(Default)]
+pub struct PaintBufs {
+    rows: Vec<RowSnapshot>,
+    styled: Vec<(u16, u16, CellLook)>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +115,7 @@ pub struct Metrics {
 }
 
 /// One visible row, copied out of the model.
+#[derive(Default)]
 struct RowSnapshot {
     cells: Vec<Cell>,
     /// The selected columns, `from..to`.
@@ -95,50 +146,43 @@ fn lock(model: &Mutex<PaneModel>) -> MutexGuard<'_, PaneModel> {
 }
 
 impl TerminalElement {
-    fn snapshot(&self) -> Snapshot {
+    /// Copies the frame out of the model into `rows`, reusing its buffers.
+    fn snapshot(&self, mut rows: Vec<RowSnapshot>) -> Snapshot {
         let model = lock(&self.model);
         let term = model.terminal();
-        let (cols, rows) = term.size();
-        let mut view_rows = Vec::with_capacity(usize::from(rows));
-        model.view_rows(rows, &mut view_rows);
-        let rows = view_rows
-            .iter()
-            .map(|&vr| {
-                let mut cells = Vec::with_capacity(usize::from(cols));
-                let line = match vr {
-                    ViewRow::History(abs) => {
-                        model.history_cells(abs, &mut cells);
-                        LineRef::History(abs)
-                    }
-                    ViewRow::Grid(row) => {
-                        term.row_cells(row, &mut cells);
-                        LineRef::Grid(row)
-                    }
-                };
-                let selected = model
-                    .selected_cols(line)
-                    .map(|r| (r.start.min(cols), r.end.min(cols)))
-                    .filter(|(from, to)| from < to);
-                let link = self
-                    .link
-                    .filter(|&(l, _, _)| l == line)
-                    .map(|(_, from, to)| (from.min(cols), to.min(cols)))
-                    .filter(|(from, to)| from < to);
-                let mut found = Vec::new();
-                model.find_matches(line, &mut found);
-                found.retain_mut(|(from, to, _)| {
-                    *from = (*from).min(cols);
-                    *to = (*to).min(cols);
-                    from < to
-                });
-                RowSnapshot {
-                    cells,
-                    selected,
-                    link,
-                    found,
+        let (cols, height) = term.size();
+        let mut view_rows = Vec::with_capacity(usize::from(height));
+        model.view_rows(height, &mut view_rows);
+        rows.truncate(view_rows.len());
+        rows.resize_with(view_rows.len(), RowSnapshot::default);
+        for (&vr, out) in view_rows.iter().zip(&mut rows) {
+            let line = match vr {
+                ViewRow::History(abs) => {
+                    model.history_cells(abs, &mut out.cells);
+                    LineRef::History(abs)
                 }
-            })
-            .collect();
+                ViewRow::Grid(row) => {
+                    term.row_cells(row, &mut out.cells);
+                    LineRef::Grid(row)
+                }
+            };
+            out.selected = model
+                .selected_cols(line)
+                .map(|r| (r.start.min(cols), r.end.min(cols)))
+                .filter(|(from, to)| from < to);
+            out.link = self
+                .link
+                .filter(|&(l, _, _)| l == line)
+                .map(|(_, from, to)| (from.min(cols), to.min(cols)))
+                .filter(|(from, to)| from < to);
+            out.found.clear();
+            model.find_matches(line, &mut out.found);
+            out.found.retain_mut(|(from, to, _)| {
+                *from = (*from).min(cols);
+                *to = (*to).min(cols);
+                from < to
+            });
+        }
         let cursor = term.cursor_view();
         let scrolled = model.scroll_offset() > 0;
         let cursor = (self.show_cursor
@@ -156,9 +200,11 @@ impl TerminalElement {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_row(
         &self,
         row: &RowSnapshot,
+        styled: &mut Vec<(u16, u16, CellLook)>,
         origin: Point<Pixels>,
         m: Metrics,
         block_cursor_col: Option<u16>,
@@ -166,7 +212,7 @@ impl TerminalElement {
         cx: &mut App,
     ) {
         let default_bg = self.theme.bg();
-        let mut styled: Vec<(u16, u16, CellLook)> = Vec::with_capacity(row.cells.len());
+        styled.clear();
         let mut col = 0u16;
         for cell in &row.cells {
             let width = if cell.wide { 2 } else { 1 };
@@ -177,7 +223,7 @@ impl TerminalElement {
 
         // Backgrounds, merging neighbours of one colour.
         let mut run: Option<(u16, u16, Hsla)> = None;
-        for &(col, width, ref look) in &styled {
+        for &(col, width, look) in styled.iter() {
             match &mut run {
                 Some((_, end, bg)) if *end == col && *bg == look.bg => *end += width,
                 _ => {
@@ -192,7 +238,7 @@ impl TerminalElement {
             paint_bg(r, default_bg, origin, m, window);
         }
 
-        for piece in row_pieces(&row.cells, &styled) {
+        for piece in row_pieces(&row.cells, styled, &self.fonts) {
             let line = window.text_system().shape_line(
                 SharedString::from(piece.text),
                 self.font_size,
@@ -202,10 +248,10 @@ impl TerminalElement {
             let at = point(origin.x + m.cell_w * f32::from(piece.start_col), origin.y);
             let _ = line.paint(at, m.line_h, window, cx);
         }
-        paint_underlines(&styled, origin, m, window);
+        paint_underlines(styled, origin, m, window);
     }
 
-    /// Resolved colours and font of a cell.
+    /// Resolved colours and font face of a cell.
     fn look(&self, cell: &Cell, block_cursor: bool) -> CellLook {
         let s = &cell.style;
         let mut fg = self.theme.resolve(s.fg, true);
@@ -228,17 +274,10 @@ impl TerminalElement {
             Color::Default => fg,
             c => self.theme.resolve(c, true),
         };
-        let mut font = self.font.clone();
-        if s.bold {
-            font.weight = FontWeight::BOLD;
-        }
-        if s.italic {
-            font.style = FontStyle::Italic;
-        }
         CellLook {
             fg,
             bg,
-            font,
+            font: TermFonts::variant(s.bold, s.italic),
             underline: s.underline,
             underline_color,
             strikeout: s.strikeout,
@@ -246,21 +285,24 @@ impl TerminalElement {
     }
 }
 
-#[derive(Clone, PartialEq)]
+/// A cell's resolved look: `Copy`, with the face as an index into
+/// [`TermFonts`] (#224).
+#[derive(Clone, Copy, PartialEq)]
 struct CellLook {
     fg: Hsla,
     bg: Hsla,
-    font: Font,
+    /// [`TermFonts::variant`].
+    font: u8,
     underline: Underline,
     underline_color: Hsla,
     strikeout: bool,
 }
 
 impl CellLook {
-    fn run(&self, len: usize) -> TextRun {
+    fn run(&self, len: usize, fonts: &TermFonts) -> TextRun {
         TextRun {
             len,
-            font: self.font.clone(),
+            font: fonts.get(self.font).clone(),
             color: self.fg,
             background_color: None,
             // Double, dotted and dashed are painted after the text.
@@ -298,7 +340,7 @@ struct Piece {
 /// the previous font run whenever colour and decorations match, without
 /// looking at the run's font, so bold or italic next to a same-coloured
 /// run would take that run's font.
-fn row_pieces(cells: &[Cell], styled: &[(u16, u16, CellLook)]) -> Vec<Piece> {
+fn row_pieces(cells: &[Cell], styled: &[(u16, u16, CellLook)], fonts: &TermFonts) -> Vec<Piece> {
     let end = cells
         .iter()
         .rposition(|c| {
@@ -307,17 +349,17 @@ fn row_pieces(cells: &[Cell], styled: &[(u16, u16, CellLook)]) -> Vec<Piece> {
         .map_or(0, |i| i + 1);
     let mut out = Vec::new();
     let mut seg = Segment::default();
-    for (cell, &(col, _, ref look)) in cells[..end].iter().zip(styled) {
+    for (cell, &(col, _, look)) in cells[..end].iter().zip(styled) {
         if cell.wide || cell.extra.is_some() {
             seg.flush(true, &mut out);
             let mut alone = Segment::default();
-            alone.push(cell, col, look);
+            alone.push(cell, col, look, fonts);
             alone.flush(false, &mut out);
         } else {
-            if seg.last.as_ref().is_some_and(|l| l.font != look.font) {
+            if seg.last.is_some_and(|l| l.font != look.font) {
                 seg.flush(true, &mut out);
             }
-            seg.push(cell, col, look);
+            seg.push(cell, col, look, fonts);
         }
     }
     seg.flush(true, &mut out);
@@ -334,7 +376,7 @@ struct Segment {
 }
 
 impl Segment {
-    fn push(&mut self, cell: &Cell, col: u16, look: &CellLook) {
+    fn push(&mut self, cell: &Cell, col: u16, look: CellLook, fonts: &TermFonts) {
         if self.text.is_empty() {
             self.start_col = col;
         }
@@ -348,7 +390,7 @@ impl Segment {
             }
         }
         let len = self.text.len() - before;
-        let same = self.last.as_ref().is_some_and(|l| {
+        let same = self.last.is_some_and(|l| {
             l.fg == look.fg
                 && l.font == look.font
                 && l.underline == look.underline
@@ -358,8 +400,8 @@ impl Segment {
         match self.runs.last_mut() {
             Some(run) if same => run.len += len,
             _ => {
-                self.runs.push(look.run(len));
-                self.last = Some(look.clone());
+                self.runs.push(look.run(len, fonts));
+                self.last = Some(look);
             }
         }
     }
@@ -408,7 +450,7 @@ fn paint_underlines(
             ));
         }
     };
-    for &(col, width, ref look) in styled {
+    for &(col, width, look) in styled {
         if underline::drawn_with_text(look.underline) {
             if let Some(s) = span.take() {
                 paint(s, window);
@@ -498,7 +540,7 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) -> (Metrics, Hitbox) {
         let ts = window.text_system();
-        let font_id = ts.resolve_font(&self.font);
+        let font_id = ts.resolve_font(self.fonts.regular());
         let cell_w = ts
             .advance(font_id, self.font_size, 'm')
             .map_or(self.font_size * 0.6, |a| a.width);
@@ -573,7 +615,8 @@ impl Element for TerminalElement {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
         // The lock is held only for the copy; shaping happens after.
-        let snap = self.snapshot();
+        let PaintBufs { rows, mut styled } = std::mem::take(&mut self.bufs);
+        let snap = self.snapshot(rows);
         if bench::watches(self.pane) {
             let count = snap.rows.iter().map(|r| bench::count_key(&r.cells)).sum();
             bench::painted(self.pane, count, window);
@@ -587,7 +630,7 @@ impl Element for TerminalElement {
                 let block_col = block_cursor
                     .filter(|c| usize::from(c.row) == i)
                     .map(|c| c.col);
-                self.paint_row(row, origin, m, block_col, window, cx);
+                self.paint_row(row, &mut styled, origin, m, block_col, window, cx);
                 if let Some((from, to)) = row.link {
                     let at = point(
                         origin.x + m.cell_w * f32::from(from),
@@ -630,7 +673,14 @@ impl Element for TerminalElement {
             let chip = snap
                 .new_output
                 .then(|| self.paint_chip(bounds, m, window, cx));
-            self.view.update(cx, |view, _| view.chip = chip);
+            let bufs = PaintBufs {
+                rows: snap.rows,
+                styled,
+            };
+            self.view.update(cx, |view, _| {
+                view.chip = chip;
+                view.paint_bufs = bufs;
+            });
         });
     }
 }
@@ -701,7 +751,7 @@ impl TerminalElement {
         let fg = self.theme.fg();
         let run = TextRun {
             len: marked.len(),
-            font: self.font.clone(),
+            font: self.fonts.regular().clone(),
             color: fg,
             background_color: None,
             underline: Some(UnderlineStyle {
@@ -763,7 +813,7 @@ impl TerminalElement {
         let text = "↓ New output".to_owned();
         let run = TextRun {
             len: text.len(),
-            font: self.font.clone(),
+            font: self.fonts.regular().clone(),
             color: self.theme.fg(),
             background_color: None,
             underline: None,
@@ -833,20 +883,13 @@ mod tests {
     use fleet_term::{Cell, CellStyle, Underline};
     use gpui::{FontStyle, FontWeight, font, hsla};
 
-    use super::{CellLook, row_pieces};
+    use super::{CellLook, TermFonts, row_pieces};
 
     fn look(bold: bool, italic: bool) -> CellLook {
-        let mut f = font("Menlo");
-        if bold {
-            f.weight = FontWeight::BOLD;
-        }
-        if italic {
-            f.style = FontStyle::Italic;
-        }
         CellLook {
             fg: hsla(0., 0., 1., 1.),
             bg: hsla(0., 0., 0., 1.),
-            font: f,
+            font: TermFonts::variant(bold, italic),
             underline: Underline::None,
             underline_color: hsla(0., 0., 1., 1.),
             strikeout: false,
@@ -883,7 +926,7 @@ mod tests {
     fn same_coloured_runs_in_other_fonts_are_shaped_apart() {
         // `\e[3mit\e[0m pl` and `pl \e[1mbo\e[0m`: one colour throughout.
         let (cells, styled) = row("it pl bo BI", "ii....bb.BB");
-        let pieces = row_pieces(&cells, &styled);
+        let pieces = row_pieces(&cells, &styled, &TermFonts::new(font("Menlo")));
         let got: Vec<(u16, &str, FontWeight, FontStyle)> = pieces
             .iter()
             .map(|p| {
@@ -907,5 +950,32 @@ mod tests {
             ]
         );
         assert!(pieces.iter().all(|p| p.grid));
+    }
+
+    #[test]
+    fn the_four_faces_are_resolved_from_the_base_font() {
+        let fonts = TermFonts::new(font("Menlo"));
+        let face = |bold, italic| {
+            let f = fonts.get(TermFonts::variant(bold, italic));
+            (f.family.to_string(), f.weight, f.style)
+        };
+        let menlo = || "Menlo".to_owned();
+        assert_eq!(
+            face(false, false),
+            (menlo(), FontWeight::NORMAL, FontStyle::Normal)
+        );
+        assert_eq!(
+            face(true, false),
+            (menlo(), FontWeight::BOLD, FontStyle::Normal)
+        );
+        assert_eq!(
+            face(false, true),
+            (menlo(), FontWeight::NORMAL, FontStyle::Italic)
+        );
+        assert_eq!(
+            face(true, true),
+            (menlo(), FontWeight::BOLD, FontStyle::Italic)
+        );
+        assert!(fonts.regular() == fonts.get(0));
     }
 }

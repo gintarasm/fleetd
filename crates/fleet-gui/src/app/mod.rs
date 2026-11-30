@@ -59,6 +59,7 @@ pub use connect::{
     switch_fleetd, switch_target,
 };
 pub use keymap::{CommandPalette, bind_keys, to_key};
+pub use native::{glass_available, reduce_transparency};
 pub use pane_view::{InputSink, PaneChrome, PaneView, grid_size};
 pub use picker_view::{PickerEvent, PickerView};
 pub use settings_window::{

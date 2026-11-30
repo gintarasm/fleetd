@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args as ClapArgs, Subcommand};
 use fleet_client::names::NAME_LABEL;
 use fleet_client::projects::{
-    LS_ACTION, PROJECT_LABEL, Project, parse_projects, project_of_agent, stamp_for,
+    LS_ACTION, PROJECT_LABEL, Project, parse_listing, parse_projects, project_of_agent, stamp_for,
 };
 use fleet_client::tree::PARENT_LABEL;
 use fleet_client::{Connection, Error, Result};
@@ -149,6 +149,15 @@ pub fn filter(
         .collect())
 }
 
+/// An agent's listed cwd as the daemon's spawn hook compares it (ADR
+/// 0144): its real path when it exists, else as listed, so `..` or a
+/// relative path is in no project (never resolved by name).
+pub fn daemon_dir(cwd: &str) -> String {
+    std::fs::canonicalize(cwd)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| cwd.to_owned())
+}
+
 /// `path` as the node will run in it: its real path when it exists
 /// (symlinks and `..` resolved by the filesystem, as the process's cwd
 /// will be), else absolute with `.` and `..` resolved by name. `fleet`
@@ -172,16 +181,23 @@ pub fn real_dir(here: &Path, path: &Path) -> PathBuf {
 /// `GitInfo`. Best effort: an old daemon or no projects labels nothing,
 /// and a failed label is a warning (an unlabelled agent is still placed
 /// by its folder).
+///
+/// The fallback for an older daemon only: a daemon with the workflows'
+/// spawn hook (ADR 0144) stamps `project` itself before the agent starts
+/// and says so in `projects.ls` (`stamps_at_spawn`); then this does
+/// nothing, so the two can never disagree.
 pub fn stamp_spawned(client: &mut Connection, agent: &AgentInfo) {
     if agent.labels.contains_key(PROJECT_LABEL) || agent.labels.contains_key(PARENT_LABEL) {
         return;
     }
-    let Ok(projects) = fetch(client) else {
+    let Ok(listing) = ls_json(client).and_then(|j| parse_listing(&j).map_err(Error::Protocol))
+    else {
         return;
     };
-    if projects.is_empty() {
+    if listing.stamps_at_spawn || listing.projects.is_empty() {
         return;
     }
+    let projects = listing.projects;
     let selector = agent
         .labels
         .get(NAME_LABEL)
@@ -192,8 +208,8 @@ pub fn stamp_spawned(client: &mut Connection, agent: &AgentInfo) {
         _ => None,
     };
     let info = listed.as_ref().unwrap_or(agent);
-    let cwd = real_dir(Path::new("/"), Path::new(&info.cwd));
-    let Some(project) = stamp_for(info, &cwd.to_string_lossy(), &projects) else {
+    let cwd = daemon_dir(&info.cwd);
+    let Some(project) = stamp_for(info, &cwd, &projects) else {
         return;
     };
     let req = SetLabels {
@@ -321,6 +337,35 @@ fn render_list(projects: &[Project]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fallback_resolves_a_cwd_as_the_daemon_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap();
+        let link = real.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(daemon_dir(&link.to_string_lossy()), real.to_string_lossy());
+        // Missing: as listed, never resolved by name, so `..` and a
+        // relative cwd stay in no project, as on the daemon.
+        let gone = format!("{}/gone/../x", real.display());
+        assert_eq!(daemon_dir(&gone), gone);
+        let ps = vec![Project {
+            name: "p".into(),
+            folders: vec![real.to_string_lossy().into_owned()],
+            default_folder: None,
+            aliases: vec![],
+        }];
+        let at = |cwd: &str| {
+            let a = AgentInfo {
+                cwd: cwd.into(),
+                ..Default::default()
+            };
+            stamp_for(&a, &daemon_dir(cwd), &ps).map(str::to_owned)
+        };
+        assert_eq!(at(&gone), None);
+        assert_eq!(at("rel/x"), None);
+        assert_eq!(at(&link.to_string_lossy()), Some("p".into()));
+    }
 
     #[test]
     fn folders_keep_tilde_and_absolutes_and_resolve_relatives() {

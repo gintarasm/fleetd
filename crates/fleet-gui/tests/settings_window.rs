@@ -115,10 +115,13 @@ fn window_opacity_tints_the_window(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
     show(cx, &s, "settings-section-Appearance");
+    if fleet_gui::app::reduce_transparency() {
+        return; // The window is opaque: the slider is off.
+    }
     let before = s.app.read_with(cx, |a, _| a.theme().window.a);
-    click(cx, &s, "opacity-up");
+    click_slider(cx, &s, "opacity-slider", 1.0);
     let after = s.app.read_with(cx, |a, _| a.theme().window.a);
-    assert_eq!(config(cx, &s).window_opacity, 0.86);
+    assert_eq!(config(cx, &s).window_opacity, 1.0);
     assert!(after > before, "{before} -> {after}");
 }
 
@@ -424,9 +427,14 @@ fn arrows_pick_choices_and_step_steppers(cx: &mut TestAppContext) {
     assert_eq!(config(cx, &s).cursor_blink, BlinkChoice::Off);
     press(cx, &s, "left");
     assert_eq!(config(cx, &s).cursor_blink, BlinkChoice::On);
-    // Shift-Tab past the sidebar wraps to the last stop: Option as Meta.
+    // Shift-Tab past the sidebar wraps to the last stops: Open config.toml,
+    // then Option as Meta.
     let before = config(cx, &s).option_as_meta;
-    press(cx, &s, "shift-tab shift-tab shift-tab shift-tab left");
+    press(
+        cx,
+        &s,
+        "shift-tab shift-tab shift-tab shift-tab shift-tab left",
+    );
     let after = config(cx, &s).option_as_meta;
     if after == before {
         press(cx, &s, "right");
@@ -589,4 +597,290 @@ fn roles_section_lists_roles_with_their_load_errors(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("role-error-1").is_some());
     assert!(vcx.debug_bounds("role-error-0").is_none());
     assert!(vcx.debug_bounds("role-row-2").is_some());
+}
+
+/// Clicks `selector`'s track at `fraction` of its width.
+fn click_slider(cx: &mut TestAppContext, s: &Setup, selector: &'static str, fraction: f32) {
+    let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+    vcx.run_until_parked();
+    let b = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is drawn"));
+    let at = point(
+        b.origin.x + b.size.width * fraction.clamp(0.0, 0.999),
+        b.center().y,
+    );
+    vcx.simulate_click(at, Modifiers::none());
+    vcx.run_until_parked();
+}
+
+/// The names of `GuiConfig`'s fields, as serde reads them.
+fn gui_config_fields() -> &'static [&'static str] {
+    use serde::de::{Error, Visitor};
+    struct Capture<'a>(&'a mut &'static [&'static str]);
+    impl<'de> serde::Deserializer<'de> for Capture<'_> {
+        type Error = serde::de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(Error::custom("only the fields"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            Err(Error::custom("captured"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+    let mut fields: &'static [&'static str] = &[];
+    let _ = <GuiConfig as serde::Deserialize>::deserialize(Capture(&mut fields));
+    assert!(!fields.is_empty(), "GuiConfig's fields are read");
+    fields
+}
+
+/// Every `[gui]` key has a control in Settings (#258); `presets` is left
+/// out on purpose (Roles supersede them, #256).
+#[gpui::test]
+fn every_gui_config_field_has_a_control(cx: &mut TestAppContext) {
+    const LEFT_OUT: [&str; 1] = ["presets"];
+    // The field, the section that shows it, and its row.
+    const CONTROLS: [(&str, &str, &str); 20] = [
+        ("confirm_kill", "General", "confirm-kill"),
+        ("notifications", "General", "notifications"),
+        ("celebrate", "General", "celebrate"),
+        ("agent_clipboard", "General", "agent-clipboard"),
+        ("focus_mode", "General", "focus-mode"),
+        ("reduce_motion", "General", "motion"),
+        ("theme", "Appearance", "theme"),
+        ("glass", "Appearance", "glass"),
+        ("blur", "Appearance", "blur"),
+        ("window_opacity", "Appearance", "opacity"),
+        ("agent_emoji", "Appearance", "agent-marks"),
+        ("font_family", "Terminal", "font-family"),
+        ("font_size", "Terminal", "font-size"),
+        ("cursor_blink", "Terminal", "cursor-blink"),
+        ("option_as_meta", "Terminal", "option-as-meta"),
+        ("default_command", "Agents", "default-command"),
+        ("default_dir", "Agents", "default-folder"),
+        ("editor", "Agents", "editor"),
+        ("connection", "Agents", "connection"),
+        ("presets", "", ""),
+    ];
+    let fields = gui_config_fields();
+    for f in fields {
+        assert!(
+            CONTROLS.iter().any(|(name, ..)| name == f),
+            "[gui] {f} has no control in Settings (add one, or a row here)"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    let view = s.settings.root(cx).unwrap();
+    for (field, section, row) in CONTROLS {
+        assert!(fields.contains(&field), "{field} is not a GuiConfig field");
+        if LEFT_OUT.contains(&field) {
+            continue;
+        }
+        let section = Section::ALL
+            .into_iter()
+            .find(|s| s.title() == section)
+            .unwrap();
+        view.update(cx, |w, cx| w.show_section(section, cx));
+        let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+        vcx.run_until_parked();
+        let selector: &'static str = Box::leak(format!("settings-row-{row}").into_boxed_str());
+        assert!(
+            vcx.debug_bounds(selector).is_some(),
+            "[gui] {field}: no {selector} in {section:?}"
+        );
+    }
+}
+
+/// Blur and Window opacity are sliders with their value beside them; a
+/// click sets the value under it, the arrow keys step it (#258).
+#[gpui::test]
+fn blur_and_opacity_are_sliders_with_their_value_shown(cx: &mut TestAppContext) {
+    if fleet_gui::app::reduce_transparency() {
+        return; // Both are off while the window is opaque.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Appearance");
+    let shown = |cx: &mut TestAppContext, value: &'static str| {
+        s.settings
+            .read_with(cx, |w, cx| w.slider_label(value, cx))
+            .unwrap()
+    };
+    assert_eq!(shown(cx, "blur"), "40 pt");
+    assert_eq!(shown(cx, "opacity"), "84 %");
+    click_slider(cx, &s, "blur-slider", 1.0);
+    assert_eq!(config(cx, &s).blur, 80.0);
+    assert_eq!(shown(cx, "blur"), "80 pt");
+    click_slider(cx, &s, "blur-slider", 0.25);
+    assert_eq!(config(cx, &s).blur, 20.0);
+    assert_eq!(load_config(dir.path()).unwrap().blur, 20.0);
+    click_slider(cx, &s, "opacity-slider", 0.0);
+    assert_eq!(config(cx, &s).window_opacity, 0.76);
+    assert_eq!(shown(cx, "opacity"), "76 %");
+    // The sidebar, Theme, Liquid glass (when it takes the keyboard), Blur.
+    let stops = if fleet_gui::app::glass_available() {
+        "tab tab tab tab"
+    } else {
+        "tab tab tab"
+    };
+    press(cx, &s, stops);
+    press(cx, &s, "right up");
+    assert_eq!(config(cx, &s).blur, 40.0);
+    press(cx, &s, "left");
+    assert_eq!(config(cx, &s).blur, 30.0);
+}
+
+/// Agents › Open files with writes `[gui] editor`, and open panes use it
+/// for the next ⌘-click at once (#258).
+#[gpui::test]
+fn the_editor_field_writes_its_key_and_panes_follow(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Agents");
+    let view = s.settings.root(cx).unwrap();
+    view.update(cx, |w, cx| {
+        w.set_field_text(TextSetting::Editor, " zed ".into(), cx);
+        w.commit(TextSetting::Editor, cx);
+    });
+    assert_eq!(config(cx, &s).editor, "zed");
+    assert_eq!(load_config(dir.path()).unwrap().editor, "zed");
+    let shown = view.read_with(cx, |w, cx| w.field_text(TextSetting::Editor, cx));
+    assert_eq!(shown, "zed");
+    let pane = s.app.read_with(cx, |a, _| a.focused());
+    let editor = s.app.read_with(cx, |a, cx| {
+        a.pane_view(pane)
+            .expect("pane")
+            .read(cx)
+            .editor()
+            .to_owned()
+    });
+    assert_eq!(editor, "zed", "the open pane follows at once");
+    // A line that does not parse is shown, not applied.
+    view.update(cx, |w, cx| {
+        w.set_field_text(TextSetting::Editor, "code 'r".into(), cx);
+        w.commit(TextSetting::Editor, cx);
+    });
+    assert!(view.read_with(cx, |w, _| w.field_error(TextSetting::Editor).is_some()));
+    assert_eq!(config(cx, &s).editor, "zed");
+    view.update(cx, |w, cx| {
+        w.set_field_text(TextSetting::Editor, String::new(), cx);
+        w.commit(TextSetting::Editor, cx);
+    });
+    assert_eq!(config(cx, &s).editor, "");
+}
+
+/// Appearance › Agent marks picks colours or emoji (`agent_emoji`), which
+/// the workspace reads as it draws (#258).
+#[gpui::test]
+fn agent_marks_write_agent_emoji(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Appearance");
+    click(cx, &s, "agent-marks-Emoji");
+    assert!(config(cx, &s).agent_emoji);
+    assert!(load_config(dir.path()).unwrap().agent_emoji);
+    click(cx, &s, "agent-marks-Colour");
+    assert!(!config(cx, &s).agent_emoji);
+}
+
+/// Agents › Connection shows where the app is connected, read-only, with
+/// Change… (#258); Open config.toml sits under the sidebar, locally only.
+#[gpui::test]
+fn connection_row_and_open_config_show_the_target(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Agents");
+    let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("connection-change").is_some());
+    assert!(vcx.debug_bounds("open-config").is_some());
+    let shown = s
+        .settings
+        .read_with(&vcx, |w, cx| w.connection_label(cx))
+        .unwrap();
+    assert_eq!(shown, "fleetd on this Mac");
+}
+
+#[gpui::test]
+fn open_config_is_left_out_for_a_remote_fleetd(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = cx.new(|cx| {
+        AppState::without_session(
+            Target::Ssh {
+                dest: "me@box".into(),
+            },
+            dir.path().to_owned(),
+            GuiConfig::default(),
+            Theme::dark(),
+            cx,
+        )
+    });
+    cx.update(|cx| AppState::install(app.clone(), cx));
+    let state = app.clone();
+    let _ws = cx.add_window(|window, cx| Workspace::new(state, window, cx));
+    cx.update(open_settings);
+    cx.run_until_parked();
+    let settings = cx.update(|cx| settings_window(cx)).unwrap();
+    settings
+        .update(cx, |w, _, cx| w.show_section(Section::Agents, cx))
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(settings.into(), cx);
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("open-config").is_none());
+    assert!(vcx.debug_bounds("connection-change").is_some());
+    let shown = settings
+        .read_with(&vcx, |w, cx| w.connection_label(cx))
+        .unwrap();
+    assert_eq!(shown, "me@box");
+}
+
+/// Open config.toml opens the file in `[gui] editor`, or the default text
+/// editor; a missing file is made first, so there is one to open (#258).
+#[gpui::test]
+fn open_config_opens_the_file_in_the_editor(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    let opened: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let log = opened.clone();
+    s.settings
+        .update(cx, |w, _, _| {
+            w.set_opener(move |argv, _| log.lock().unwrap().push(argv));
+        })
+        .unwrap();
+    let path = dir
+        .path()
+        .join("config.toml")
+        .to_string_lossy()
+        .into_owned();
+    click(cx, &s, "open-config");
+    assert!(dir.path().join("config.toml").exists(), "made to be opened");
+    assert_eq!(
+        opened.lock().unwrap().last().unwrap(),
+        &["open".to_owned(), "-t".to_owned(), path.clone()]
+    );
+    s.app.update(cx, |a, cx| {
+        a.change_settings(
+            vec![fleet_gui::core::settings::Change::Editor("zed".into())],
+            cx,
+        )
+        .unwrap()
+    });
+    click(cx, &s, "open-config");
+    assert_eq!(
+        opened.lock().unwrap().last().unwrap(),
+        &["zed".to_owned(), path]
+    );
+    assert!(load_config(dir.path()).is_ok());
 }

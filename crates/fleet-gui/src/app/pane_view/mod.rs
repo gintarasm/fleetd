@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyView, AnyWindowHandle, Bounds, ClipboardEntry, ClipboardItem, Context, EventEmitter,
-    ExternalPaths, FocusHandle, Font, Image, KeyDownEvent, Pixels, Point, Size, Subscription, Task,
+    ExternalPaths, FocusHandle, Image, KeyDownEvent, Pixels, Point, Size, Subscription, Task,
     Window, px,
 };
 
@@ -22,6 +22,7 @@ use crate::app::keymap::{
     SelectAll, to_key,
 };
 use crate::app::native;
+use crate::app::terminal_element::{PaintBufs, TermFonts};
 use crate::core::config::GuiConfig;
 use crate::core::cursor_blink::{Blink, BlinkChoice};
 use crate::core::drop_paste::{
@@ -140,8 +141,11 @@ pub struct PaneView {
     sink: Arc<dyn InputSink>,
     focus: FocusHandle,
     option_as_meta: OptionAsMeta,
-    font: Font,
+    /// The terminal font's four faces, resolved when the font changes.
+    fonts: Arc<TermFonts>,
     font_size: Pixels,
+    /// The terminal element's buffers, kept between frames (#224).
+    pub(crate) paint_bufs: PaintBufs,
     /// IME preedit text, not yet sent.
     marked: Option<String>,
     marked_selection: Option<Range<usize>>,
@@ -225,7 +229,7 @@ pub struct PaneView {
 
 /// Runs `argv` detached; when it cannot start (an editor not on the app's
 /// `PATH`), opens the file in the default text editor instead.
-fn spawn_opener(argv: Vec<String>, fallback: Vec<String>) {
+pub(crate) fn spawn_opener(argv: Vec<String>, fallback: Vec<String>) {
     let run = |argv: &[String]| {
         std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -263,8 +267,9 @@ impl PaneView {
             sink,
             focus: cx.focus_handle(),
             option_as_meta: config.option_as_meta,
-            font: terminal_font(&config.font_family, cx),
+            fonts: Arc::new(TermFonts::new(terminal_font(&config.font_family, cx))),
             font_size: px(config.font_size),
+            paint_bufs: PaintBufs::default(),
             marked: None,
             marked_selection: None,
             layout: None,
@@ -316,7 +321,7 @@ impl PaneView {
     /// font, as the grid lays it out.
     pub fn cell_size(&self, size: f32, window: &Window) -> (f32, f32) {
         let ts = window.text_system();
-        let font_id = ts.resolve_font(&self.font);
+        let font_id = ts.resolve_font(self.fonts.regular());
         let size = px(size);
         let cell_w = ts
             .advance(font_id, size, 'm')
@@ -386,17 +391,24 @@ impl PaneView {
     /// once (the next layout resizes the grid if the cells changed).
     pub fn apply_config(&mut self, config: &GuiConfig, cx: &mut Context<Self>) {
         self.option_as_meta = config.option_as_meta;
+        // The next ⌘-click opens with it.
+        self.editor.clone_from(&config.editor);
         if self.cursor_blink != config.cursor_blink {
             self.cursor_blink = config.cursor_blink;
             cx.notify();
         }
         let font = terminal_font(&config.font_family, cx);
         let font_size = px(config.font_size);
-        if font != self.font || font_size != self.font_size {
-            self.font = font;
+        if &font != self.fonts.regular() || font_size != self.font_size {
+            self.fonts = Arc::new(TermFonts::new(font));
             self.font_size = font_size;
             cx.notify();
         }
+    }
+
+    /// The command line ⌘-clicked files open with (`[gui] editor`).
+    pub fn editor(&self) -> &str {
+        &self.editor
     }
 
     /// The terminal font size, in points.

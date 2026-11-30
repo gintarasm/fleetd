@@ -55,16 +55,26 @@ impl Project {
     }
 }
 
-#[derive(Deserialize)]
-struct Listing {
-    projects: Vec<Project>,
+/// `projects.ls`'s JSON document.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Listing {
+    pub projects: Vec<Project>,
+    /// The daemon stamps `project` on the user's spawns itself (ADR 0144):
+    /// a client must not stamp after the spawn. Absent from an older
+    /// daemon's answer.
+    #[serde(default)]
+    pub stamps_at_spawn: bool,
+}
+
+/// `projects.ls`'s JSON.
+pub fn parse_listing(json: &str) -> Result<Listing, String> {
+    serde_json::from_str::<Listing>(json)
+        .map_err(|e| format!("projects.ls answered something unreadable: {e}"))
 }
 
 /// The projects in `projects.ls`'s JSON.
 pub fn parse_projects(json: &str) -> Result<Vec<Project>, String> {
-    serde_json::from_str::<Listing>(json)
-        .map(|l| l.projects)
-        .map_err(|e| format!("projects.ls answered something unreadable: {e}"))
+    parse_listing(json).map(|l| l.projects)
 }
 
 /// The components of an absolute path, `.` and empty ones dropped; `None`
@@ -106,7 +116,8 @@ fn holding<'a>(path: &str, projects: &'a [Project]) -> Option<&'a str> {
 
 /// The project of a folder (rules 2–3): the one holding `dir`, else the
 /// one holding `main_checkout` (empty: not in a repository). Used to stamp
-/// `project=` on a user's spawn.
+/// `project=` on a user's spawn; the daemon's projects workflow has the
+/// same rules (`fleet_workflow::projects::project_for_dir`, ADR 0144).
 pub fn project_for_dir<'a>(
     dir: &str,
     main_checkout: &str,
@@ -145,6 +156,13 @@ pub fn project_of_agent<'a>(agent: &AgentInfo, projects: &'a [Project]) -> Optio
 /// parent's project instead), placed by `real_cwd` (its cwd as a real
 /// path, when the client can resolve one; else its cwd) or its
 /// repository's main checkout. The CLI and the GUI both decide with this.
+///
+/// The clients' stamping after the spawn is the fallback for an older
+/// daemon: a daemon with the workflows' spawn hook (ADR 0144) stamps
+/// `project` itself before the agent starts and says so in `projects.ls`
+/// ([`Listing::stamps_at_spawn`]); a client then does not stamp at all.
+/// `real_cwd` should be resolved as that daemon would: the cwd's real
+/// path when it exists, else the cwd as listed.
 pub fn stamp_for<'a>(
     agent: &AgentInfo,
     real_cwd: &str,
@@ -343,5 +361,15 @@ mod tests {
         assert_eq!(ps[2].default_folder, None);
         assert!(parse_projects("{}").is_err());
         assert!(parse_projects("nope").is_err());
+    }
+
+    #[test]
+    fn a_listing_says_whether_the_daemon_stamps() {
+        let new = r#"{"projects":[],"stamps_at_spawn":true}"#;
+        assert!(parse_listing(new).unwrap().stamps_at_spawn);
+        let old = r#"{"projects":[{"name":"a","folders":["/a"]}]}"#;
+        let l = parse_listing(old).unwrap();
+        assert!(!l.stamps_at_spawn);
+        assert_eq!(parse_projects(old).unwrap(), l.projects);
     }
 }

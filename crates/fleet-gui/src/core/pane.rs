@@ -243,6 +243,12 @@ impl PaneModel {
         self.term.take_bell()
     }
 
+    /// The text the agent last asked to copy with OSC 52 since the last
+    /// call; clears it (ADR 0168).
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.term.take_clipboard()
+    }
+
     /// The agent's grid was resized.
     pub fn on_resized(&mut self, cols: u16, rows: u16) {
         self.term.resize(cols, rows);
@@ -921,6 +927,16 @@ mod tests {
         pane.on_output(b"waiting\x07");
         assert!(pane.take_bell());
         assert!(!pane.take_bell());
+    }
+
+    #[test]
+    fn take_clipboard_gives_an_osc52_store_once() {
+        let mut pane = pane();
+        pane.on_attached(&attach_ok(20, 5, &[], 0));
+        assert_eq!(pane.take_clipboard(), None);
+        pane.on_output(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(pane.take_clipboard().as_deref(), Some("hello"));
+        assert_eq!(pane.take_clipboard(), None);
     }
 
     fn history_texts(pane: &PaneModel) -> Vec<String> {
