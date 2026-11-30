@@ -61,7 +61,9 @@ pub use connect::{
 pub use keymap::{CommandPalette, bind_keys, to_key};
 pub use pane_view::{InputSink, PaneChrome, PaneView, grid_size};
 pub use picker_view::{PickerEvent, PickerView};
-pub use settings_window::{SettingsWindow, TextSetting, open_settings, settings_window};
+pub use settings_window::{
+    SettingsWindow, TextSetting, open_settings, open_settings_at, settings_window,
+};
 pub use split_chooser::{ChooserEvent, SplitChooserView};
 pub use terminal_element::TerminalElement;
 pub use theme::Theme;

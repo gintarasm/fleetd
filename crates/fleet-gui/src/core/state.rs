@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::layout::{Layout, SavedLayout};
+use super::settings::Section;
 use super::sidebar::GroupBy;
 use super::tabs::{SavedTabs, Tabs};
 use super::target::Target;
@@ -62,6 +63,46 @@ pub struct GuiState {
     /// that do not parse are dropped.
     #[serde(deserialize_with = "lenient_names")]
     pub current_project: BTreeMap<String, String>,
+    /// The Settings section shown last (ADR 0163): Settings opens on it.
+    /// One this build does not know reads as none.
+    #[serde(deserialize_with = "lenient_option")]
+    pub settings_section: Option<Section>,
+    /// The Settings window's frame when it last moved or was resized
+    /// (ADR 0163). A malformed one reads as none.
+    #[serde(deserialize_with = "lenient_option")]
+    pub settings_frame: Option<SavedFrame>,
+}
+
+/// A window's frame in points: its top-left corner, relative to its
+/// display's, and its size.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedFrame {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// The display's UUID; empty when unknown.
+    #[serde(default)]
+    pub display: String,
+}
+
+impl SavedFrame {
+    /// The frame grown to at least `width` × `height` (a window's
+    /// minimum size), its corner kept.
+    pub fn at_least(self, width: f32, height: f32) -> SavedFrame {
+        SavedFrame {
+            width: self.width.max(width),
+            height: self.height.max(height),
+            ..self
+        }
+    }
+}
+
+fn lenient_option<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    let raw = toml::Value::deserialize(d)?;
+    Ok(raw.try_into().ok())
 }
 
 fn lenient_names<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
@@ -384,6 +425,62 @@ mod tests {
         let loaded = GuiState::load(dir.path());
         assert_eq!(loaded.sidebar_group_by, GroupBy::Folder);
         assert_eq!(loaded.recent_dirs["local"], ["/w"]);
+    }
+
+    /// Settings remembers its last section and frame (ADR 0163); an
+    /// unknown section or a malformed frame reads as none.
+    #[test]
+    fn the_settings_section_and_frame_roundtrip_and_bad_ones_are_dropped() {
+        use crate::core::settings::Section;
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = GuiState::load(dir.path());
+        assert_eq!(loaded.settings_section, None);
+        assert_eq!(loaded.settings_frame, None);
+        let s = GuiState {
+            settings_section: Some(Section::Terminal),
+            settings_frame: Some(SavedFrame {
+                x: 10.0,
+                y: 20.0,
+                width: 800.0,
+                height: 600.0,
+                display: "D1".into(),
+            }),
+            ..GuiState::default()
+        };
+        s.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("gui-state.toml")).unwrap();
+        assert!(text.contains("settings_section = \"terminal\""), "{text}");
+        assert_eq!(GuiState::load(dir.path()), s);
+        std::fs::write(
+            dir.path().join("gui-state.toml"),
+            "settings_section = \"behaviour\"\nsettings_frame = 3\nrecent_dirs = { local = [\"/w\"] }\n",
+        )
+        .unwrap();
+        let loaded = GuiState::load(dir.path());
+        assert_eq!(loaded.settings_section, None);
+        assert_eq!(loaded.settings_frame, None);
+        assert_eq!(loaded.recent_dirs["local"], ["/w"]);
+    }
+
+    #[test]
+    fn a_saved_frame_grows_to_the_minimum_size() {
+        let f = SavedFrame {
+            x: 5.0,
+            y: 6.0,
+            width: 300.0,
+            height: 900.0,
+            display: String::new(),
+        };
+        assert_eq!(
+            f.at_least(680.0, 480.0),
+            SavedFrame {
+                x: 5.0,
+                y: 6.0,
+                width: 680.0,
+                height: 900.0,
+                display: String::new(),
+            }
+        );
     }
 
     #[test]

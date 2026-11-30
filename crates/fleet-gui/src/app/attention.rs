@@ -1,10 +1,11 @@
 //! Getting your attention from outside the window (ADR 0042): the Dock
 //! badge and macOS notifications (`UNUserNotificationCenter`). A click on
-//! a notification shows its agent. Main thread only; elsewhere, and for a
-//! run outside the app bundle (which UserNotifications refuses), they do
-//! nothing.
+//! a notification shows its agent; an agent's notification is withdrawn
+//! once it is no longer news (#242). Main thread only; elsewhere, and for
+//! a run outside the app bundle (which UserNotifications refuses), they do
+//! nothing, and [`authorize`] says why (#243, ADR 0159).
 
-use std::cell::OnceCell;
+use std::rc::Rc;
 
 use block2::RcBlock;
 use gpui::{App, Global};
@@ -12,7 +13,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::NSApplication;
-use objc2_foundation::{NSBundle, NSError, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
     UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
@@ -20,7 +21,7 @@ use objc2_user_notifications::{
 };
 
 use super::app_state::AppState;
-use crate::core::status::{alert_agent, alert_id};
+use crate::core::status::{NotifyAuth, alert_agent, alert_id, run_nonce};
 
 /// Sets (or, with `None`, clears) the Dock icon's badge.
 pub fn set_dock_badge(label: Option<&str>) {
@@ -96,8 +97,6 @@ impl Delegate {
 /// Keeps the notification delegate alive (the centre holds it weakly).
 struct Notifier {
     _delegate: Retained<Delegate>,
-    /// Authorization was asked for this run.
-    asked: OnceCell<()>,
 }
 
 impl Global for Notifier {}
@@ -125,65 +124,95 @@ pub fn install(cx: &mut App) {
         .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     cx.set_global(Notifier {
         _delegate: delegate,
-        asked: OnceCell::new(),
     });
 }
 
-/// Shows the clicked notification's agent, if it is of this session.
+/// Shows the clicked notification's agent, if this run made it for the
+/// target connected now.
 fn clicked(identifier: &str, cx: &mut App) {
-    let Some((epoch, agent_id)) = alert_agent(identifier) else {
-        return;
-    };
     let Some(app) = AppState::global(cx) else {
         return;
     };
-    if app.read(cx).session_epoch() != epoch {
+    let target = app.read(cx).target().to_string();
+    let Some(agent_id) = alert_agent(identifier, run_nonce(), &target) else {
         return;
-    }
+    };
     super::resident::show_agent(agent_id, cx);
 }
 
-/// Asks macOS for permission to notify (once per run; macOS asks the user
-/// only the first time). Without the bundle it says why there will be none.
-pub fn request_permission(cx: &App) {
+/// Asks macOS whether fleetd may notify; the answer arrives on the main
+/// thread through the channel (as clicks do). macOS asks the user only the
+/// first time; after that it answers with the System Settings choice.
+pub type Authorizer = Rc<dyn Fn(&App) -> async_channel::Receiver<NotifyAuth>>;
+
+/// The real [`Authorizer`]: `UNUserNotificationCenter`, or
+/// [`NotifyAuth::Unbundled`] for a run outside the app bundle.
+pub fn authorize(_cx: &App) -> async_channel::Receiver<NotifyAuth> {
+    let (tx, rx) = async_channel::bounded(1);
     if MainThreadMarker::new().is_none() {
-        return;
+        return rx;
     }
-    let Some(notifier) = cx.try_global::<Notifier>() else {
-        eprintln!("fleet-gui: notifications need the app bundle (fleetd.app)");
-        return;
-    };
-    if notifier.asked.set(()).is_err() {
-        return;
+    if !bundled() {
+        let _ = tx.try_send(NotifyAuth::Unbundled);
+        return rx;
     }
-    let done = RcBlock::new(|granted: Bool, _error: *mut NSError| {
-        if !granted.as_bool() {
-            eprintln!("fleet-gui: notifications are not allowed (System Settings › Notifications)");
-        }
+    let done = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
+        let auth = if granted.as_bool() {
+            NotifyAuth::Granted
+        } else {
+            NotifyAuth::Denied
+        };
+        let _ = tx.try_send(auth);
     });
     UNUserNotificationCenter::currentNotificationCenter()
         .requestAuthorizationWithOptions_completionHandler(
             UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
             &done,
         );
+    rx
 }
 
-/// Posts a notification about agent `agent_id` of session `epoch`,
-/// replacing the agent's previous one.
-pub fn post(epoch: u64, agent_id: u64, title: &str, body: &str, cx: &App) {
+/// Posts a notification about agent `agent_id` of `target`, replacing the
+/// agent's previous one.
+pub fn post(target: &str, agent_id: u64, title: &str, body: &str, cx: &App) {
     if MainThreadMarker::new().is_none() || cx.try_global::<Notifier>().is_none() {
         return;
     }
-    request_permission(cx);
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(body));
     content.setSound(Some(&UNNotificationSound::defaultSound()));
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-        &NSString::from_str(&alert_id(epoch, agent_id)),
+        &NSString::from_str(&alert_id(run_nonce(), target, agent_id)),
         &content,
         None,
     );
     UNUserNotificationCenter::currentNotificationCenter()
         .addNotificationRequest_withCompletionHandler(&request, None);
+}
+
+/// Withdraws the delivered notifications of agents `agent_ids` of
+/// `target` (each may have none).
+pub fn withdraw(target: &str, agent_ids: &[u64], cx: &App) {
+    if agent_ids.is_empty()
+        || MainThreadMarker::new().is_none()
+        || cx.try_global::<Notifier>().is_none()
+    {
+        return;
+    }
+    let ids: Vec<Retained<NSString>> = agent_ids
+        .iter()
+        .map(|id| NSString::from_str(&alert_id(run_nonce(), target, *id)))
+        .collect();
+    UNUserNotificationCenter::currentNotificationCenter()
+        .removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&ids));
+}
+
+/// Withdraws every delivered notification (the session is replaced: none
+/// of them is about the new target).
+pub fn withdraw_all(cx: &App) {
+    if MainThreadMarker::new().is_none() || cx.try_global::<Notifier>().is_none() {
+        return;
+    }
+    UNUserNotificationCenter::currentNotificationCenter().removeAllDeliveredNotifications();
 }
