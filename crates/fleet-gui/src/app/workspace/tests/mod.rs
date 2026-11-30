@@ -41,6 +41,7 @@ mod kill;
 mod menus;
 mod modal;
 mod new_agent;
+mod notifications;
 mod output;
 mod palette;
 mod panes;
