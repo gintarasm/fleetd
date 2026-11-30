@@ -56,6 +56,8 @@ enum Cmd {
 /// `fleet spawn --role` (the M4b spec §4): what the command line gave.
 pub struct SpawnArgs {
     pub role: String,
+    /// `--model`: one of the role's models (ADR 0170).
+    pub model: Option<String>,
     pub vars: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub name: Option<String>,
@@ -127,6 +129,7 @@ fn spawn_request(a: SpawnArgs) -> Result<SpawnRole> {
         new_worktree: a.worktree,
         worktree_base: a.base.unwrap_or_default(),
         worktree_branch: a.branch.unwrap_or_default(),
+        model: a.model.unwrap_or_default(),
     })
 }
 
@@ -367,6 +370,19 @@ fn render_detail(d: &RoleDetail) -> String {
     }
     field("description:", &s.description);
     field("program:", &s.program.join(" "));
+    let models: Vec<String> = s
+        .models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i == 0 {
+                format!("{m} (default)")
+            } else {
+                m.clone()
+            }
+        })
+        .collect();
+    field("models:", &models.join(", "));
     field("cwd:", &s.cwd);
     if s.worktree {
         field("worktree:", "yes");
@@ -413,6 +429,7 @@ fn render_snapshot(d: &RoleDetail) -> String {
     };
     field("source:", &source);
     field("program:", &spec.program.join(" "));
+    field("model:", &snap.model);
     field("vars:", &pairs(&snap.vars));
     field("labels:", &pairs(&snap.extra_labels));
     field("cwd:", &snap.explicit_cwd);
@@ -516,6 +533,7 @@ fn spec_json(s: &RoleSpec) -> Value {
         "vars": s.vars,
         "spawnable_by": s.spawnable_by,
         "manages": manages_name(s.manages),
+        "models": s.models,
     })
 }
 
@@ -553,6 +571,7 @@ fn detail_json(d: &RoleDetail) -> Value {
             "extra_labels": s.extra_labels,
             "explicit_cwd": s.explicit_cwd,
             "spawned_unix_ms": s.spawned_unix_ms,
+            "model": s.model,
         });
         v["changed_since"] = json!(d.changed_since);
     }
@@ -646,6 +665,40 @@ mod tests {
              instructions (coder.md):\n\
              Fix {issue}.\n"
         );
+    }
+
+    #[test]
+    fn the_detail_and_snapshot_show_models() {
+        let mut r = info("coder", RoleSource::RoleUser);
+        r.spec.as_mut().unwrap().models = vec!["opus".into(), "sonnet".into()];
+        let d = RoleDetail {
+            role: Some(r.clone()),
+            ..Default::default()
+        };
+        assert!(
+            render_detail(&d)
+                .contains("program:      claude\nmodels:       opus (default), sonnet\n"),
+            "{}",
+            render_detail(&d)
+        );
+        assert_eq!(
+            detail_json(&d)["role"]["spec"]["models"],
+            json!(["opus", "sonnet"])
+        );
+        let d = RoleDetail {
+            snapshot: Some(RoleSnapshot {
+                role: Some(r),
+                model: "sonnet".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            render_snapshot(&d).contains("program:      claude\nmodel:        sonnet\n"),
+            "{}",
+            render_snapshot(&d)
+        );
+        assert_eq!(detail_json(&d)["snapshot"]["model"], "sonnet");
     }
 
     #[test]

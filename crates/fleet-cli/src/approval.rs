@@ -92,6 +92,8 @@ fn json_pending(p: &PendingSpawn) -> Value {
         "labels": labels,
         "asked_unix_ms": p.asked_unix_ms,
         "expires_unix_ms": p.expires_unix_ms,
+        "role": p.role,
+        "model": p.model,
     })
 }
 
@@ -126,6 +128,15 @@ fn table(pending: &[PendingSpawn], names: &HashMap<u64, String>, now_ms: i64) ->
         if !labels.is_empty() {
             labels.sort();
             out.push(format!("    labels {}", labels.join(" ")));
+        }
+        // A role spawn (ADR 0170): the role, and the model it would run.
+        if !p.role.is_empty() {
+            let model = if p.model.is_empty() {
+                String::new()
+            } else {
+                format!(", model {}", crate::role::cell(&p.model))
+            };
+            out.push(format!("    role {}{model}", crate::role::cell(&p.role)));
         }
     }
     out
@@ -165,6 +176,7 @@ mod tests {
             asked_unix_ms: 0,
             expires_unix_ms: 300_000,
             role: String::new(),
+            model: String::new(),
         };
         let names = HashMap::from([(7, "lead".to_owned())]);
         assert_eq!(
@@ -175,6 +187,34 @@ mod tests {
                 "    labels name=fixer team=x",
             ]
         );
+    }
+
+    #[test]
+    fn a_role_spawn_names_its_role_and_model() {
+        let mut p = PendingSpawn {
+            id: 4,
+            parent: 7,
+            program: "claude".into(),
+            cwd: "/w".into(),
+            role: "coder".into(),
+            model: "opus".into(),
+            expires_unix_ms: 60_000,
+            ..Default::default()
+        };
+        let names = HashMap::new();
+        assert_eq!(
+            table(std::slice::from_ref(&p), &names, 0),
+            vec![
+                "4  agent 7 asks to run: claude  (1m00s left)",
+                "    in /w",
+                "    role coder, model opus",
+            ]
+        );
+        let v = json_pending(&p);
+        assert_eq!(v["role"], "coder");
+        assert_eq!(v["model"], "opus");
+        p.model.clear();
+        assert_eq!(table(&[p], &names, 0)[2], "    role coder");
     }
 
     #[test]

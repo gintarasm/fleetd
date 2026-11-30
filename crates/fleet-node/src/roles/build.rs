@@ -32,6 +32,8 @@ pub struct Ask {
     pub labels: BTreeMap<String, String>,
     /// The task prompt.
     pub prompt: String,
+    /// One of the role's `models` (ADR 0170); empty: its first.
+    pub model: String,
 }
 
 /// The role an agent is started with, stored with its row (`agent_roles`).
@@ -131,7 +133,13 @@ pub fn build(
         .instructions
         .as_deref()
         .map(|t| substitute(t, &ask.vars));
-    let argv = build_argv(&spec.program, instructions.as_deref(), &ask.prompt)?;
+    let model = pick_model(role, &ask.model)?;
+    let argv = build_argv(
+        &spec.program,
+        model.as_deref(),
+        instructions.as_deref(),
+        &ask.prompt,
+    )?;
     let (program, args) = argv
         .split_first()
         .map(|(p, a)| (p.clone(), a.to_vec()))
@@ -163,6 +171,7 @@ pub fn build(
         extra_labels: ask.labels.clone().into_iter().collect(),
         explicit_cwd: ask.cwd.clone(),
         spawned_unix_ms: now_unix_ms,
+        model: model.unwrap_or_default(),
     };
     Ok(Built {
         program,
@@ -178,6 +187,28 @@ pub fn build(
             snapshot,
         },
     })
+}
+
+/// The model of a role spawn (ADR 0170): the asked one, which the role
+/// must list, else the role's first; `None` for a role without `models`,
+/// which takes none.
+fn pick_model(role: &Role, asked: &str) -> Result<Option<String>, String> {
+    let models = &role.spec.models;
+    if asked.is_empty() {
+        return Ok(models.first().cloned());
+    }
+    if models.iter().any(|m| m == asked) {
+        return Ok(Some(asked.to_owned()));
+    }
+    Err(format!(
+        "role {} {}",
+        role.name,
+        if models.is_empty() {
+            "takes no model (it lists no models)".to_owned()
+        } else {
+            format!("has no model {asked} (its models: {})", models.join(", "))
+        }
+    ))
 }
 
 /// The cwd of a role spawn: the asked one, else the role's (`~`
@@ -264,9 +295,29 @@ pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result
             ));
         }
     }
+    // The agent keeps its model (ADR 0170); one started without a model
+    // gets the role's default, as a spawn now would.
+    let models = &role.spec.models;
+    let model = if snapshot.model.is_empty() {
+        models.first().cloned()
+    } else if models.contains(&snapshot.model) {
+        Some(snapshot.model.clone())
+    } else {
+        return Err(format!(
+            "role {:?} no longer offers model {} ({})",
+            role.name,
+            snapshot.model,
+            if models.is_empty() {
+                "it lists no models".to_owned()
+            } else {
+                format!("its models: {}", models.join(", "))
+            }
+        ));
+    };
     let instructions = role.instructions.as_deref().map(|t| substitute(t, &vars));
     let argv = build_argv(
         &role.spec.program,
+        model.as_deref(),
         instructions.as_deref(),
         &snapshot.prompt,
     )
@@ -288,6 +339,7 @@ pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result
                 role: Some(role.to_proto()),
                 instructions: instructions.unwrap_or_default(),
                 spawned_unix_ms: now_unix_ms,
+                model: model.unwrap_or_default(),
                 ..snapshot.clone()
             },
         },
@@ -802,5 +854,69 @@ mod tests {
             );
             assert!(note.unwrap().contains("without manages = \"fleet\""));
         }
+    }
+
+    #[test]
+    fn the_model_is_the_asked_one_else_the_roles_first() {
+        let mut r = role("coder", &["claude"]);
+        r.spec.models = s(&["opus", "sonnet"]);
+        let mut a = ask("/w");
+        a.prompt = "go".into();
+        let b = built(&r, &a);
+        assert_eq!(b.args, s(&["--model", "opus", "go"]));
+        assert_eq!(b.stamp.snapshot.model, "opus");
+        a.model = "sonnet".into();
+        let b = built(&r, &a);
+        assert_eq!(b.args, s(&["--model", "sonnet", "go"]));
+        assert_eq!(b.stamp.snapshot.model, "sonnet");
+        // Not in the list.
+        a.model = "haiku".into();
+        assert_eq!(
+            build(&r, &a, Path::new(HOME), &[], 0).unwrap_err(),
+            "role coder has no model haiku (its models: opus, sonnet)"
+        );
+        // A role without models takes none, and runs as before.
+        let plain = role("plain", &["claude"]);
+        assert_eq!(
+            build(&plain, &a, Path::new(HOME), &[], 0).unwrap_err(),
+            "role plain takes no model (it lists no models)"
+        );
+        a.model.clear();
+        let b = built(&plain, &a);
+        assert_eq!(b.args, s(&["go"]));
+        assert_eq!(b.stamp.snapshot.model, "");
+    }
+
+    #[test]
+    fn a_restart_keeps_the_snapshots_model() {
+        let mut r = role("coder", &["codex"]);
+        r.spec.models = s(&["gpt-5", "gpt-5-mini"]);
+        let mut a = ask("/w");
+        a.model = "gpt-5-mini".into();
+        let snap = built(&r, &a).stamp.snapshot;
+        assert!(!changed_since(Some(&r), &snap));
+        // The default moved: the agent keeps its model.
+        r.spec.models = s(&["o5", "gpt-5-mini"]);
+        let rb = rebuild(&r, &snap, 1).unwrap();
+        assert_eq!(rb.args, s(&["-m", "gpt-5-mini"]));
+        assert_eq!(rb.stamp.snapshot.model, "gpt-5-mini");
+        // The role no longer offers it: the snapshot is used.
+        r.spec.models = s(&["o5"]);
+        assert_eq!(
+            rebuild(&r, &snap, 0).unwrap_err(),
+            "role \"coder\" no longer offers model gpt-5-mini (its models: o5)"
+        );
+        r.spec.models.clear();
+        assert_eq!(
+            rebuild(&r, &snap, 0).unwrap_err(),
+            "role \"coder\" no longer offers model gpt-5-mini (it lists no models)"
+        );
+        // Started without a model, and the role now lists some: its
+        // default, as a spawn now would.
+        let plain = built(&r, &ask("/w")).stamp.snapshot;
+        r.spec.models = s(&["o5"]);
+        let rb = rebuild(&r, &plain, 0).unwrap();
+        assert_eq!(rb.args, s(&["-m", "o5"]));
+        assert_eq!(rb.stamp.snapshot.model, "o5");
     }
 }

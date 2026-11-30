@@ -169,6 +169,7 @@ fn prepare(
         name: r.name.clone(),
         labels: r.labels.clone().into_iter().collect(),
         prompt: r.prompt.clone(),
+        model: r.model.clone(),
     };
     let b = roles::build(role, &ask, &node.role_home(), &live, now_ms())?;
     let subdir = checkout_subdir(&b.cwd);
@@ -953,6 +954,141 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A `claude` that sleeps: fleetd passes it `--model` (ADR 0170).
+    fn fake_claude(f: &Fx) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = f.state.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = bin.join("claude");
+        std::fs::write(&path, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    async fn wait_exited(node: &Node, id: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while node.exit_code(id).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_role_spawn_runs_the_asked_model_and_a_restart_keeps_it() {
+        let mut f = fx(Quotas::default());
+        let claude = fake_claude(&f);
+        f.role(
+            "coder",
+            &format!("program = [{claude:?}]\nmodels = [\"opus\", \"sonnet\"]\n"),
+        );
+        f.role("plain", &format!("program = [{claude:?}]\n"));
+        // The default: the first.
+        let a = spawned(
+            f.call(
+                1,
+                request::Kind::SpawnRole(Box::new(f.spawn_role("coder", &[]))),
+            )
+            .await,
+        );
+        assert_eq!(a.args, ["--model", "opus"]);
+        let mut r = f.spawn_role("coder", &[]);
+        r.model = "sonnet".into();
+        let b = spawned(f.call(2, request::Kind::SpawnRole(Box::new(r))).await);
+        assert_eq!(b.args, ["--model", "sonnet"]);
+        let response::Kind::RoleDetail(d) = f.call(3, show_agent_req(b.id)).await else {
+            panic!("not a detail");
+        };
+        assert_eq!(d.snapshot.unwrap().model, "sonnet");
+        // Refused: a model the role does not list, or any for a role
+        // without models.
+        let mut r = f.spawn_role("coder", &[]);
+        r.model = "haiku".into();
+        let e = error_text(f.call(4, request::Kind::SpawnRole(Box::new(r))).await);
+        assert_eq!(
+            e,
+            "role coder has no model haiku (its models: opus, sonnet)"
+        );
+        let mut r = f.spawn_role("plain", &[]);
+        r.model = "opus".into();
+        let e = error_text(f.call(5, request::Kind::SpawnRole(Box::new(r))).await);
+        assert_eq!(e, "role plain takes no model (it lists no models)");
+        // The default moves; a restart keeps the agent's model.
+        f.role(
+            "coder",
+            &format!("program = [{claude:?}]\nmodels = [\"haiku\", \"sonnet\"]\n"),
+        );
+        f.node.kill(b.id).unwrap();
+        wait_exited(&f.node, b.id).await;
+        let req = request::Kind::Restart(RestartAgent {
+            agent_id: b.id,
+            ..Default::default()
+        });
+        let c = match f.call(6, req).await {
+            response::Kind::Restarted(r) => {
+                assert_eq!(r.note, "");
+                r.agent.unwrap()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(c.args, ["--model", "sonnet"]);
+        // The role drops it: the snapshot, as it was started.
+        f.role(
+            "coder",
+            &format!("program = [{claude:?}]\nmodels = [\"haiku\"]\n"),
+        );
+        f.node.kill(c.id).unwrap();
+        wait_exited(&f.node, c.id).await;
+        let req = request::Kind::Restart(RestartAgent {
+            agent_id: c.id,
+            ..Default::default()
+        });
+        match f.call(7, req).await {
+            response::Kind::Restarted(r) => {
+                assert!(
+                    r.note.contains("no longer offers model sonnet"),
+                    "{}",
+                    r.note
+                );
+                assert_eq!(r.agent.unwrap().args, ["--model", "sonnet"]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_approval_card_shows_the_model() {
+        let quotas = Quotas {
+            spawn_approval: true,
+            ..Default::default()
+        };
+        let mut f = fx(quotas);
+        let claude = fake_claude(&f);
+        f.role(
+            "overseer",
+            &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+        );
+        f.role(
+            "coder",
+            &format!("program = [{claude:?}]\nmodels = [\"opus\", \"sonnet\"]\n"),
+        );
+        let o = f.user_spawned("overseer");
+        f.conn.caller = Caller::Agent(o);
+        let mut r = f.spawn_role("coder", &[]);
+        r.model = "sonnet".into();
+        assert!(
+            f.conn
+                .handle(Request {
+                    id: 1,
+                    kind: Some(request::Kind::SpawnRole(Box::new(r))),
+                })
+                .await
+        );
+        let pending = wait_pending(&f.node).await;
+        assert_eq!(pending.role, "coder");
+        assert_eq!(pending.model, "sonnet");
+        assert_eq!(pending.args, ["--model", "sonnet"]);
     }
 
     fn git(cwd: &Path, args: &[&str]) {

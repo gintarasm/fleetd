@@ -369,6 +369,7 @@ fn snapshot() -> RoleSnapshot {
         extra_labels: HashMap::from([("team".to_owned(), "gui".to_owned())]),
         explicit_cwd: String::new(),
         spawned_unix_ms: 1,
+        model: String::new(),
     }
 }
 

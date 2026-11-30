@@ -331,3 +331,61 @@ fn spawn_role_exit_codes() {
         format!("fleet: agent {id} has no role\n")
     );
 }
+
+// ---- fleet spawn --role R --model M (ADR 0170) ----
+
+#[test]
+fn spawn_role_with_a_model() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = Daemon::start();
+    let bin = d.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        d.dir.path().join("roles/pick.toml"),
+        format!(
+            "program = [{:?}]\nmodels = [\"opus\", \"sonnet\"]\n",
+            claude
+        ),
+    )
+    .unwrap();
+    let out = d.fleet(Path::new("/"), &["role", "show", "pick"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("models:       opus (default), sonnet\n"),
+        "{}",
+        text(&out.stdout)
+    );
+    let out = d.fleet(
+        Path::new("/tmp"),
+        &["spawn", "--role", "pick", "--model", "sonnet", "go"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let id = text(&out.stdout).trim().to_owned();
+    let a = ls(&d)
+        .into_iter()
+        .find(|a| a["id"].as_u64() == id.parse().ok())
+        .expect("listed");
+    assert_eq!(a["args"], serde_json::json!(["--model", "sonnet", "go"]));
+    let out = d.fleet(Path::new("/"), &["role", "show", "--agent", &id]);
+    assert!(
+        text(&out.stdout).contains("model:        sonnet\n"),
+        "{}",
+        text(&out.stdout)
+    );
+    // A model the role does not list.
+    let out = d.fleet(
+        Path::new("/tmp"),
+        &["spawn", "--role", "pick", "--model", "haiku"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        text(&out.stderr),
+        "fleet: role pick has no model haiku (its models: opus, sonnet)\n"
+    );
+    // --model without --role: usage.
+    let out = d.fleet(Path::new("/"), &["spawn", "--model", "x", "--", "sh"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+}

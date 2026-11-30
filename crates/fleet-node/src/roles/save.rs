@@ -204,6 +204,9 @@ fn role_toml(spec: &RoleSpec, instructions: Option<&str>) -> String {
         line("description", quote(&spec.description));
     }
     line("program", array(&spec.program));
+    if !spec.models.is_empty() {
+        line("models", array(&spec.models));
+    }
     if let Some(file) = instructions {
         line("instructions", quote(file));
     }

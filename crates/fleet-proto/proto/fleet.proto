@@ -618,6 +618,8 @@ message PendingSpawn {
   // The role being spawned (M4b), for "wants to start a coder"; empty for a
   // plain spawn.
   string role = 9;
+  // The model of a role spawn (ADR 0170); empty when it names none.
+  string model = 10;
 }
 message ListPendingSpawns {}
 message PendingSpawns { repeated PendingSpawn pending = 1; }
@@ -865,6 +867,9 @@ message RoleSpec {
   // ["any"] when "any".
   repeated string spawnable_by = 13;
   RoleManages manages = 14;
+  // `models` (ADR 0170): the models the role may run; the first is the
+  // default. Empty: the role takes no model.
+  repeated string models = 15;
 }
 
 message RoleInfo {
@@ -927,6 +932,9 @@ message RoleSnapshot {
   map<string, string> extra_labels = 5;
   string explicit_cwd = 6;
   int64 spawned_unix_ms = 7;
+  // The model it runs (ADR 0170): the one asked for, else the role's
+  // default; empty when the role has no `models`.
+  string model = 8;
 }
 
 // Writes a user role (`<state_dir>/roles/<spec.name>.toml`, and
@@ -962,4 +970,7 @@ message SpawnRole {
   bool new_worktree = 12;
   string worktree_base = 13;
   string worktree_branch = 14;
+  // One of the role's `models` (ADR 0170); empty: its first. Refused for a
+  // role without `models`.
+  string model = 15;
 }

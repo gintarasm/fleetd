@@ -535,6 +535,7 @@ fn roles_roundtrip_in_their_block() {
         vars: vec!["issue".into()],
         spawnable_by: vec!["user".into(), "overseer".into()],
         manages: RoleManages::Fleet.into(),
+        models: vec!["opus".into(), "sonnet".into()],
     };
     let info = RoleInfo {
         spec: Some(spec.clone()),
@@ -575,6 +576,7 @@ fn roles_roundtrip_in_their_block() {
             new_worktree: true,
             worktree_base: "main".into(),
             worktree_branch: "b".into(),
+            model: "sonnet".into(),
         })),
     ];
     for (i, kind) in reqs.into_iter().enumerate() {
@@ -602,6 +604,7 @@ fn roles_roundtrip_in_their_block() {
                 extra_labels: [("k".to_string(), "v".to_string())].into(),
                 explicit_cwd: "/r".into(),
                 spawned_unix_ms: 1,
+                model: "sonnet".into(),
             }),
             changed_since: true,
         })),
@@ -623,6 +626,7 @@ fn roles_roundtrip_in_their_block() {
         kind: Some(event::Kind::SpawnPending(Box::new(PendingSpawn {
             id: 1,
             role: "coder".into(),
+            model: "sonnet".into(),
             ..Default::default()
         }))),
     });

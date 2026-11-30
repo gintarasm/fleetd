@@ -11,8 +11,8 @@ use std::path::{Component, Path};
 use toml::{Table, Value};
 
 use super::{
-    MAX_DESCRIPTION_CHARS, MAX_ENV, MAX_ENV_VALUE_BYTES, MAX_INSTRUCTIONS_BYTES, MAX_NAME_BYTES,
-    MAX_VARS, Manages, NAME_VAR, Source, SpawnableBy, Spec,
+    MAX_DESCRIPTION_CHARS, MAX_ENV, MAX_ENV_VALUE_BYTES, MAX_INSTRUCTIONS_BYTES, MAX_MODEL_BYTES,
+    MAX_MODELS, MAX_NAME_BYTES, MAX_VARS, Manages, NAME_VAR, Source, SpawnableBy, Spec,
 };
 use crate::node::{MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, RESERVED_LABEL_PREFIX};
 
@@ -40,9 +40,10 @@ impl Parsed {
 }
 
 /// The keys of a role file (0130 §1), in its order.
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "description",
     "program",
+    "models",
     "instructions",
     "instructions_text",
     "cwd",
@@ -134,6 +135,10 @@ pub(super) fn parse_role(
     match table.get("program") {
         Some(v) => p.spec.program = p.take(program("program", v)),
         None => p.fail("program is missing".into()),
+    }
+    if let Some(v) = table.get("models") {
+        let models = p.take(models(v, &p.spec.program));
+        p.spec.models = models;
     }
     match (table.get("instructions"), table.get("instructions_text")) {
         (Some(_), Some(_)) => {
@@ -449,6 +454,51 @@ fn check_name_pattern(pattern: &str, vars: &[String]) -> Result<(), String> {
     fleet_client::names::check_name(&filled)
         .map(drop)
         .map_err(|e| format!("name {pattern:?}: {e}"))
+}
+
+/// `models` (ADR 0170): a non-empty list of distinct model names, for a
+/// program whose model flag fleetd knows.
+fn models(v: &Value, program: &[String]) -> Result<Vec<String>, String> {
+    let msg = || "models must be a non-empty array of model names".to_owned();
+    let list = string_array("models", v).map_err(|_| msg())?;
+    if list.is_empty() {
+        return Err(msg());
+    }
+    if list.len() > MAX_MODELS {
+        return Err(format!("at most {MAX_MODELS} models"));
+    }
+    for (i, m) in list.iter().enumerate() {
+        check_model_name(m)?;
+        if list[..i].contains(m) {
+            return Err(format!("models: {m:?} is listed twice"));
+        }
+    }
+    if let Some(p) = program.first()
+        && super::model_flag(p).is_none()
+    {
+        return Err(format!(
+            "models needs a program whose model flag fleetd knows (claude, codex, omp), not {}",
+            super::spawn::base_name(p)
+        ));
+    }
+    Ok(list)
+}
+
+/// A model name: 1 to [`MAX_MODEL_BYTES`] printable characters, no
+/// whitespace, never read as an option.
+fn check_model_name(m: &str) -> Result<(), String> {
+    let ok = !m.is_empty()
+        && m.len() <= MAX_MODEL_BYTES
+        && !m.starts_with('-')
+        && !m.chars().any(|c| c.is_whitespace() || c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "model {m:?} must be 1 to {MAX_MODEL_BYTES} printable characters, no spaces, not \
+             starting with '-'"
+        ))
+    }
 }
 
 fn spawnable_by(v: &Value) -> Result<SpawnableBy, String> {

@@ -128,6 +128,7 @@ impl Node {
         let mut pending = self.precheck_spawn(caller, req)?;
         pending.labels.insert(ROLE_LABEL.into(), stamp.role.clone());
         pending.role = stamp.role.clone();
+        pending.model = stamp.snapshot.model.clone();
         Ok(pending)
     }
 
