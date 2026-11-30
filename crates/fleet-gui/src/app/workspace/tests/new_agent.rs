@@ -30,7 +30,7 @@ fn new_agent_prefills_default_command(cx: &mut TestAppContext) {
     let mut state = GuiState::default();
     state
         .recent_dirs
-        .insert("local".into(), vec!["/r1".into(), "/a".into()]);
+        .insert("local".into(), vec!["/usr".into(), "/a".into()]);
     state.save(dir.path()).unwrap();
     let fake = Arc::new(Fake::default());
     let config = GuiConfig {
@@ -61,8 +61,8 @@ fn new_agent_prefills_default_command(cx: &mut TestAppContext) {
     });
     // Shell-quoted, so the argument with a space survives the parse.
     assert_eq!(command, "claude --append-system-prompt 'be brief'");
-    assert_eq!(dirs, ["/r1", "/a", "/b", "/c"]);
-    assert_eq!(dir_text, "/r1");
+    assert_eq!(dirs, ["/usr", "/a", "/b", "/c"]);
+    assert_eq!(dir_text, "/usr");
     assert!(can_choose);
 
     let name = sheet.read_with(s.cx, |sh, cx| sh.name.read(cx).text().to_owned());
@@ -72,7 +72,7 @@ fn new_agent_prefills_default_command(cx: &mut TestAppContext) {
         req: SpawnRequest {
             program: "claude".into(),
             args: vec!["--append-system-prompt".into(), "be brief".into()],
-            cwd: "/r1".into(),
+            cwd: "/usr".into(),
             labels: HashMap::from([("name".into(), name)]),
         },
         size: s.app.read_with(s.cx, |a, cx| {
@@ -119,7 +119,7 @@ fn new_agent_prefills_default_command(cx: &mut TestAppContext) {
             .read_with(s.cx, |a, _| a.gui_state().recent_dirs["local"].clone())
     };
     // Not yet: the spawn has not landed.
-    assert_eq!(recent(&mut s), ["/r1", "/a"]);
+    assert_eq!(recent(&mut s), ["/usr", "/a"]);
 
     // The spawned agent lands in the pane: the layout records it.
     fake.model(PaneId(1))
@@ -136,7 +136,7 @@ fn new_agent_prefills_default_command(cx: &mut TestAppContext) {
     s.cx.run_until_parked();
     let shown = s.app.read_with(s.cx, |a, _| a.layout().agent(PaneId(1)));
     assert_eq!(shown, Some(9));
-    assert_eq!(recent(&mut s), ["/tmp", "/r1", "/a"]);
+    assert_eq!(recent(&mut s), ["/tmp", "/usr", "/a"]);
 }
 
 /// ⌘T: a login shell labelled `kind=shell`, in the last-used folder
@@ -194,10 +194,11 @@ fn new_agent_name_follows_the_command_until_edited(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
     let mut s = setup(cx, &fake, dir.path());
+    let fleetd = real_dir(dir.path(), "fleetd");
     s.cx.simulate_keystrokes("cmd-n");
     let name = |sh: &NewAgentSheet| sh.name.clone();
     let command = |sh: &NewAgentSheet| sh.command.clone();
-    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/fleetd");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), &fleetd);
     set_sheet_text(&mut s, command, "claude");
     assert!(sheet_text(&mut s, name).starts_with("fleetd-"));
     set_sheet_text(&mut s, command, "claude 'fix the SIGTERM race'");
@@ -221,11 +222,11 @@ fn new_agent_name_follows_the_command_until_edited(cx: &mut TestAppContext) {
     );
 
     // A live agent has the name the command would get: another one.
-    let mut taken = row(1, "/w/fleetd", 1);
+    let mut taken = row(1, &fleetd, 1);
     taken.info.labels.insert("name".into(), generated.clone());
     agents(&mut s, &fake, vec![taken]);
     s.cx.simulate_keystrokes("cmd-n");
-    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/fleetd");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), &fleetd);
     set_sheet_text(&mut s, command, "claude 'fix the SIGTERM race'");
     let other = sheet_text(&mut s, name);
     assert!(
@@ -241,4 +242,56 @@ fn new_agent_name_follows_the_command_until_edited(cx: &mut TestAppContext) {
     set_sheet_text(&mut s, name, "12");
     s.cx.simulate_keystrokes("enter");
     assert!(s.ws.read_with(s.cx, |w, _| w.sheet().is_some()));
+}
+
+/// A local folder (#232): `~` goes to fleetd expanded; a relative or
+/// missing folder is an error in the sheet, and nothing is spawned.
+#[gpui::test]
+fn new_agent_checks_the_folder_before_closing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    s.cx.simulate_keystrokes("cmd-n");
+    let missing = dir.path().join("missing");
+    for (typed, why) in [
+        ("src/x", "full path"),
+        (missing.to_str().unwrap(), "no such folder"),
+    ] {
+        set_sheet_text(&mut s, |sh| sh.dir.clone(), typed);
+        s.cx.simulate_keystrokes("enter");
+        let sheet =
+            s.ws.read_with(s.cx, |w, _| w.sheet().cloned())
+                .expect("still open");
+        let error = sheet
+            .read_with(s.cx, |sh, _| sh.error.clone())
+            .unwrap_or_default();
+        assert!(error.contains(why), "{typed}: {error}");
+        assert!(!fake.calls().iter().any(|c| matches!(c, Call::Spawn { .. })));
+    }
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "~");
+    s.cx.simulate_keystrokes("enter");
+    let home = std::fs::canonicalize(std::env::var("HOME").unwrap()).unwrap();
+    assert_eq!(last_spawn(&fake).cwd, home.to_str().unwrap());
+}
+
+/// The first task is a text box (#233): Return adds a line, a paste keeps
+/// its lines, ⌘Return spawns, and it all goes as one argument.
+#[gpui::test]
+fn new_agent_first_task_keeps_its_lines(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    s.cx.simulate_keystrokes("cmd-n");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/usr");
+    set_sheet_text(&mut s, |sh| sh.command.clone(), "claude");
+    s.cx.simulate_keystrokes("tab");
+    s.cx.simulate_input("fix it");
+    s.cx.simulate_keystrokes("enter");
+    assert!(
+        s.ws.read_with(s.cx, |w, _| w.sheet().is_some()),
+        "a line, not Spawn"
+    );
+    s.cx.write_to_clipboard(ClipboardItem::new_string("done.\r\n\r\nNext step".into()));
+    s.cx.simulate_keystrokes("cmd-v cmd-enter");
+    assert_eq!(last_spawn(&fake).args, ["fix it\ndone.\n\nNext step"]);
 }
