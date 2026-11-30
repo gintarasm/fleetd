@@ -26,7 +26,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use fleet_proto::{RoleInfo, RoleList, RoleManages, RoleSource, RoleSpec};
+use fleet_proto::{RoleInfo, RoleList, RoleManages, RoleSnapshot, RoleSource, RoleSpec};
 use toml::Table;
 
 pub use build::{
@@ -223,6 +223,20 @@ pub struct Spec {
     /// `models` (ADR 0170): the models the role may run, the first the
     /// default. Empty: the role takes no model.
     pub models: Vec<String>,
+    /// `ends_on_done` (ADR 0174): fleetd stops the agent once it reports
+    /// done or error.
+    pub ends_on_done: bool,
+}
+
+/// Whether an agent's role snapshot sets `ends_on_done` (ADR 0174): its
+/// agent is stopped once it reports done or error. A snapshot stored before
+/// the key existed reads as false.
+pub fn ends_on_done(snapshot: &RoleSnapshot) -> bool {
+    snapshot
+        .role
+        .as_ref()
+        .and_then(|r| r.spec.as_ref())
+        .is_some_and(|s| s.ends_on_done)
 }
 
 /// One role from one source.
@@ -272,6 +286,7 @@ impl Role {
                 spawnable_by: s.spawnable_by.to_list(),
                 manages: s.manages.to_proto() as i32,
                 models: s.models.clone(),
+                ends_on_done: s.ends_on_done,
             }),
             source: self.source.to_proto() as i32,
             path: self

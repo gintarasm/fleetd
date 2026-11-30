@@ -2276,7 +2276,31 @@ impl Node {
         if let Some(status) = crate::mailbox::Status::of_reported(state) {
             self.status_changed(id, status, message, false)?;
         }
+        // ADR 0174: a role with `ends_on_done` stops its agent on done or
+        // error, once the report is stored and the parent's message posted.
+        if self.ends_on(id, state)? {
+            info!(
+                agent = id,
+                state = state.as_str_name(),
+                "ending the agent on its report"
+            );
+            self.kill(id)?;
+        }
         Ok(())
+    }
+
+    /// Whether agent `id`'s report of `state` ends it (ADR 0174): `done` or
+    /// `error`, from an agent whose role snapshot sets `ends_on_done`.
+    fn ends_on(&self, id: u64, state: ReportedState) -> io::Result<bool> {
+        if !matches!(
+            state,
+            ReportedState::ReportedDone | ReportedState::ReportedError
+        ) {
+            return Ok(false);
+        }
+        Ok(self
+            .role_snapshot(id)?
+            .is_some_and(|s| crate::roles::ends_on_done(&s)))
     }
 
     /// The user's answer to agent `agent`'s open question (ADR 0078): an

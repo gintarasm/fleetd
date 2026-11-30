@@ -620,6 +620,8 @@ message PendingSpawn {
   string role = 9;
   // The model of a role spawn (ADR 0170); empty when it names none.
   string model = 10;
+  // The role ends its agent on a done or error report (ADR 0174).
+  bool ends_on_done = 11;
 }
 message ListPendingSpawns {}
 message PendingSpawns { repeated PendingSpawn pending = 1; }
@@ -870,6 +872,9 @@ message RoleSpec {
   // `models` (ADR 0170): the models the role may run; the first is the
   // default. Empty: the role takes no model.
   repeated string models = 15;
+  // `ends_on_done` (ADR 0174): an agent of the role is stopped once it
+  // reports done or error. False when the key is absent.
+  bool ends_on_done = 16;
 }
 
 message RoleInfo {

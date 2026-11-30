@@ -40,7 +40,7 @@ impl Parsed {
 }
 
 /// The keys of a role file (0130 §1), in its order.
-const KEYS: [&str; 13] = [
+const KEYS: [&str; 14] = [
     "description",
     "program",
     "models",
@@ -54,6 +54,7 @@ const KEYS: [&str; 13] = [
     "vars",
     "spawnable_by",
     "manages",
+    "ends_on_done",
 ];
 
 /// The keys of a `[[gui.presets]]` entry (0084).
@@ -179,6 +180,12 @@ pub(super) fn parse_role(
         p.spec.worktree = p.take(
             v.as_bool()
                 .ok_or_else(|| "worktree must be true or false".into()),
+        );
+    }
+    if let Some(v) = table.get("ends_on_done") {
+        p.spec.ends_on_done = p.take(
+            v.as_bool()
+                .ok_or_else(|| "ends_on_done must be true or false".into()),
         );
     }
     if let Some(v) = table.get("labels") {

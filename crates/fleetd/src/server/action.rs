@@ -422,19 +422,23 @@ impl NodeHost {
         let caller = self.caller;
         let spawn = req.clone();
         let owned = self.owned_prefix.clone();
-        let role = self
-            .role
-            .as_ref()
-            .map(|r| (r.stamp.role.clone(), r.stamp.snapshot.model.clone()));
+        let role = self.role.as_ref().map(|r| {
+            (
+                r.stamp.role.clone(),
+                r.stamp.snapshot.model.clone(),
+                fleet_node::roles::ends_on_done(&r.stamp.snapshot),
+            )
+        });
         let mut pending = blocking(&self.node, move |n| match &owned {
             Some(prefix) => n.precheck_spawn_for_workflow(caller, &spawn, prefix),
             None => n.precheck_spawn(caller, &spawn),
         })
         .await?;
-        if let Some((role, model)) = role {
+        if let Some((role, model, ends_on_done)) = role {
             pending.labels.insert(ROLE_LABEL.into(), role.clone());
             pending.role = role;
             pending.model = model;
+            pending.ends_on_done = ends_on_done;
         }
         let approvals = self.node.approvals();
         if approvals.list().iter().filter(|p| p.parent == a).count() >= MAX_PENDING_PER_AGENT {

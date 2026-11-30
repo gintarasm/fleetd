@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Mutex;
 
-use fleet_proto::{AgentInfo, Broadcast, MessagesSent, SendMessage};
+use fleet_proto::{AgentInfo, Broadcast, MessagesSent, ReportedState, RoleSnapshot, SendMessage};
+use prost::Message as _;
 use tokio::sync::broadcast;
 use tracing::warn;
 
@@ -59,14 +60,20 @@ pub(super) fn report_exit(
     agent: u64,
     code: i32,
 ) {
-    let posted = lock(store).post_report(agent, |to| NewMessage {
+    let db = lock(store);
+    let body = match ended_on(&db, agent) {
+        Some(state) => format!("ended on {state} (stopped by fleetd; exited with code {code})"),
+        None => format!("exited with code {code}"),
+    };
+    let posted = db.post_report(agent, |to| NewMessage {
         recipient: to,
         sender: Some(agent),
         kind: MessageKind::Exit,
-        body: format!("exited with code {code}"),
+        body,
         status: None,
         exit_code: Some(code),
     });
+    drop(db);
     match posted {
         Ok(Some((recipient, _))) => {
             let _ = notices.send(Notice::Message { recipient });
@@ -79,6 +86,20 @@ pub(super) fn report_exit(
         agent,
         state: WaitState::Exited,
     });
+}
+
+/// `"done"` or `"error"` when an exiting agent ended on that report (ADR
+/// 0174): its role sets `ends_on_done` and its last report is one of them.
+/// Read from the store, so it holds across a daemon restart too.
+fn ended_on(db: &Store, agent: u64) -> Option<&'static str> {
+    let state = match db.reported_state(agent).ok().flatten()? {
+        s if s == ReportedState::ReportedDone as i32 => "done",
+        s if s == ReportedState::ReportedError as i32 => "error",
+        _ => return None,
+    };
+    let row = db.role(agent).ok().flatten()?;
+    let snapshot = RoleSnapshot::decode(row.snapshot.as_slice()).ok()?;
+    crate::roles::ends_on_done(&snapshot).then_some(state)
 }
 
 /// The most edges one `ListMessageEdges` returns.

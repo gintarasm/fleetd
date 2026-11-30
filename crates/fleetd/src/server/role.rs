@@ -1390,4 +1390,197 @@ mod tests {
         );
         assert!(f.node.role_snapshot(b.id).unwrap().is_some());
     }
+
+    // ---- ends_on_done (ADR 0174) ----
+
+    use fleet_proto::{MessageKind, ReportedState};
+
+    /// Spawns role `name` as a child of agent `parent`.
+    fn child_spawned(f: &Fx, parent: u64, name: &str) -> u64 {
+        let r = f.spawn_role(name, &[]);
+        let caller = Caller::Agent(parent);
+        let p = prepare(&f.node, f.state.path(), caller, &r).unwrap();
+        f.node.spawn_role_by(caller, p.spawn, &p.stamp).unwrap().id
+    }
+
+    /// The messages in `parent`'s mailbox (marked read).
+    fn inbox(f: &Fx, parent: u64) -> Vec<fleet_proto::Message> {
+        f.node.inbox(Caller::Agent(parent), Some(0), 0).unwrap().0
+    }
+
+    async fn still_running(node: &Node, id: u64) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(node.exit_code(id), None, "agent {id} was stopped");
+    }
+
+    #[tokio::test]
+    async fn a_done_report_ends_an_ends_on_done_agent_and_the_parent_reads_it() {
+        let f = fx(Quotas::default());
+        f.role("lead", SLEEP);
+        f.role("watcher", &format!("{SLEEP}\nends_on_done = true\n"));
+        let lead = f.user_spawned("lead");
+        let w = child_spawned(&f, lead, "watcher");
+        // working and waiting never end it.
+        f.node
+            .report(w, ReportedState::ReportedWorking, "watching")
+            .unwrap();
+        f.node
+            .report(w, ReportedState::ReportedWaiting, "CI is slow")
+            .unwrap();
+        still_running(&f.node, w).await;
+        f.node
+            .report(w, ReportedState::ReportedDone, "PR #12 merged")
+            .unwrap();
+        wait_exited(&f.node, w).await;
+        let got = inbox(&f, lead);
+        let kinds: Vec<_> = got.iter().map(|m| (m.kind(), m.body.as_str())).collect();
+        assert_eq!(kinds.len(), 4, "{kinds:?}");
+        assert_eq!(kinds[2], (MessageKind::Status, "PR #12 merged"));
+        assert_eq!(got[2].status, "done");
+        // The exit says it ended on done, not that it crashed.
+        assert_eq!(got[3].kind(), MessageKind::Exit);
+        assert!(
+            got[3]
+                .body
+                .starts_with("ended on done (stopped by fleetd; exited with code "),
+            "{}",
+            got[3].body
+        );
+        // Its history stays: the agent is exited, not removed.
+        assert!(f.node.role_snapshot(w).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_error_report_ends_it_too() {
+        let f = fx(Quotas::default());
+        f.role("lead", SLEEP);
+        f.role("watcher", &format!("{SLEEP}\nends_on_done = true\n"));
+        let lead = f.user_spawned("lead");
+        let w = child_spawned(&f, lead, "watcher");
+        f.node
+            .report(w, ReportedState::ReportedError, "no PR")
+            .unwrap();
+        wait_exited(&f.node, w).await;
+        let got = inbox(&f, lead);
+        assert_eq!(got[0].status, "error");
+        assert!(
+            got[1]
+                .body
+                .starts_with("ended on error (stopped by fleetd;"),
+            "{}",
+            got[1].body
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_key_a_done_report_leaves_the_agent_running() {
+        let f = fx(Quotas::default());
+        f.role("lead", SLEEP);
+        f.role("plain", SLEEP);
+        f.role("off", &format!("{SLEEP}\nends_on_done = false\n"));
+        let lead = f.user_spawned("lead");
+        for role in ["plain", "off"] {
+            let a = child_spawned(&f, lead, role);
+            f.node.report(a, ReportedState::ReportedDone, "").unwrap();
+            still_running(&f.node, a).await;
+            // An exit after a done report, without the key, is a plain exit.
+            f.node.kill(a).unwrap();
+            wait_exited(&f.node, a).await;
+            let got = inbox(&f, lead);
+            let exit = got.last().unwrap();
+            assert_eq!(exit.kind(), MessageKind::Exit);
+            assert!(exit.body.starts_with("exited with code "), "{}", exit.body);
+        }
+        // A plain agent (no role, no snapshot) is not ended either.
+        let a = f
+            .node
+            .spawn(SpawnAgent {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "exec sleep 600".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        f.node.report(a, ReportedState::ReportedDone, "").unwrap();
+        still_running(&f.node, a).await;
+    }
+
+    #[tokio::test]
+    async fn an_old_snapshot_without_the_key_reads_as_false() {
+        use prost::Message as _;
+        // A snapshot written before the key existed: its spec has no field 16.
+        let old = fleet_proto::RoleSnapshot {
+            role: Some(fleet_proto::RoleInfo {
+                spec: Some(RoleSpec {
+                    name: "watcher".into(),
+                    program: vec!["/bin/sh".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bytes = old.encode_to_vec();
+        let back = fleet_proto::RoleSnapshot::decode(bytes.as_slice()).unwrap();
+        assert!(!back.role.unwrap().spec.unwrap().ends_on_done);
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_the_key_and_show_and_the_card_carry_it() {
+        let mut f = fx(Quotas::default());
+        f.role("lead", SLEEP);
+        f.role("watcher", &format!("{SLEEP}\nends_on_done = true\n"));
+        let lead = f.user_spawned("lead");
+        let w = child_spawned(&f, lead, "watcher");
+        let response::Kind::RoleDetail(d) = f.call(1, show_agent_req(w)).await else {
+            panic!("not a detail");
+        };
+        let spec = d.snapshot.unwrap().role.unwrap().spec.unwrap();
+        assert!(spec.ends_on_done);
+        f.node.report(w, ReportedState::ReportedDone, "").unwrap();
+        wait_exited(&f.node, w).await;
+        let req = request::Kind::Restart(RestartAgent {
+            agent_id: w,
+            ..Default::default()
+        });
+        let r = match f.call(2, req).await {
+            response::Kind::Restarted(r) => r.agent.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let snap = f.node.role_snapshot(r.id).unwrap().unwrap();
+        assert!(snap.role.unwrap().spec.unwrap().ends_on_done);
+        // The restarted agent ends on done as well.
+        f.node
+            .report(r.id, ReportedState::ReportedDone, "")
+            .unwrap();
+        wait_exited(&f.node, r.id).await;
+    }
+
+    #[tokio::test]
+    async fn the_approval_card_says_it_ends_on_done() {
+        let quotas = Quotas {
+            spawn_approval: true,
+            ..Default::default()
+        };
+        let mut f = fx(quotas);
+        f.role(
+            "overseer",
+            &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+        );
+        f.role("watcher", &format!("{SLEEP}\nends_on_done = true\n"));
+        let o = f.user_spawned("overseer");
+        f.conn.caller = Caller::Agent(o);
+        let r = f.spawn_role("watcher", &[]);
+        assert!(
+            f.conn
+                .handle(Request {
+                    id: 1,
+                    kind: Some(request::Kind::SpawnRole(Box::new(r))),
+                })
+                .await
+        );
+        let pending = wait_pending(&f.node).await;
+        assert_eq!(pending.role, "watcher");
+        assert!(pending.ends_on_done);
+    }
 }
