@@ -272,4 +272,34 @@ mod tests {
             assert!(SKILL.contains(needle), "skill does not mention {needle}");
         }
     }
+
+    /// The composition protocol of issue #278: one purpose per agent, a
+    /// standard result, helpers, escalation, models, caps and journals.
+    #[test]
+    fn covers_the_composition_protocol() {
+        for needle in [
+            "## Compose: one purpose per agent",
+            "fleet role list",
+            "fleet spawn --role <r> --model <m>",
+            "#277",
+            "fleet report done",
+            "fleet message parent",
+            "`approve`",
+            "`changes: N`",
+            "`cause: …`",
+            "`PR: <url>`",
+            "--state done,error,exited,waiting,message",
+            "read-only",
+            "fleet report waiting --question",
+            "Never answer another agent's",
+            "never merge or push",
+            "\"/model <m>\" --enter",
+            "phase boundaries",
+            "3 task agents",
+            "2 helpers",
+            "journal",
+        ] {
+            assert!(SKILL.contains(needle), "skill does not mention {needle}");
+        }
+    }
 }

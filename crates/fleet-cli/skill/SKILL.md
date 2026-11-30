@@ -53,15 +53,8 @@ Check the code instead of parsing the text. A 3 is final: do not retry.
 
 ## Coordinate: report, wait, message, lease
 
-This replaces polling screens. The loop for a parent that hands out work:
-
-```sh
-id=$(fleet spawn --cwd DIR --name review-otter -- claude "review the diff; report with fleet report")
-fleet wait <id> --state done,error,exited,lost --timeout 30m
-fleet inbox
-```
-
-Pick the fitting tool:
+This replaces polling screens ("Compose" below has the loop). Pick the
+fitting tool:
 
 - **`fleet report <working|waiting|done|error> "note"`**: tell your parent
   (or the user, for a root agent) how you are doing. A note is at most 200
@@ -100,14 +93,11 @@ Pick the fitting tool:
   ```sh
   fleet lease perf-wall --wait -- cargo bench
   ```
-- **`fleet send <id> "text" --enter`**: the fallback, for an agent that does
-  not read its inbox. It types into the other agent's terminal as if the user
-  did, so see "Message an agent" below.
+- **`fleet send <id> "text" --enter`**: the fallback; see "Message an agent".
 
-When you hand work to agents you spawned, write your id (your
-`$FLEET_AGENT_ID`) into their prompt and ask for one `fleet report` per event:
-done (with the result, e.g. a PR URL) or blocked. Not progress chatter. An
-agent that crashed or is stuck on a permission prompt cannot report: check
+When you hand work to agents you spawned, ask for one `fleet report` per
+event (done or blocked), not progress chatter; "Compose" below has the
+result format. An agent that crashed or is stuck on a permission prompt cannot report: check
 `fleet tree`, `fleet ls --json` and `fleet screen <id>` if a report is overdue.
 Agents working in parallel on one repo each need their own git worktree
 (next section).
@@ -170,6 +160,44 @@ its folders.
   as an overseer does above. Not the user's root shells, itself or another
   overseer outside its descendants. With no `project` label it has only its
   descendants.
+
+## Compose: one purpose per agent
+
+Every agent does one kind of work; your role's instructions say which. This
+is the protocol all roles share:
+
+- **One purpose.** If your task needs another kind of work (a review, log
+  analysis, CI watching, a spec), find its role with `fleet role list` and
+  spawn it instead of doing it yourself. Pick the model at spawn with
+  `fleet spawn --role <r> --model <m> [--var k=v] "<task>"` (`--model` needs
+  a fleetd with #277; on an older one leave it out).
+- **Result.** Every role ends the same way: `fleet report done "<one line>"`,
+  then `fleet message parent "<verdict>; <where>"`. The verdict is one of
+  `approve`, `changes: N`, `cause: …` or `PR: <url>`; where is the full
+  output: a file in the worktree, or a PR comment.
+- **Helpers** are your children, working **read-only** in your worktree (no
+  edits, commits or pushes). Keep a wait running (in the background), read
+  your inbox when it matches, act on the verdict, and wait again:
+
+  ```sh
+  fleet spawn --role code-reviewer --cwd "$PWD" "review the diff against main"
+  fleet wait <id> --state done,error,exited,waiting,message --timeout 30m
+  fleet inbox
+  ```
+- **Escalation.** Decisions go up as `fleet report waiting --question "…"
+  --choice "…"` (see "Ask the user a question"). Never answer another agent's
+  question on the user's behalf, and never merge or push unless your task
+  says so.
+- **Models (Claude Code).** Spawn with the cheapest model that fits. A
+  supervisor may switch a running Claude Code agent with
+  `fleet send <id> "/model <m>" --enter`, but only at clear phase boundaries
+  (the PR is open, it is babysitting CI). It logs each switch, and may always
+  switch back up.
+- **Limits.** Respect the caps your parent gives you; by default
+  3 task agents per supervisor and 2 helpers per task.
+- **Long-running agents** keep a journal file (done, open, who runs what).
+  When your context gets long, bring it up to date and report `waiting` with
+  its path, to be restarted fresh from it.
 
 ## Work in parallel: worktrees
 
