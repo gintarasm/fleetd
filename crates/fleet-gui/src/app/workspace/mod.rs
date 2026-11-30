@@ -43,6 +43,7 @@ use super::rename::RenameSheet;
 use super::save_role_sheet::SaveRoleSheet;
 use super::search_all_view::SearchAllView;
 use super::send_sheet::SendSheet;
+use super::sidebar_view::CursorScroll;
 use super::split_chooser::SplitChooserView;
 use super::split_dividers::SplitDrag;
 use super::text_field::TextField;
@@ -295,6 +296,8 @@ pub struct Workspace {
     pub(crate) filter_field: Entity<TextField>,
     status_filter: StatusFilter,
     sidebar_focus: FocusHandle,
+    /// The list's scroll, which follows the keyboard row (ADR 0172).
+    sidebar_scroll: CursorScroll,
     /// The sidebar groups and tabs the last frame drew (gpui's test
     /// selectors outlive the frame that drew them).
     #[cfg(test)]
@@ -461,6 +464,7 @@ impl Workspace {
             filter_field,
             status_filter: StatusFilter::All,
             sidebar_focus: cx.focus_handle(),
+            sidebar_scroll: CursorScroll::default(),
             #[cfg(test)]
             drawn_sidebar: Vec::new(),
             #[cfg(test)]

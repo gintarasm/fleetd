@@ -394,3 +394,209 @@ fn sidebar_commands_group_filter_and_fold(cx: &mut TestAppContext) {
     s.cx.dispatch_action(GroupByFolder);
     assert_eq!(s.app.read_with(s.cx, |a, _| a.group_by()), GroupBy::Folder);
 }
+
+/// Arrow keys in the list (#228, ADR 0172). Three agents of one group,
+/// drawn newest first: 3, 2, 1.
+fn three_rows(s: &mut Setup<'_>, fake: &Fake) {
+    agents(
+        s,
+        fake,
+        vec![row(1, "/w", 1), row(2, "/w", 2), row(3, "/w", 3)],
+    );
+    assert_eq!(tabs_drawn(s), [3, 2, 1]);
+}
+
+/// A click on the sidebar's empty space below the tabs.
+fn click_empty_sidebar(s: &mut Setup<'_>) {
+    s.cx.run_until_parked();
+    let tabs = s.cx.debug_bounds("sidebar").expect("sidebar drawn");
+    let at = point(tabs.left() + gpui::px(20.), tabs.bottom() - gpui::px(10.));
+    s.cx.simulate_click(at, Modifiers::none());
+    s.cx.run_until_parked();
+}
+
+fn keys(s: &mut Setup<'_>, keys: &str) {
+    s.cx.simulate_keystrokes(keys);
+    s.cx.run_until_parked();
+}
+
+fn cursor(s: &mut Setup<'_>) -> Option<u64> {
+    s.ws.read_with(s.cx, |w, _| w.row_selection().anchor())
+}
+
+fn picked(s: &mut Setup<'_>) -> Vec<u64> {
+    s.ws.read_with(s.cx, |w, _| w.row_selection().ids().to_vec())
+}
+
+fn shown(s: &mut Setup<'_>) -> Option<u64> {
+    s.app.read_with(s.cx, |a, _| a.layout().agent(a.focused()))
+}
+
+#[gpui::test]
+fn down_from_the_filter_focuses_the_first_row_and_down_down_return_shows_the_third(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    three_rows(&mut s, &fake);
+    keys(&mut s, "cmd-alt-f");
+    assert!(!drawn(&mut s, "tab-3-focus"));
+    keys(&mut s, "down");
+    assert!(!filter_focused(&mut s));
+    assert_eq!(cursor(&mut s), Some(3));
+    assert!(drawn(&mut s, "tab-3-focus"));
+
+    keys(&mut s, "down down");
+    assert_eq!(cursor(&mut s), Some(1));
+    assert!(drawn(&mut s, "tab-1-focus"));
+    assert_eq!(shown(&mut s), None, "moving shows nothing");
+    keys(&mut s, "enter");
+    assert_eq!(shown(&mut s), Some(1));
+    assert!(pane_focused(&mut s));
+}
+
+#[gpui::test]
+fn down_from_the_filter_goes_to_the_first_match(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![row(1, "/a", 1), row(2, "/b", 2)]);
+    keys(&mut s, "cmd-alt-f");
+    s.cx.simulate_input("/b");
+    keys(&mut s, "down");
+    assert_eq!(cursor(&mut s), Some(2));
+    assert_eq!(filter_text(&mut s), "/b");
+}
+
+#[gpui::test]
+fn arrows_start_at_the_shown_agent_and_space_peeks_without_a_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    three_rows(&mut s, &fake);
+    s.ws.update_in(s.cx, |w, window, cx| w.show_agent(2, window, cx));
+    click_empty_sidebar(&mut s);
+    keys(&mut s, "down");
+    assert_eq!(cursor(&mut s), Some(1));
+    keys(&mut s, "up up up");
+    assert_eq!(cursor(&mut s), Some(3), "stops at the top");
+    keys(&mut s, "space");
+    assert!(s.ws.read_with(s.cx, |w, _| w.peek().is_some()));
+}
+
+#[gpui::test]
+fn shift_arrows_extend_and_shrink_the_selection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    three_rows(&mut s, &fake);
+    click_empty_sidebar(&mut s);
+    keys(&mut s, "down shift-down shift-down");
+    assert_eq!(picked(&mut s), [3, 2, 1]);
+    keys(&mut s, "shift-up");
+    assert_eq!(picked(&mut s), [3, 2]);
+    keys(&mut s, "down");
+    assert_eq!(picked(&mut s), [] as [u64; 0]);
+    assert_eq!(cursor(&mut s), Some(1));
+}
+
+#[gpui::test]
+fn down_skips_a_collapsed_group(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(
+        &mut s,
+        &fake,
+        vec![
+            project(row(1, "/a", 1), "alpha"),
+            project(row(2, "/b", 2), "beta"),
+            project(row(3, "/c", 3), "gamma"),
+        ],
+    );
+    click(&mut s, "group-beta");
+    click_empty_sidebar(&mut s);
+    keys(&mut s, "down down");
+    assert_eq!(cursor(&mut s), Some(3));
+}
+
+#[gpui::test]
+fn left_closes_a_group_and_right_opens_it_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(
+        &mut s,
+        &fake,
+        vec![
+            project(row(1, "/a", 1), "alpha"),
+            project(row(2, "/b", 2), "beta"),
+            project(row(3, "/c", 3), "gamma"),
+        ],
+    );
+    click_empty_sidebar(&mut s);
+    keys(&mut s, "down down left");
+    assert_eq!(tabs_drawn(&mut s), [1, 3]);
+    assert!(drawn(&mut s, "group-beta-focus"), "the header has the ring");
+    // Return has no row to show.
+    keys(&mut s, "enter");
+    assert_eq!(shown(&mut s), None);
+    keys(&mut s, "right");
+    assert_eq!(tabs_drawn(&mut s), [1, 2, 3]);
+    assert_eq!(cursor(&mut s), Some(2));
+    // From a closed group, the arrows go to its neighbours.
+    keys(&mut s, "left down");
+    assert_eq!(cursor(&mut s), Some(3));
+    keys(&mut s, "up");
+    assert_eq!(cursor(&mut s), Some(1));
+}
+
+#[gpui::test]
+fn right_expands_a_collapsed_parent_and_left_closes_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    // More than three children: the parent starts collapsed (ADR 0074).
+    let mut rows = vec![row(1, "/w", 100)];
+    for id in 2..=5 {
+        let mut child = row(id, "/w", id as i64);
+        child.info.labels.insert("fleet.parent".into(), "1".into());
+        rows.push(child);
+    }
+    agents(&mut s, &fake, rows);
+    assert_eq!(tabs_drawn(&mut s), [1]);
+    click_empty_sidebar(&mut s);
+    keys(&mut s, "down right");
+    assert_eq!(tabs_drawn(&mut s), [1, 2, 3, 4, 5]);
+    // ← on a child goes to its parent, then closes it.
+    keys(&mut s, "down down left");
+    assert_eq!(cursor(&mut s), Some(1));
+    keys(&mut s, "left");
+    assert_eq!(tabs_drawn(&mut s), [1]);
+}
+
+#[gpui::test]
+fn the_list_scrolls_to_keep_the_anchor_row_in_view(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(
+        &mut s,
+        &fake,
+        (1..=60).map(|id| row(id, "/w", id as i64)).collect(),
+    );
+    keys(&mut s, "cmd-alt-f down");
+    let in_view = |s: &mut Setup<'_>, tab: &'static str| {
+        // The scroll lands in the frame after the move's.
+        s.cx.run_until_parked();
+        let list = s.cx.debug_bounds("sidebar").unwrap();
+        let row = s.cx.debug_bounds(tab).unwrap();
+        row.top() >= list.top() && row.bottom() <= list.bottom()
+    };
+    assert!(!in_view(&mut s, "tab-1"));
+    keys(&mut s, &vec!["down"; 59].join(" "));
+    assert!(in_view(&mut s, "tab-1"));
+    keys(&mut s, &vec!["up"; 59].join(" "));
+    assert!(in_view(&mut s, "tab-60"));
+}

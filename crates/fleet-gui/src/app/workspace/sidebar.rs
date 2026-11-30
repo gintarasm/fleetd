@@ -6,8 +6,9 @@ use super::{Modal, Workspace, with_workspace};
 use crate::app::context_menu::{self, MenuLine};
 use crate::app::keymap::FocusFilter;
 use crate::app::peek_view::{PeekEvent, PeekView};
-use crate::app::sidebar_view::tab_title;
+use crate::app::sidebar_view::{SidebarRing, tab_title};
 use crate::core::broadcast::RowClick;
+use crate::core::keyboard_nav::{TreeStep, next_row, tree_arrow};
 use crate::core::labels::{CHIP_MENU, ChipMenuItem, ChipTarget};
 use crate::core::menus::group_menu;
 use crate::core::peek::sidebar_target;
@@ -164,6 +165,10 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
+        if !m.alt && self.list_key(&ev.keystroke.key, m.shift, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // Space peeks at the selected row, as Quick Look (ADR 0103).
         if ev.keystroke.key == "space"
             && !m.alt
@@ -185,6 +190,153 @@ impl Workspace {
         let field = self.filter_field.clone();
         window.focus(field.read(cx).focus_handle());
         field.update(cx, |f, cx| f.insert(&text, cx));
+        cx.stop_propagation();
+    }
+
+    /// The arrows and Return in the list (ADR 0172). True when `key` was
+    /// one of them.
+    fn list_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match (key, shift) {
+            ("up", _) => self.step_row(-1, shift, cx),
+            ("down", _) => self.step_row(1, shift, cx),
+            ("left", false) => self.tree_key(true, cx),
+            ("right", false) => self.tree_key(false, cx),
+            ("enter", false) => {
+                let drawn = self
+                    .row_selection
+                    .anchor()
+                    .filter(|&a| drawn_order(&self.sidebar_groups(cx)).contains(&a));
+                if let Some(id) = drawn {
+                    self.row_selection.move_to(id);
+                    self.reveal_in_project(id, window, cx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The title of the collapsed group that hides `agent`'s row, with
+    /// how many rows are drawn above its header.
+    fn folded_group_of(
+        &self,
+        agent: u64,
+        groups: &[SidebarGroup],
+        cx: &App,
+    ) -> Option<(String, usize)> {
+        let app = self.app.read(cx);
+        let title = group_agents_by(app.shown_agents(), &app.home, app.group_by())
+            .into_iter()
+            .find(|g| g.agents.iter().any(|r| r.info.id == agent))?
+            .title;
+        let at = groups
+            .iter()
+            .position(|g| g.title == title && g.collapsed)?;
+        let above = groups[..at].iter().map(|g| g.agents.len()).sum();
+        Some((title, above))
+    }
+
+    /// Where the sidebar's focus ring goes: the anchor row, or the header
+    /// of the collapsed group that hides it.
+    pub(super) fn sidebar_ring(&self, groups: &[SidebarGroup], cx: &App) -> Option<SidebarRing> {
+        let anchor = self.row_selection.anchor()?;
+        if drawn_order(groups).contains(&anchor) {
+            return Some(SidebarRing::Row(anchor));
+        }
+        self.folded_group_of(anchor, groups, cx)
+            .map(|(title, _)| SidebarRing::Group(title))
+    }
+
+    /// ↑ or ↓ (`delta`), from the anchor row, else the focused pane's
+    /// agent; with ⇧ the selection is extended.
+    fn step_row(&mut self, delta: i32, extend: bool, cx: &mut Context<Self>) {
+        let groups = self.sidebar_groups(cx);
+        let order = drawn_order(&groups);
+        let current = {
+            let app = self.app.read(cx);
+            app.layout().agent(app.focused())
+        };
+        let from = self.row_selection.anchor().or(current);
+        // From a row in a collapsed group: step from the group's place.
+        let mut steps = order.clone();
+        if let Some(from) = from.filter(|f| !order.contains(f))
+            && let Some((_, above)) = self.folded_group_of(from, &groups, cx)
+        {
+            steps.insert(above, from);
+        }
+        let Some(next) = next_row(&steps, from, delta).filter(|n| order.contains(n)) else {
+            return;
+        };
+        if extend {
+            self.row_selection.extend_to(next, &order, current);
+        } else {
+            self.row_selection.move_to(next);
+        }
+        self.show_cursor(cx);
+    }
+
+    /// ← or → on the anchor row: its children, its parent or its group.
+    fn tree_key(&mut self, left: bool, cx: &mut Context<Self>) {
+        let Some(anchor) = self.row_selection.anchor() else {
+            return;
+        };
+        let groups = self.sidebar_groups(cx);
+        let found = groups.iter().find_map(|g| {
+            let at = g.agents.iter().position(|r| r.info.id == anchor)?;
+            Some((g, at))
+        });
+        let Some((group, at)) = found else {
+            if !left && let Some((title, _)) = self.folded_group_of(anchor, &groups, cx) {
+                self.toggle_group(&title, cx);
+                self.show_cursor(cx);
+            }
+            return;
+        };
+        let typed = !self.filter_field.read(cx).text().trim().is_empty();
+        let filtering = typed || self.status_filter != StatusFilter::All;
+        match tree_arrow(left, &group.layout, at, !filtering, !typed) {
+            Some(TreeStep::ToggleRow) => {
+                self.toggle_disclosure(anchor, group.layout[at].children, cx);
+            }
+            Some(TreeStep::Select(parent)) => {
+                self.row_selection.move_to(group.agents[parent].info.id);
+                self.show_cursor(cx);
+            }
+            Some(TreeStep::CloseGroup) => self.toggle_group(&group.title, cx),
+            None => {}
+        }
+    }
+
+    /// The next frame scrolls the list to the anchor row.
+    fn show_cursor(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_scroll.request();
+        cx.notify();
+    }
+
+    /// ↓ in the filter field: the list gets the keyboard, on its first
+    /// row. Taken before the field, which would move its caret.
+    pub(crate) fn filter_capture_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &ev.keystroke.modifiers;
+        if ev.keystroke.key != "down" || m.platform || m.control || m.alt || m.shift {
+            return;
+        }
+        let Some(&first) = drawn_order(&self.sidebar_groups(cx)).first() else {
+            return;
+        };
+        self.row_selection.move_to(first);
+        window.focus(&self.sidebar_focus);
+        self.show_cursor(cx);
         cx.stop_propagation();
     }
 
@@ -372,11 +524,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let order: Vec<u64> = self
-            .sidebar_groups(cx)
-            .iter()
-            .flat_map(|g| g.agents.iter().map(|r| r.info.id))
-            .collect();
+        let order = drawn_order(&self.sidebar_groups(cx));
         let current = {
             let app = self.app.read(cx);
             app.layout().agent(app.focused())
@@ -391,4 +539,12 @@ impl Workspace {
             RowClick::Selected => cx.notify(),
         }
     }
+}
+
+/// The agents of `groups` as drawn, top to bottom.
+fn drawn_order(groups: &[SidebarGroup]) -> Vec<u64> {
+    groups
+        .iter()
+        .flat_map(|g| g.agents.iter().map(|r| r.info.id))
+        .collect()
 }
