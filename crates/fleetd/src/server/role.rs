@@ -1033,7 +1033,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(c.args, ["--model", "sonnet"]);
-        // The role drops it: the snapshot, as it was started.
+        // The role drops it: its current default, with a note.
         f.role(
             "coder",
             &format!("program = [{claude:?}]\nmodels = [\"haiku\"]\n"),
@@ -1046,12 +1046,17 @@ mod tests {
         });
         match f.call(7, req).await {
             response::Kind::Restarted(r) => {
-                assert!(
-                    r.note.contains("no longer offers model sonnet"),
-                    "{}",
-                    r.note
+                assert_eq!(
+                    r.note,
+                    "sonnet is no longer in role \"coder\"'s models; restarted on haiku"
                 );
-                assert_eq!(r.agent.unwrap().args, ["--model", "sonnet"]);
+                let d = r.agent.unwrap();
+                assert_eq!(d.args, ["--model", "haiku"]);
+                let response::Kind::RoleDetail(detail) = f.call(8, show_agent_req(d.id)).await
+                else {
+                    panic!("not a detail");
+                };
+                assert_eq!(detail.snapshot.unwrap().model, "haiku");
             }
             other => panic!("{other:?}"),
         }

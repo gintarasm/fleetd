@@ -59,7 +59,8 @@ A role names its program, but not which model that program runs. A supervisor, a
 
 - **`RoleSnapshot.model`** (8) is the model the agent runs: the asked one, else the default. It is empty when the role has no `models`.
 - **Restart** keeps the snapshot's model even when the role's default has changed since.
-  - **The role no longer lists the model** (or no longer has `models`): the agent restarts **from its snapshot**, with its old argv and so its old model. `Restarted.note` gives the reason, for example `role "coder" no longer offers model sonnet (its models: haiku)`. This is the same rule 0133 uses for vars that no longer fit: the snapshot is what was started and approved.
+  - **The role no longer lists the model** (the user's decision, 2026-11-30): the restart uses the role's **current default**, its first model. Everything else is rebuilt from the current definition as usual. `Restarted.note` says so: `sonnet is no longer in role "coder"'s models; restarted on haiku`. The new snapshot records the new model. The other fallback rules (0133) are unchanged.
+  - **The role no longer has `models` at all:** there is no default to switch to, so the agent restarts **from its snapshot**, with its old argv and model, and the note says why (`role "coder" no longer offers model sonnet (it lists no models)`).
   - **The snapshot has no model and the role now has `models`:** the restart uses the role's default, as a new spawn would. A role with `models` always runs one of them.
 - **Duplicate in the GUI does not keep the model yet.** The snapshot carries it, but fleet-gui's Duplicate builds its `SpawnRole` without `model`, so the duplicate runs the role's default.
 - **Save as role in the GUI can keep `models` for a program without a model flag.** It copies the base spec's `models` while the user may change the command. The daemon's `SaveRole` check then refuses the role, or a hand-edited result fails to load.

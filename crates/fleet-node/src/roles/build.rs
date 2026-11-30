@@ -278,6 +278,9 @@ pub struct Rebuilt {
     /// The role's current labels: added for keys the agent lacks.
     pub role_labels: BTreeMap<String, String>,
     pub stamp: RoleStamp,
+    /// What the restart changed that the user should hear about (a model
+    /// the role no longer lists, ADR 0170): `Restarted.note`.
+    pub note: Option<String>,
 }
 
 /// `role` (resolved again, by name) with `snapshot`'s vars and prompt.
@@ -316,11 +319,21 @@ pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result
     // The agent keeps its model (ADR 0170); one started without a model
     // gets the role's default, as a spawn now would.
     let models = &role.spec.models;
+    let mut note = None;
     let model = if snapshot.model.is_empty() {
         models.first().cloned()
     } else if models.contains(&snapshot.model) {
         Some(snapshot.model.clone())
+    } else if let Some(default) = models.first() {
+        // The user's decision (ADR 0170): the role's current default,
+        // said in the note.
+        note = Some(format!(
+            "{} is no longer in role {:?}'s models; restarted on {default}",
+            snapshot.model, role.name
+        ));
+        Some(default.clone())
     } else {
+        // No models at all: no default to use, so the snapshot.
         return Err(format!(
             "role {:?} no longer offers model {} ({})",
             role.name,
@@ -361,6 +374,7 @@ pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result
                 ..snapshot.clone()
             },
         },
+        note,
     })
 }
 
@@ -952,12 +966,20 @@ mod tests {
         let rb = rebuild(&r, &snap, 1).unwrap();
         assert_eq!(rb.args, s(&["-m", "gpt-5-mini"]));
         assert_eq!(rb.stamp.snapshot.model, "gpt-5-mini");
-        // The role no longer offers it: the snapshot is used.
-        r.spec.models = s(&["o5"]);
+        // Unchanged model: no note.
+        assert_eq!(rb.note, None);
+        // The role no longer offers it: its current default, with a note
+        // (the user's decision, ADR 0170).
+        r.spec.models = s(&["o5", "o6"]);
+        let rb = rebuild(&r, &snap, 0).unwrap();
+        assert_eq!(rb.args, s(&["-m", "o5"]));
+        assert_eq!(rb.stamp.snapshot.model, "o5");
         assert_eq!(
-            rebuild(&r, &snap, 0).unwrap_err(),
-            "role \"coder\" no longer offers model gpt-5-mini (its models: o5)"
+            rb.note.as_deref(),
+            Some("gpt-5-mini is no longer in role \"coder\"'s models; restarted on o5")
         );
+        assert!(!changed_since(Some(&r), &rb.stamp.snapshot));
+        // No models at all: no default, so the snapshot, as before.
         r.spec.models.clear();
         assert_eq!(
             rebuild(&r, &snap, 0).unwrap_err(),
