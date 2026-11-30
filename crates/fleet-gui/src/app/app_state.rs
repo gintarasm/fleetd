@@ -57,6 +57,7 @@ use crate::core::style::chrome;
 use crate::core::tabs::Tabs;
 use crate::core::target::Target;
 use crate::core::titlebar::{UpdateButton, update_button};
+use crate::core::toasts::{ErrorKind, Toasts, Top};
 use crate::core::worktree::{Actions, can_show_changes, refresh_on};
 use crate::core::zoom::{FontZoom, Zoom};
 
@@ -595,13 +596,11 @@ pub struct AppState {
     since: Since,
     /// The window is open and has focus: no notifications then.
     window_active: bool,
-    /// The last error, shown until dismissed or replaced.
-    pub(super) error: Option<String>,
-    /// A neutral message (a successful restart), shown when there is no
-    /// error; dismissed the same way.
-    pub(super) notice: Option<String>,
-    /// The notice offers "Show in Settings" (a role was saved, ADR 0135).
-    pub(super) notice_shows_roles: bool,
+    /// The error queue (kept until dismissed) and the neutral notice
+    /// (gone after a few seconds), ADR 0171.
+    pub(super) toasts: Toasts,
+    /// Closes the notice when its time is up (one timer, no ticking).
+    notice_expiry: Option<Task<()>>,
     /// Agents that exited while the window watched (#44), each with a
     /// Restart; they go on their own after a while.
     pub(super) exit_toasts: ExitToasts,
@@ -609,8 +608,6 @@ pub struct AppState {
     exit_expiry: Option<Task<()>>,
     /// The agent whose success is being celebrated, and since when.
     pub(super) celebrating: Option<(u64, Instant)>,
-    /// `error` is a failure to connect, cleared once connected.
-    error_is_connection: bool,
     /// A config error from launch, still shown after the first connect.
     config_error: Option<String>,
     /// What is on its way into each pane, and which layout agents the
@@ -736,11 +733,15 @@ impl AppState {
             authorizer: std::rc::Rc::new(super::attention::authorize),
             since: Since::default(),
             window_active: false,
-            error: state_error,
-            error_is_connection: false,
+            toasts: {
+                let mut t = Toasts::default();
+                if let Some(e) = state_error {
+                    t.push_error(e, ErrorKind::Plain);
+                }
+                t
+            },
+            notice_expiry: None,
             config_error: None,
-            notice: None,
-            notice_shows_roles: false,
             exit_toasts: ExitToasts::default(),
             exit_expiry: None,
             celebrating: None,
@@ -862,7 +863,13 @@ impl AppState {
         self.titles.clear();
         // The old target's message lines and notice are not the new one's.
         self.message_edges.clear();
-        self.notice = None;
+        // Its errors too, but a launch config error outlives the first
+        // connect.
+        self.toasts.clear();
+        self.notice_expiry = None;
+        if let Some(e) = self.config_error.take() {
+            self.toasts.push_error(e, ErrorKind::Plain);
+        }
         // The new target's waiting and ended agents are not news.
         self.statuses.clear();
         self.bells.clear();
@@ -871,9 +878,6 @@ impl AppState {
         self.new_children = NewChildren::default();
         self.alerts = Alerts::default();
         self.since.clear();
-        // A launch config error outlives the first connect only.
-        self.error = self.config_error.take();
-        self.error_is_connection = false;
         self.exit_toasts = ExitToasts::default();
         self.exit_expiry = None;
         self.celebrating = None;
@@ -1125,8 +1129,9 @@ impl AppState {
         }
     }
 
+    /// The error shown: the most recent one not yet dismissed.
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.toasts.top_error()
     }
 
     /// Who wrote to whom lately on the current target (graph view).
@@ -1135,7 +1140,7 @@ impl AppState {
     }
 
     pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+        self.toasts.notice().map(|n| n.text.as_str())
     }
 
     fn target_key(&self) -> String {
@@ -1300,17 +1305,14 @@ impl AppState {
                         self.refresh_update_available(cx);
                         self.list_actions(cx);
                     }
-                    if state == ConnState::Connected && self.error_is_connection {
-                        self.error = None;
-                        self.error_is_connection = false;
+                    if state == ConnState::Connected && self.toasts.clear_connection_error() {
                         cx.notify();
                     }
                     chrome = true;
                 }
                 UiEvent::ConnectionError(e) => {
                     eprintln!("fleet-gui: {e}");
-                    self.error = Some(e);
-                    self.error_is_connection = true;
+                    self.toasts.push_error(e, ErrorKind::Connection);
                     cx.notify();
                 }
                 UiEvent::DaemonRestarted(outcome) => {
@@ -1321,8 +1323,7 @@ impl AppState {
                     // make it a problem: the error toast.
                     if outcome.is_success() {
                         eprintln!("fleet-gui: {outcome}");
-                        self.notice = Some(outcome.to_string());
-                        cx.notify();
+                        self.show_notice(outcome.to_string(), cx);
                     } else {
                         self.show_error(outcome.to_string(), cx);
                     }
@@ -1600,7 +1601,10 @@ impl AppState {
         let on = !self.config.notifications;
         self.config.notifications = on;
         if let Err(e) = crate::core::config::save_notifications(&self.state_dir, on) {
-            self.error = Some(format!("cannot save notifications setting: {e}"));
+            self.toasts.push_error(
+                format!("cannot save notifications setting: {e}"),
+                ErrorKind::Plain,
+            );
         }
         self.notifications_turned(on, cx);
         cx.notify();
@@ -1755,8 +1759,7 @@ impl AppState {
                 let text = format!("cannot save the GUI state: {e}");
                 eprintln!("fleet-gui: {text}");
                 if !std::mem::replace(&mut self.save_failing, true) {
-                    self.error = Some(text);
-                    self.error_is_connection = false;
+                    self.toasts.push_error(text, ErrorKind::Plain);
                 }
             }
         }
@@ -2269,18 +2272,39 @@ impl AppState {
         self.show_notice(format!("{name} copied {chars} {unit} to the clipboard"), cx);
     }
 
-    /// Shows `text` in the neutral toast, until dismissed.
+    /// Shows `text` in the neutral toast, which closes on its own after
+    /// [`crate::core::toasts::NOTICE_TTL`] (or on its ✕); errors are not touched.
     pub fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
-        self.notice = Some(text);
-        self.notice_shows_roles = false;
-        cx.notify();
+        self.set_notice(text, false, cx);
     }
 
     /// [`AppState::show_notice`] with a "Show in Settings" that opens
     /// Settings › Roles (a role was saved).
     pub fn show_roles_notice(&mut self, text: String, cx: &mut Context<Self>) {
-        self.show_notice(text, cx);
-        self.notice_shows_roles = true;
+        self.set_notice(text, true, cx);
+    }
+
+    fn set_notice(&mut self, text: String, shows_roles: bool, cx: &mut Context<Self>) {
+        self.toasts.show_notice(text, shows_roles, Instant::now());
+        self.schedule_notice_expiry(cx);
+        cx.notify();
+    }
+
+    /// Wakes once, when the notice is due to close.
+    fn schedule_notice_expiry(&mut self, cx: &mut Context<Self>) {
+        self.notice_expiry = self.toasts.notice_expiry().map(|at| {
+            cx.spawn(async move |this, cx| {
+                let wait = at.saturating_duration_since(Instant::now());
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |s, cx| {
+                    // The timer waited until `at`: prune as of then at least.
+                    if s.toasts.prune(Instant::now().max(at)) {
+                        cx.notify();
+                    }
+                    s.notice_expiry = None;
+                });
+            })
+        });
     }
 
     /// Types `data` into an agent (Send to Agents…, ADR 0083).
@@ -2427,11 +2451,11 @@ impl AppState {
         }
     }
 
-    /// Shows `text` in the error toast, until dismissed.
+    /// Adds `text` to the top of the error toast's queue, until
+    /// dismissed; a notice showing stays.
     pub(super) fn show_error(&mut self, text: String, cx: &mut Context<Self>) {
         eprintln!("fleet-gui: {text}");
-        self.error = Some(text);
-        self.error_is_connection = false;
+        self.toasts.push_error(text, ErrorKind::Plain);
         cx.notify();
     }
 
@@ -2464,8 +2488,7 @@ impl AppState {
                 self.pane_sync.restart_started(pane, agent);
             }
             Err(e) => {
-                self.error = Some(e);
-                self.error_is_connection = false;
+                self.toasts.push_error(e, ErrorKind::Plain);
                 cx.notify();
             }
         }
@@ -2848,17 +2871,35 @@ impl AppState {
     /// Shows a config error from launch (also after the first connect).
     pub fn set_config_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.config_error = Some(message.clone());
-        self.error = Some(message);
-        self.error_is_connection = false;
+        self.toasts.push_error(message, ErrorKind::Plain);
         cx.notify();
     }
 
+    /// The error toast's ✕: the error shown goes, the next one (and any
+    /// notice) stays.
     pub(super) fn dismiss_error(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
-        self.notice = None;
-        self.notice_shows_roles = false;
-        self.error_is_connection = false;
-        cx.notify();
+        if self.toasts.dismiss_error() {
+            cx.notify();
+        }
+    }
+
+    /// The notice's ✕ (or its "Show in Settings").
+    pub(super) fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        if self.toasts.dismiss_notice() {
+            self.notice_expiry = None;
+            cx.notify();
+        }
+    }
+
+    /// Escape: closes the top toast (the error shown, else the notice).
+    /// False if none showed, so the key goes on.
+    pub(super) fn dismiss_top_toast(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.toasts.top() {
+            Some(Top::Error) => self.dismiss_error(cx),
+            Some(Top::Notice) => self.dismiss_notice(cx),
+            None => return false,
+        }
+        true
     }
 
     /// The live agents' names, which a generated name avoids.

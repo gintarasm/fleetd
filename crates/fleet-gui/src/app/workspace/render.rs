@@ -41,6 +41,7 @@ use crate::core::sidebar::{GroupBy, StatusFilter, ended};
 use crate::core::sidebar_tree::removable_ended;
 use crate::core::style::{chrome, motion, radius, space, text};
 use crate::core::titlebar::{Link, bar_title, window_title};
+use crate::core::toasts;
 use crate::core::zoom::Zoom;
 
 impl Workspace {
@@ -127,6 +128,108 @@ impl Workspace {
                 .children(children)
                 .children(dividers)
                 .children(dragging),
+        )
+    }
+
+    /// The message toasts (#237, ADR 0171), bottom right: the neutral
+    /// notice (it closes on its own) above the most recent error (it
+    /// stays), which says how many more wait behind it and has Copy.
+    fn render_message_toasts(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let app = self.app.read(cx);
+        let notice = app.toasts.notice().cloned();
+        let error = app.toasts.top_error().map(str::to_owned);
+        let more = toasts::more_label(app.toasts.more_errors());
+        if notice.is_none() && error.is_none() {
+            return None;
+        }
+        let reduce_motion = self.reduce_motion;
+        let notice = notice.map(|n| {
+            let card = toast_card("notice-toast", n.text, theme.border, theme)
+                .cursor_pointer()
+                .children(n.shows_roles.then(|| {
+                    // A role was saved (ADR 0135): its list.
+                    div()
+                        .id("toast-show-settings")
+                        .debug_selector(|| "toast-show-settings".to_owned())
+                        .flex_none()
+                        .px(px(space::SM))
+                        .rounded(px(radius::SM))
+                        .bg(theme.accent_tint)
+                        .text_color(theme.accent)
+                        .child("Show in Settings")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.app.update(cx, |a, cx| a.dismiss_notice(cx));
+                            crate::app::settings_window::open_settings_at(
+                                crate::core::settings::Section::Roles,
+                                cx,
+                            );
+                        }))
+                }))
+                .child(toast_close("notice-toast-close", theme))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.app.update(cx, |a, cx| a.dismiss_notice(cx));
+                }));
+            appear(
+                div().child(card),
+                "notice-toast-appear",
+                motion::SHEET_OFFSET,
+                motion::TOAST_MS,
+                reduce_motion,
+            )
+        });
+        let error = error.map(|text| {
+            let copy = button(
+                "error-toast-copy",
+                "Copy",
+                theme,
+                ButtonKind::Secondary,
+                true,
+            )
+            .debug_selector(|| "error-toast-copy".to_owned())
+            .on_click({
+                let text = text.clone();
+                cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                })
+            });
+            let card = toast_card("error-toast", text, theme.danger.opacity(0.6), theme)
+                .children(more.map(|label| {
+                    div()
+                        .debug_selector(|| "error-toast-more".to_owned())
+                        .flex_none()
+                        .text_color(theme.secondary)
+                        .child(SharedString::from(label))
+                }))
+                .child(copy)
+                .child(
+                    toast_close("error-toast-close", theme).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.app.update(cx, |a, cx| a.dismiss_error(cx));
+                        },
+                    )),
+                );
+            appear(
+                div().child(card),
+                "error-toast-appear",
+                motion::SHEET_OFFSET,
+                motion::TOAST_MS,
+                reduce_motion,
+            )
+        });
+        Some(
+            div()
+                .absolute()
+                .bottom(px(space::LG))
+                .right(px(space::LG))
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(space::SM))
+                .children(notice)
+                .children(error),
         )
     }
 
@@ -219,6 +322,49 @@ impl Workspace {
     }
 }
 
+/// One message toast card: the text, then `extras` (buttons) and a ✕.
+fn toast_card(
+    id: &'static str,
+    text: String,
+    border: gpui::Hsla,
+    theme: &Theme,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .max_w(px(480.))
+        .pl(px(space::MD))
+        .pr(px(space::XS))
+        .py(px(space::XS))
+        .rounded(px(radius::MD))
+        .border_1()
+        .border_color(border)
+        .bg(theme.raised)
+        .shadow_lg()
+        .text_color(theme.text)
+        .type_style(text::CALLOUT)
+        .occlude()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(space::SM))
+        .child(div().flex_1().min_w_0().child(SharedString::from(text)))
+}
+
+/// A toast's ✕.
+fn toast_close(id: &'static str, theme: &Theme) -> gpui::Stateful<Div> {
+    let theme = *theme;
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .flex_none()
+        .px(px(space::XS))
+        .text_color(theme.secondary)
+        .cursor_pointer()
+        .hover(move |s| s.text_color(theme.text))
+        .child("✕")
+}
+
 /// A check in the success colour; with motion, six dots burst out of it
 /// and fade once ([`feedback::CELEBRATE_MS`]), then nothing moves.
 fn celebration(agent_id: u64, theme: &Theme, reduce_motion: bool) -> gpui::AnyElement {
@@ -306,9 +452,6 @@ impl Render for Workspace {
         let rows = app.shown_agents();
         let titles = &app.titles;
         let pending = &app.pending_spawns;
-        let error = app.error.clone();
-        let notice = app.notice.clone();
-        let notice_shows_roles = app.notice_shows_roles;
         let update = app.update_button();
         // Rows that went away leave the selection.
         self.row_selection
@@ -444,69 +587,8 @@ impl Render for Workspace {
                 .into_any_element(),
             )
         };
+        let toast = self.render_message_toasts(&theme, cx);
         let reduce_motion = self.reduce_motion;
-        // An error wins over a neutral notice; the notice has no red border.
-        let is_error = error.is_some();
-        let toast = error.or(notice).map(|e| {
-            let card = div()
-                .id("error")
-                .debug_selector(|| "error-toast".to_owned())
-                .max_w(px(480.))
-                .px(px(space::MD))
-                .py(px(space::SM))
-                .rounded(px(radius::MD))
-                .border_1()
-                .border_color(if is_error {
-                    theme.danger.opacity(0.6)
-                } else {
-                    theme.border
-                })
-                .bg(theme.raised)
-                .shadow_lg()
-                .text_color(theme.text)
-                .type_style(text::CALLOUT)
-                .occlude()
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(space::SM))
-                .child(SharedString::from(format!("{e}   ✕")))
-                .children((!is_error && notice_shows_roles).then(|| {
-                    // A role was saved (ADR 0135): its list.
-                    div()
-                        .id("toast-show-settings")
-                        .debug_selector(|| "toast-show-settings".to_owned())
-                        .flex_none()
-                        .px(px(space::SM))
-                        .rounded(px(radius::SM))
-                        .bg(theme.accent_tint)
-                        .text_color(theme.accent)
-                        .child("Show in Settings")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.app.update(cx, |a, cx| a.dismiss_error(cx));
-                            crate::app::settings_window::open_settings_at(
-                                crate::core::settings::Section::Roles,
-                                cx,
-                            );
-                        }))
-                }))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.app.update(cx, |a, cx| a.dismiss_error(cx));
-                }));
-            div()
-                .absolute()
-                .bottom(px(space::LG))
-                .right(px(space::LG))
-                .child(appear(
-                    div().child(card),
-                    "toast-appear",
-                    motion::SHEET_OFFSET,
-                    motion::TOAST_MS,
-                    reduce_motion,
-                ))
-        });
         let connect = self
             .connect_sheet()
             .filter(|_| self.connect_sheet_shown(cx))
@@ -759,6 +841,18 @@ impl Render for Workspace {
                 if ev.keystroke.key == "escape" && this.pane_drag.cancel() {
                     cx.stop_propagation();
                     window.refresh();
+                    return;
+                }
+                // Esc in the sidebar or its filter closes the top toast
+                // first; a terminal pane or a sheet keeps its Escape
+                // (ADR 0171).
+                if ev.keystroke.key == "escape"
+                    && ev.keystroke.modifiers == gpui::Modifiers::none()
+                    && (this.sidebar_focus.is_focused(window)
+                        || this.filter_field.read(cx).focus_handle().is_focused(window))
+                    && this.app.update(cx, |a, cx| a.dismiss_top_toast(cx))
+                {
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(Self::toggle_maximize))

@@ -51,7 +51,7 @@ fn update_button_restarts_once_and_outcomes_show_as_toasts(cx: &mut TestAppConte
     assert_eq!(shown(&s), None);
     let notice = s.app.read_with(s.cx, |a, _| a.notice().map(str::to_owned));
     assert_eq!(notice.as_deref(), Some("fleetd restarted: 2 agents kept"));
-    assert!(s.cx.debug_bounds("error-toast").is_some());
+    assert!(s.cx.debug_bounds("notice-toast").is_some());
     assert!(!s.app.read_with(s.cx, |a, _| a.update_available));
     assert_eq!(button(&s), None, "the button goes away");
     s.ui.try_send(UiEvent::DaemonRestarted(
