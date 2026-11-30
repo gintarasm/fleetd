@@ -315,10 +315,8 @@ impl Workspace {
                     self.open_action_sheet(sheet, window, cx);
                 }
             },
-            Ok((None, _)) => {
-                self.action_failed(sheet, "the action answered nothing".into(), call, cx)
-            }
-            Err(e) => self.action_failed(sheet, e, call, cx),
+            Ok((None, _)) => self.action_failed(sheet, "the action answered nothing".into(), cx),
+            Err(e) => self.action_failed(sheet, e, cx),
         }
     }
 
@@ -326,11 +324,10 @@ impl Workspace {
         &mut self,
         sheet: Option<Entity<ActionSheet>>,
         error: String,
-        call: RunAction,
         cx: &mut Context<Self>,
     ) {
         match sheet {
-            Some(sheet) => sheet.update(cx, |s, cx| s.failed(error, call.params, cx)),
+            Some(sheet) => sheet.update(cx, |s, cx| s.failed(error, cx)),
             None => self.app.update(cx, |a, cx| a.show_error(error, cx)),
         }
     }

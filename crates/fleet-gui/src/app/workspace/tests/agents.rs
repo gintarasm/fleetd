@@ -5,12 +5,12 @@ fn spawn_is_adopted_though_another_spawn_failed(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
     let mut s = setup(cx, &fake, dir.path());
-    spawn_via_sheet(&mut s, "/one");
+    spawn_via_sheet(&mut s, "/usr");
     s.cx.simulate_keystrokes("cmd-d");
-    spawn_via_sheet(&mut s, "/two");
+    spawn_via_sheet(&mut s, "/usr/share");
     // Pane 1's spawn fails; the error is not pane-specific.
     s.ui.try_send(UiEvent::Error(
-        "spawn failed: /one: no such directory".into(),
+        "spawn failed: /usr: no such directory".into(),
     ))
     .unwrap();
     s.cx.run_until_parked();
@@ -30,7 +30,7 @@ fn spawn_is_adopted_though_another_spawn_failed(cx: &mut TestAppContext) {
         )
     });
     assert_eq!((one, two), (None, Some(9)));
-    assert_eq!(recent, ["/two"]);
+    assert_eq!(recent, ["/usr/share"]);
     let chrome = s.app.read_with(s.cx, |a, cx| {
         a.pane_view(PaneId(2)).unwrap().read(cx).chrome.clone()
     });

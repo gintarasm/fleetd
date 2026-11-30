@@ -92,11 +92,11 @@ fn a_question_is_answered_from_the_row_the_header_and_the_sheet(cx: &mut TestApp
         s.ws.read_with(s.cx, |w, _| w.answer_sheet().cloned())
             .expect("answer sheet open");
     // Nothing typed: refused, still open.
-    s.cx.simulate_keystrokes("enter");
+    s.cx.simulate_keystrokes("cmd-enter");
     assert!(sheet.read_with(s.cx, |sh, _| sh.error.clone()).is_some());
     let field = sheet.read_with(s.cx, |sh, _| sh.reply.clone());
     field.update(s.cx, |f, cx| f.set_text("something else".into(), cx));
-    s.cx.simulate_keystrokes("enter");
+    s.cx.simulate_keystrokes("cmd-enter");
     assert!(
         fake.calls()
             .contains(&Call::Answer(3, 9, "something else".into()))
@@ -284,4 +284,25 @@ fn a_label_chip_filters_the_sidebar(cx: &mut TestAppContext) {
     let mut all = tabs_drawn(&mut s);
     all.sort();
     assert_eq!(all, [1, 2]);
+}
+
+/// The Answer field is a text box (#233): Return adds a line, ⌘Return
+/// sends.
+#[gpui::test]
+fn the_answer_box_keeps_lines_and_cmd_return_sends(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![asking(3, 9)]);
+    click(&mut s, "row-reply-3");
+    s.cx.simulate_input("rebase");
+    s.cx.simulate_keystrokes("enter");
+    s.cx.simulate_input("then test");
+    assert!(s.ws.read_with(s.cx, |w, _| w.answer_sheet().is_some()));
+    s.cx.simulate_keystrokes("cmd-enter");
+    assert!(
+        fake.calls()
+            .contains(&Call::Answer(3, 9, "rebase\nthen test".into()))
+    );
+    assert!(s.ws.read_with(s.cx, |w, _| w.answer_sheet().is_none()));
 }
