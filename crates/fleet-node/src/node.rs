@@ -685,7 +685,7 @@ impl State {
         };
         for event in events {
             match event {
-                HistoryEvent::Line(line) => history.push(&line),
+                HistoryEvent::Line { bytes, .. } => history.push(&bytes),
                 HistoryEvent::Cleared => history.clear(),
             }
         }

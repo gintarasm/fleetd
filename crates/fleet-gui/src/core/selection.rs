@@ -192,6 +192,31 @@ pub fn row_text(cells: &[Cell], from: u16, to: u16) -> String {
     s
 }
 
+/// Text of the cells of `cells` starting in columns `from..width`, blanks
+/// kept and padded with spaces to `width`: a row that soft-wraps into the
+/// next, whose blanks belong to the line (decision 0155). A history line does
+/// not store trailing default blanks, hence the padding.
+pub fn wrapped_row_text(cells: &[Cell], from: u16, width: u16) -> String {
+    let mut s = String::new();
+    let mut end = from;
+    for (at, c) in columns(cells) {
+        if at >= width {
+            break;
+        }
+        if at >= from {
+            s.push(c.ch);
+            if let Some(extra) = &c.extra {
+                s.push_str(extra);
+            }
+            end = at.saturating_add(if c.wide { 2 } else { 1 });
+        }
+    }
+    for _ in end..width {
+        s.push(' ');
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +250,15 @@ mod tests {
         assert_eq!(row_text(&row, 1, LINE_END), "b 日x");
         assert_eq!(row_text(&row, 0, 3), "ab 日");
         assert_eq!(row_text(&row, 4, 4), "");
+    }
+
+    #[test]
+    fn wrapped_row_text_keeps_and_pads_blanks() {
+        let mut row = Vec::new();
+        fleet_term::parse_history_line("ab 日".as_bytes(), &mut row);
+        assert_eq!(wrapped_row_text(&row, 0, 7), "ab 日  ");
+        assert_eq!(wrapped_row_text(&row, 1, 5), "b 日");
+        assert_eq!(wrapped_row_text(&row, 6, 8), "  ");
     }
 
     #[test]

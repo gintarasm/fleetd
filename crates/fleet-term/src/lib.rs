@@ -32,7 +32,8 @@
 //! stream order. The parser drives alacritty through a thin handler that does
 //! this (see `recorder`); alacritty itself keeps no scrollback. A row is one
 //! grid row: a long line soft-wrapped by the agent's terminal yields several
-//! rows.
+//! rows, each but the last marked `wrapped` (decision 0155;
+//! [`Terminal::row_wrapped`] answers the same for a visible row).
 
 mod find;
 mod history;
@@ -265,6 +266,16 @@ impl Terminal {
             return;
         }
         view::push_row(&grid[Line(i32::from(row))], out);
+    }
+
+    /// Whether visible row `row` soft-wraps into the next one (the agent's
+    /// text ran past the last column): the two are one logical line
+    /// (decision 0155). `false` when `row` is out of range. Snapshots do not
+    /// carry the marker, so rows from one read `false` (see the crate docs).
+    pub fn row_wrapped(&self, row: u16) -> bool {
+        let term = self.term.borrow();
+        let grid = term.grid();
+        usize::from(row) < grid.screen_lines() && history::wraps(&grid[Line(i32::from(row))])
     }
 
     /// The OSC 8 hyperlink of visible cell `(row, col)`: its URI and the
@@ -909,7 +920,7 @@ mod tests {
             t.row_cells(0, &mut row);
             t.feed(line.as_bytes());
             for ev in t.drain_history() {
-                if let HistoryEvent::Line(l) = ev {
+                if let HistoryEvent::Line { bytes: l, .. } = ev {
                     rendered.push(row.clone());
                     let mut cells = Vec::new();
                     parse_history_line(&l, &mut cells);
@@ -946,7 +957,7 @@ mod tests {
             t.row_cells(0, &mut row);
             t.feed(line.as_bytes());
             for ev in t.drain_history() {
-                if let HistoryEvent::Line(l) = ev {
+                if let HistoryEvent::Line { bytes: l, .. } = ev {
                     rendered.push(row.clone());
                     let mut cells = Vec::new();
                     parse_history_line(&l, &mut cells);
@@ -1085,6 +1096,19 @@ mod tests {
         let mut b = Terminal::new(cols, rows);
         b.feed(&a.snapshot());
         b
+    }
+
+    #[test]
+    fn row_wrapped_marks_rows_a_long_line_wraps_from() {
+        let mut t = Terminal::new(40, 5);
+        t.feed(&[b'x'; 120]);
+        t.feed(b"\r\nnext");
+        let wrapped: Vec<bool> = (0..6).map(|row| t.row_wrapped(row)).collect();
+        assert_eq!(wrapped, [true, true, false, false, false, false]);
+        // A row filled exactly, then a real newline, does not wrap.
+        let mut t = Terminal::new(4, 3);
+        t.feed(b"abcd\r\nef");
+        assert!(!t.row_wrapped(0));
     }
 
     fn assert_same_screen(a: &Terminal, b: &Terminal) {
