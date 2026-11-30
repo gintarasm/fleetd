@@ -975,7 +975,12 @@ impl Render for NewAgentSheet {
                             .map(|r| r.tooltip())
                             .unwrap_or_default()
                             .into();
-                        cx.new(|_| Tooltip { text, theme }).into()
+                        cx.new(|_| Tooltip {
+                            text,
+                            shortcut: None,
+                            theme,
+                        })
+                        .into()
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.click_role(i, window, cx);

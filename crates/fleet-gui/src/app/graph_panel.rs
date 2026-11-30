@@ -209,9 +209,15 @@ impl Render for GraphPanel {
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(GraphPanelEvent::Menu(id)))),
             )
             .child(
-                controls::icon_button("graph-panel-close", Icon::Close, &theme, true)
-                    .debug_selector(|| "graph-panel-close".to_owned())
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(GraphPanelEvent::Close))),
+                controls::icon_button(
+                    "graph-panel-close",
+                    Icon::Close,
+                    &theme,
+                    true,
+                    controls::Tip::new("Close the panel"),
+                )
+                .debug_selector(|| "graph-panel-close".to_owned())
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(GraphPanelEvent::Close))),
             );
         div()
             .id("graph-panel")

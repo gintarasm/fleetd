@@ -10,7 +10,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
+use super::controls::{Tip, with_tip};
 use super::icons;
+use super::keymap::{CopyLastOutput, RemovePane, RestartPane, ShowChanges};
 use super::pane_view::{PaneEvent, PaneView};
 use super::theme::{Theme, Typography};
 use crate::core::ended::{EndedSummary, last_output};
@@ -39,39 +41,41 @@ pub(crate) fn ended_bar(
     } else {
         theme.danger
     };
-    let button = |id: &'static str, icon: Option<Icon>, label: &'static str, primary: bool| {
-        let fg = if primary { theme.on_accent } else { theme.text };
-        div()
-            .id(id)
-            .debug_selector(move || format!("pane-{number}-{id}"))
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(space::XS))
-            .h(px(BUTTON_HEIGHT))
-            .px(px(space::SM))
-            .rounded(px(radius::SM))
-            .type_style(text::CALLOUT)
-            .text_color(fg)
-            .cursor_pointer()
-            .map(|b| {
-                if primary {
-                    b.bg(theme.accent)
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .hover(|s| s.opacity(0.9))
-                } else {
-                    let pressed = theme.pressed;
-                    b.border_1()
-                        .border_color(theme.border)
-                        .bg(theme.hover)
-                        .hover(move |s| s.bg(pressed))
-                }
-            })
-            .active(|s| s.opacity(0.8))
-            .children(icon.map(|i| icons::sized(i, 12.0).text_color(fg)))
-            .child(label)
-    };
+    // The keys act on the focused pane: only its bar teaches them.
+    let focused = chrome.focused;
+    let button =
+        |id: &'static str, icon: Option<Icon>, label: &'static str, primary: bool, tip: Tip| {
+            let fg = if primary { theme.on_accent } else { theme.text };
+            with_tip(div().id(id), tip, theme)
+                .debug_selector(move || format!("pane-{number}-{id}"))
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(space::XS))
+                .h(px(BUTTON_HEIGHT))
+                .px(px(space::SM))
+                .rounded(px(radius::SM))
+                .type_style(text::CALLOUT)
+                .text_color(fg)
+                .cursor_pointer()
+                .map(|b| {
+                    if primary {
+                        b.bg(theme.accent)
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .hover(|s| s.opacity(0.9))
+                    } else {
+                        let pressed = theme.pressed;
+                        b.border_1()
+                            .border_color(theme.border)
+                            .bg(theme.hover)
+                            .hover(move |s| s.bg(pressed))
+                    }
+                })
+                .active(|s| s.opacity(0.8))
+                .children(icon.map(|i| icons::sized(i, 12.0).text_color(fg)))
+                .child(label)
+        };
     let bar = div()
         .id("ended-summary")
         .debug_selector(move || format!("pane-{number}-ended"))
@@ -113,22 +117,46 @@ pub(crate) fn ended_bar(
         }))
         .child(div().flex_1())
         .child(
-            button("restart", Some(Icon::Restart), "Restart", true)
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Restart))),
+            button(
+                "restart",
+                Some(Icon::Restart),
+                "Restart",
+                true,
+                Tip::keyed_if("Restart the agent in this pane", RestartPane, focused),
+            )
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Restart))),
         )
         .when(chrome.show_changes, |bar| {
             bar.child(
-                button("show-changes", None, "Show Changes", false)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::ShowChanges))),
+                button(
+                    "show-changes",
+                    None,
+                    "Show Changes",
+                    false,
+                    Tip::keyed_if("The agent's changes, as a diff", ShowChanges, focused),
+                )
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::ShowChanges))),
             )
         })
         .child(
-            button("copy-output", None, "Copy last output", false)
-                .on_click(cx.listener(|view, _, _, cx| copy_last_output(view, cx))),
+            button(
+                "copy-output",
+                None,
+                "Copy last output",
+                false,
+                Tip::keyed_if("Copy what the agent printed last", CopyLastOutput, focused),
+            )
+            .on_click(cx.listener(|view, _, _, cx| copy_last_output(view, cx))),
         )
         .child(
-            button("remove", Some(Icon::Trash), "Remove", false)
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Remove))),
+            button(
+                "remove",
+                Some(Icon::Trash),
+                "Remove",
+                false,
+                Tip::keyed_if("Remove the agent from the list", RemovePane, focused),
+            )
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Remove))),
         );
     Some(bar.into_any_element())
 }
