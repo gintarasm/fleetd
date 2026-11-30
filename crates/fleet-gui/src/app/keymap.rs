@@ -266,6 +266,17 @@ pub fn cheat_sheet(cx: &App) -> Vec<Section> {
     }))
 }
 
+/// The keys of `action`'s binding as glyphs (`⌥⌘F`), read from the keymap
+/// (never hard-coded, so a rebinding shows): the binding added last, which
+/// gpui prefers. `None` when nothing binds it.
+pub fn shortcut(action: &dyn Action, cx: &App) -> Option<String> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let binding = keymap.bindings_for_action(action).last()?;
+    let strokes: Vec<String> = binding.keystrokes().iter().map(|k| k.unparse()).collect();
+    Some(shortcuts::key_glyphs(&strokes.join(" ")))
+}
+
 /// The key a keystroke encodes; `None` for cmd-keys (app shortcuts) and
 /// keys the encoder has no name for.
 ///

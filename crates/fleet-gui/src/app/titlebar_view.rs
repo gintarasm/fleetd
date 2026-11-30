@@ -5,12 +5,15 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    App, Context, Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::controls::{Tooltip, icon_button};
+use super::controls::{Tip, icon_button, with_tip};
 use super::icons;
+use super::keymap::{
+    CloseTab, NewAgent, NewTab, RemoveExited, SelectTab, SwitchFleetd, SwitchProject, ToggleGraph,
+};
 use super::native;
 
 use super::theme::{Theme, Typography};
@@ -54,7 +57,6 @@ fn render_project(
     cx: &mut Context<Workspace>,
 ) -> Option<Stateful<Div>> {
     let chip = data.project.as_ref()?;
-    let tooltip_theme = *theme;
     let badge = chip.badge.clone().map(|b| {
         div()
             .debug_selector(|| "project-badge".to_owned())
@@ -86,14 +88,7 @@ fn render_project(
             .active(|s| s.bg(theme.pressed))
             // Not a drag: the click opens the menu.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .tooltip(move |_, cx| {
-                let theme = tooltip_theme;
-                cx.new(|_| Tooltip {
-                    text: "Switch project (⌘⌥P)".into(),
-                    theme,
-                })
-                .into()
-            })
+            .map(|d| with_tip(d, Tip::keyed("Switch project", SwitchProject), theme))
             .on_click(cx.listener(|this, _, window, cx| this.open_project_menu(window, cx)))
             .child(div().min_w_0().truncate().child(chip.title.clone()))
             .child(div().flex_none().text_color(theme.secondary).child("▾"))
@@ -140,22 +135,13 @@ fn render_tabs(data: &BarData, theme: &Theme, cx: &mut Context<Workspace>) -> Op
     if data.tabs.len() < 2 {
         return None;
     }
-    let tooltip_theme = *theme;
     let chips = data.tabs.iter().enumerate().map(|(i, label)| {
         let n = i + 1;
         let active = i == data.active_tab;
-        let close = icon_button("tab-close", Icon::Close, theme, true)
+        let close_tip = Tip::keyed_if("Close tab", CloseTab, active);
+        let close = icon_button("tab-close", Icon::Close, theme, true, close_tip)
             .debug_selector(move || format!("workspace-tab-close-{n}"))
             .size(px(chrome::ICON + space::XS))
-            .tooltip(move |_, cx| {
-                let theme = tooltip_theme;
-                let text = if active {
-                    "Close tab (⌘⌥W)".into()
-                } else {
-                    "Close tab".into()
-                };
-                cx.new(|_| Tooltip { text, theme }).into()
-            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.close_tab(i, window, cx);
@@ -183,14 +169,12 @@ fn render_tabs(data: &BarData, theme: &Theme, cx: &mut Context<Workspace>) -> Op
                     .hover(|s| s.bg(theme.hover))
                     .active(|s| s.bg(theme.pressed))
             })
-            .tooltip(move |_, cx| {
-                let theme = tooltip_theme;
-                let text = if n <= 9 {
-                    format!("Tab {n} (⌘⌥{n})").into()
-                } else {
-                    format!("Tab {n}").into()
-                };
-                cx.new(|_| Tooltip { text, theme }).into()
+            .map(|d| {
+                with_tip(
+                    d,
+                    Tip::keyed(format!("Tab {n}"), SelectTab { number: n }),
+                    theme,
+                )
             })
             .on_click(cx.listener(move |this, _, window, cx| this.select_tab(i, window, cx)))
             .child(
@@ -201,17 +185,15 @@ fn render_tabs(data: &BarData, theme: &Theme, cx: &mut Context<Workspace>) -> Op
             )
             .child(close)
     });
-    let new_tab = icon_button("new-tab", Icon::Plus, theme, true)
-        .debug_selector(|| "new-tab".to_owned())
-        .tooltip(move |_, cx| {
-            let theme = tooltip_theme;
-            cx.new(|_| Tooltip {
-                text: "New tab (⌘⌥T)".into(),
-                theme,
-            })
-            .into()
-        })
-        .on_click(cx.listener(|this, _, window, cx| this.add_tab(window, cx)));
+    let new_tab = icon_button(
+        "new-tab",
+        Icon::Plus,
+        theme,
+        true,
+        Tip::keyed("New tab", NewTab),
+    )
+    .debug_selector(|| "new-tab".to_owned())
+    .on_click(cx.listener(|this, _, window, cx| this.add_tab(window, cx)));
     Some(
         div()
             .flex()
@@ -232,7 +214,6 @@ pub fn render_bar(
     theme: &Theme,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement + use<> {
-    let tooltip_theme = *theme;
     let lights = if data.fullscreen {
         space::LG
     } else {
@@ -260,14 +241,7 @@ pub fn render_bar(
         .on_click(cx.listener(|this, _, window, cx| {
             this.open_connect_sheet(None, window, cx);
         }))
-        .tooltip(move |_, cx| {
-            let theme = tooltip_theme;
-            cx.new(|_| Tooltip {
-                text: "Switch fleetd…".into(),
-                theme,
-            })
-            .into()
-        })
+        .map(|d| with_tip(d, Tip::keyed("Switch fleetd…", SwitchFleetd), theme))
         .child(icons::sized(Icon::Server, space::LG).text_color(theme.secondary))
         .child(
             div()
@@ -313,14 +287,9 @@ pub fn render_bar(
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
                     .active(|s| s.bg(theme.pressed))
-                    .tooltip(move |_, cx| {
-                        let theme = tooltip_theme;
-                        cx.new(|_| Tooltip {
-                            text: "Restart fleetd onto the build on disk; agents keep running"
-                                .into(),
-                            theme,
-                        })
-                        .into()
+                    .map(|d| {
+                        let tip = "Restart fleetd onto the build on disk; agents keep running";
+                        with_tip(d, Tip::new(tip), theme)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app().update(cx, |a, cx| a.restart_daemon(cx));
@@ -328,43 +297,31 @@ pub fn render_bar(
             })
     });
     let clear_tip = clear_exited_tooltip(data.ended);
-    let clear = icon_button("clear-exited", Icon::Trash, theme, clear_tip.is_some())
+    let enabled = clear_tip.is_some();
+    let clear_tip = match clear_tip {
+        Some(tip) => Tip::keyed(tip, RemoveExited),
+        // Disabled: it says why.
+        None => Tip::new("No exited agents to remove"),
+    };
+    let clear = icon_button("clear-exited", Icon::Trash, theme, enabled, clear_tip)
         .debug_selector(|| "clear-exited".to_owned())
-        .when_some(clear_tip, |b, tip| {
-            let tip = SharedString::from(tip);
-            b.tooltip(move |_, cx| {
-                let (text, theme) = (tip.clone(), tooltip_theme);
-                cx.new(|_| Tooltip { text, theme }).into()
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.clear_exited(cx)))
+        .when(enabled, |b| {
+            b.on_click(cx.listener(|this, _, _, cx| this.clear_exited(cx)))
         });
     let graph_on = data.graph;
-    let graph = icon_button("graph-toggle", Icon::Graph, theme, true)
+    let graph_tip = if graph_on {
+        "Back to the panes"
+    } else {
+        "Graph of every agent"
+    };
+    let graph_tip = Tip::keyed(graph_tip, ToggleGraph);
+    let graph = icon_button("graph-toggle", Icon::Graph, theme, true, graph_tip)
         .debug_selector(|| "graph-toggle".to_owned())
         .when(graph_on, |b| b.bg(theme.selected).text_color(theme.text))
-        .tooltip(move |_, cx| {
-            let theme = tooltip_theme;
-            cx.new(|_| Tooltip {
-                text: if graph_on {
-                    "Back to the panes (⌘⇧G)".into()
-                } else {
-                    "Graph of every agent (⌘⇧G)".into()
-                },
-                theme,
-            })
-            .into()
-        })
         .on_click(cx.listener(|this, _, window, cx| this.toggle_graph(window, cx)));
-    let new_agent = icon_button("new-agent", Icon::Plus, theme, true)
+    let new_agent_tip = Tip::keyed("New agent", NewAgent);
+    let new_agent = icon_button("new-agent", Icon::Plus, theme, true, new_agent_tip)
         .debug_selector(|| "new-agent".to_owned())
-        .tooltip(move |_, cx| {
-            let theme = tooltip_theme;
-            cx.new(|_| Tooltip {
-                text: "New agent (⌘N)".into(),
-                theme,
-            })
-            .into()
-        })
         .on_click(cx.listener(|this, _, window, cx| this.open_new_agent(window, cx)));
     div()
         .id("titlebar")

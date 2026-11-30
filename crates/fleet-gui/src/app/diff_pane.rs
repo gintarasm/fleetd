@@ -22,7 +22,7 @@ use gpui::{
 };
 
 use super::app_state::SessionApi;
-use super::controls::icon_button;
+use super::controls::{Tip, icon_button};
 use super::theme::{Theme, Typography, current as theme};
 use crate::core::diff::{DiffDoc, Row, RowKind, stat_text, table_lines, text_lines};
 use crate::core::icons::Icon;
@@ -572,13 +572,19 @@ impl DiffPane {
                 )
             })
             .child(
-                icon_button("diff-refresh", Icon::Restart, theme, true)
-                    .debug_selector(|| "diff-refresh".to_owned())
-                    .when(self.loading, |b| b.opacity(0.5))
-                    .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
+                icon_button(
+                    "diff-refresh",
+                    Icon::Restart,
+                    theme,
+                    true,
+                    Tip::keyed("Refresh", RefreshDiff),
+                )
+                .debug_selector(|| "diff-refresh".to_owned())
+                .when(self.loading, |b| b.opacity(0.5))
+                .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
             )
             .child(
-                icon_button("diff-close", Icon::Close, theme, true)
+                icon_button("diff-close", Icon::Close, theme, true, Tip::new("Close"))
                     .debug_selector(|| "diff-close".to_owned())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DiffPaneEvent::Close))),
             )

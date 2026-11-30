@@ -1,6 +1,6 @@
 //! The sidebar: its filter, groups, rows, peek and dropped files.
 
-use gpui::{App, AppContext, Context, Entity, ExternalPaths, KeyDownEvent, Window};
+use gpui::{App, AppContext, ClipboardItem, Context, Entity, ExternalPaths, KeyDownEvent, Window};
 
 use super::{Modal, Workspace, with_workspace};
 use crate::app::context_menu::{self, MenuLine};
@@ -8,7 +8,7 @@ use crate::app::keymap::FocusFilter;
 use crate::app::peek_view::{PeekEvent, PeekView};
 use crate::app::sidebar_view::tab_title;
 use crate::core::broadcast::RowClick;
-use crate::core::labels::chip_filter;
+use crate::core::labels::{CHIP_MENU, ChipMenuItem, ChipTarget};
 use crate::core::menus::group_menu;
 use crate::core::peek::sidebar_target;
 use crate::core::session::PaneId;
@@ -273,16 +273,46 @@ impl Workspace {
 
     /// A click on a row's role chip (ADR 0135): `role:<name>` in the
     /// filter, or out of it on a second click.
-    pub(crate) fn filter_by_role(&mut self, role: &str, cx: &mut Context<Self>) {
-        let query = crate::core::labels::role_chip_filter(self.filter_field.read(cx).text(), role);
+    /// ⌥-click on a chip, or its menu's Filter: the chip's word in the
+    /// sidebar filter, or out of it again (ADR 0162).
+    pub(crate) fn filter_by_chip(&mut self, target: &ChipTarget, cx: &mut Context<Self>) {
+        let query = target.filter(self.filter_field.read(cx).text());
         self.filter_field.update(cx, |f, cx| f.set_text(query, cx));
         cx.notify();
     }
 
-    pub(crate) fn filter_by_label(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
-        let query = chip_filter(self.filter_field.read(cx).text(), key, value);
-        self.filter_field.update(cx, |f, cx| f.set_text(query, cx));
-        cx.notify();
+    /// A chip's native menu (at the right-click being handled): Filter by
+    /// and Copy its word (ADR 0162).
+    pub(crate) fn open_chip_menu(&mut self, target: ChipTarget, cx: &mut Context<Self>) {
+        let lines = CHIP_MENU
+            .iter()
+            .map(|item| {
+                Some(MenuLine {
+                    title: item.title(&target),
+                    enabled: true,
+                    shortcut: None,
+                    checked: false,
+                })
+            })
+            .collect();
+        context_menu::show(lines, cx, move |index, cx| {
+            if let Some(&item) = CHIP_MENU.get(index) {
+                with_workspace(cx, |ws, _, cx| ws.chip_menu_pick(&target, item, cx));
+            }
+        });
+    }
+
+    /// A pick in a chip's menu.
+    pub(crate) fn chip_menu_pick(
+        &mut self,
+        target: &ChipTarget,
+        item: ChipMenuItem,
+        cx: &mut Context<Self>,
+    ) {
+        match item {
+            ChipMenuItem::Filter => self.filter_by_chip(target, cx),
+            ChipMenuItem::Copy => cx.write_to_clipboard(ClipboardItem::new_string(target.word())),
+        }
     }
 
     /// A click on a sidebar row: ⌘ or ⇧ held picks rows (ADR 0083);

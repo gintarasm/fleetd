@@ -5,26 +5,33 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, Div, ElementId, Global,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, point, px,
+    Action, Animation, AnimationExt, AnyElement, App, AppContext, BoxShadow, Context, Div,
+    ElementId, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 
 use super::icons;
+use super::keymap;
 use super::theme::{Theme, Typography};
 use crate::core::icons::Icon;
 use crate::core::keyboard_nav::{FocusMove, focus_move};
 use crate::core::style::{chrome, motion, radius, space, text};
 
-/// A plain text tooltip.
+/// A tooltip: what the control does and, in the secondary colour, the
+/// keys that do the same ("Split Right  ⌘D"). The one tooltip style.
 pub struct Tooltip {
     pub text: SharedString,
+    pub shortcut: Option<SharedString>,
     pub theme: Theme,
 }
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(space::MD))
             .px(px(space::SM))
             .py(px(space::XS))
             .rounded(px(radius::MD))
@@ -35,7 +42,73 @@ impl Render for Tooltip {
             .text_color(self.theme.text)
             .type_style(text::CALLOUT)
             .child(self.text.clone())
+            .children(
+                self.shortcut
+                    .clone()
+                    .map(|k| div().flex_none().text_color(self.theme.secondary).child(k)),
+            )
     }
+}
+
+/// What a control says on hover (#249): its label, and the action whose
+/// key binding is shown beside it, read from the keymap when shown.
+pub struct Tip {
+    pub label: SharedString,
+    pub action: Option<Box<dyn Action>>,
+}
+
+impl Tip {
+    /// A label with no shortcut.
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            action: None,
+        }
+    }
+
+    /// A label and the action whose binding it teaches.
+    pub fn keyed(label: impl Into<SharedString>, action: impl Action) -> Self {
+        Self {
+            label: label.into(),
+            action: Some(Box::new(action)),
+        }
+    }
+
+    /// The label, and `action`'s binding when `teach` (e.g. only on the
+    /// focused pane, which the keys act on).
+    pub fn keyed_if(label: impl Into<SharedString>, action: impl Action, teach: bool) -> Self {
+        if teach {
+            Self::keyed(label, action)
+        } else {
+            Self::new(label)
+        }
+    }
+}
+
+/// The tooltip for `label`, with `action`'s shortcut from the keymap
+/// ([`keymap::shortcut`]); the label alone when nothing binds it.
+pub fn tooltip(
+    label: impl Into<SharedString>,
+    action: Option<&dyn Action>,
+    theme: Theme,
+    cx: &App,
+) -> Tooltip {
+    Tooltip {
+        text: label.into(),
+        shortcut: action
+            .and_then(|a| keymap::shortcut(a, cx))
+            .map(SharedString::from),
+        theme,
+    }
+}
+
+/// `el` with `tip` as its tooltip, in the one style and delay.
+pub fn with_tip<E: StatefulInteractiveElement>(el: E, tip: Tip, theme: &Theme) -> E {
+    let theme = *theme;
+    el.tooltip(move |_, cx| {
+        let t = tooltip(tip.label.clone(), tip.action.as_deref(), theme, cx);
+        cx.new(|_| t).into()
+    })
 }
 
 /// The default (accent-filled) button or a plain one.
@@ -232,9 +305,17 @@ pub fn error_text(message: impl IntoElement, theme: &Theme) -> Div {
 }
 
 /// A square toolbar button holding an icon; `enabled: false` draws it
-/// dimmed (the caller adds no click handler then). A press on it never
-/// reaches what is behind it (the bar's window drag).
-pub fn icon_button(id: &'static str, icon: Icon, theme: &Theme, enabled: bool) -> Stateful<Div> {
+/// dimmed (the caller adds no click handler then; its `tip` says why). A
+/// press on it never reaches what is behind it (the bar's window drag).
+/// Its `tip` is required: an icon alone does not say what it does (#249).
+pub fn icon_button(
+    id: &'static str,
+    icon: Icon,
+    theme: &Theme,
+    enabled: bool,
+    tip: Tip,
+) -> Stateful<Div> {
+    let button = with_tip(div().id(id), tip, theme);
     let theme = *theme;
     let glyph = icons::icon(icon)
         .text_color(if enabled {
@@ -245,8 +326,7 @@ pub fn icon_button(id: &'static str, icon: Icon, theme: &Theme, enabled: bool) -
         .when(enabled, |g| {
             g.group_hover(ICON_BUTTON_GROUP, move |s| s.text_color(theme.text))
         });
-    div()
-        .id(id)
+    button
         .group(ICON_BUTTON_GROUP)
         .flex()
         .flex_none()
@@ -335,5 +415,41 @@ impl RedrawTimer {
             let _ = this.update(cx, |_, cx| cx.notify());
         });
         self.0 = Some((due, task));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Tip, tooltip};
+    use crate::app::keymap::{self, FocusFilter, RenamePane, SplitRight};
+    use crate::app::theme::Theme;
+    use gpui::{KeyBinding, TestAppContext};
+
+    #[gpui::test]
+    fn a_tooltip_shows_its_actions_shortcut_from_the_keymap(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            keymap::bind_keys(cx);
+            let theme = Theme::light();
+            let t = tooltip("Split Right", Some(&SplitRight), theme, cx);
+            assert_eq!(t.text.as_ref(), "Split Right");
+            assert_eq!(t.shortcut.as_ref().map(|s| s.as_ref()), Some("⌘D"));
+            let t = tooltip("Filter", Some(&FocusFilter), theme, cx);
+            assert_eq!(t.shortcut.as_ref().map(|s| s.as_ref()), Some("⌥⌘F"));
+            // No binding: the label alone.
+            let t = tooltip("Rename", Some(&RenamePane), theme, cx);
+            assert_eq!(t.text.as_ref(), "Rename");
+            assert_eq!(t.shortcut, None);
+            let t = tooltip("Close", None, theme, cx);
+            assert_eq!(t.shortcut, None);
+            // A rebinding shows: the binding added last wins, as in gpui.
+            cx.bind_keys([KeyBinding::new("cmd-alt-d", SplitRight, None)]);
+            let t = tooltip("Split Right", Some(&SplitRight), theme, cx);
+            assert_eq!(t.shortcut.as_ref().map(|s| s.as_ref()), Some("⌥⌘D"));
+            // A Tip carries both.
+            let tip = Tip::keyed("Split Right", SplitRight);
+            let t = tooltip(tip.label.clone(), tip.action.as_deref(), theme, cx);
+            assert_eq!(t.shortcut.as_ref().map(|s| s.as_ref()), Some("⌥⌘D"));
+            assert!(Tip::new("Close").action.is_none());
+        });
     }
 }

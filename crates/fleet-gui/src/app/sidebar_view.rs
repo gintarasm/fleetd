@@ -14,13 +14,13 @@ use fleet_client::names::name_of;
 use fleet_proto::{AgentState, PendingSpawn};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Action, AppContext, Context, Div, Entity, ExternalPaths, FocusHandle, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    Action, Context, Div, Entity, ExternalPaths, FocusHandle, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, px,
 };
 
 use super::agent_mark::{MARK_SLOT, agent_mark};
-use super::controls::{self, ButtonKind, Tooltip};
+use super::controls::{self, ButtonKind, Tip};
 use super::keymap::{Kill, Remove, Restart};
 use super::question_view::{Click, question_block};
 use super::status_dot::status_dot;
@@ -32,6 +32,7 @@ use crate::core::approval::pending_text;
 use crate::core::git;
 use crate::core::icons::Icon;
 use crate::core::kill::{AgentButtons, agent_buttons};
+use crate::core::labels::{ChipTarget, chips_that_fit};
 use crate::core::layout::MAX_PANES;
 use crate::core::question::open_question;
 use crate::core::row_preview::{preview_line, row_meta};
@@ -52,6 +53,18 @@ pub fn state_mark(row: &AgentRow) -> String {
             None => "○".to_owned(),
         },
         AgentState::Lost | AgentState::Unspecified => "?".to_owned(),
+    }
+}
+
+/// The state mark's tooltip: "Running", "Exited 2", "Lost".
+pub fn state_tip(row: &AgentRow) -> String {
+    match row.info.state() {
+        AgentState::Running => "Running".to_owned(),
+        AgentState::Exited => match row.info.exit_code {
+            Some(code) => format!("Exited {code}"),
+            None => "Exited".to_owned(),
+        },
+        AgentState::Lost | AgentState::Unspecified => "Lost".to_owned(),
     }
 }
 
@@ -476,11 +489,12 @@ fn render_tab(
     let status = data.statuses.get(&id).copied();
     let mark_el = match status {
         // A shell keeps its text mark.
-        None => div()
+        None => controls::with_tip(div().id("state-mark"), Tip::new(state_tip(row)), theme)
             .flex_none()
             .type_style(text::CAPTION)
             .text_color(dot_color)
-            .child(SharedString::from(state_mark(row))),
+            .child(SharedString::from(state_mark(row)))
+            .into_any_element(),
         // The exit code is on the right (`meta`).
         Some(s) => div()
             .flex()
@@ -494,7 +508,8 @@ fn render_tab(
                 theme,
                 data.now_ms,
                 data.reduce_motion,
-            )),
+            ))
+            .into_any_element(),
     };
     let meta = row_meta(row, data.now_ms);
     let preview = preview_line(&row.last_line);
@@ -503,10 +518,25 @@ fn render_tab(
     let picked = data.selected.contains(&id);
     let buttons: Vec<RowButton> = match agent_buttons(true, ended(row)) {
         AgentButtons::None => Vec::new(),
-        AgentButtons::Stop => vec![("stop", Icon::Stop, Box::new(Kill { agent_id: id }))],
+        AgentButtons::Stop => vec![(
+            "stop",
+            Icon::Stop,
+            Box::new(Kill { agent_id: id }),
+            "Stop agent…",
+        )],
         AgentButtons::RestartRemove => vec![
-            ("restart", Icon::Restart, Box::new(Restart { agent_id: id })),
-            ("remove", Icon::Trash, Box::new(Remove { agent_id: id })),
+            (
+                "restart",
+                Icon::Restart,
+                Box::new(Restart { agent_id: id }),
+                "Restart agent",
+            ),
+            (
+                "remove",
+                Icon::Trash,
+                Box::new(Remove { agent_id: id }),
+                "Remove agent",
+            ),
         ],
     };
     let children = layout.children;
@@ -524,6 +554,14 @@ fn render_tab(
             } else {
                 format!("▸ {children}")
             }))
+            .map(|d| {
+                let tip = if open {
+                    "Hide its children".to_owned()
+                } else {
+                    format!("Show its {children} children")
+                };
+                controls::with_tip(d, Tip::new(tip), theme)
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_disclosure(id, children, cx);
                 // Not also the row's click, which would focus a pane.
@@ -634,15 +672,45 @@ fn render_tab(
         );
     let chips = label_chips(&row.info);
     let role = data.role_chips.get(&id).cloned();
+    // One line of chips: as many as fit, then "+N" (ADR 0162).
     let line3 = (!chips.is_empty() || role.is_some()).then(|| {
+        let lens: Vec<usize> = role
+            .iter()
+            .map(|r| r.chars().count())
+            .chain(chips.iter().map(|(_, v)| v.chars().count()))
+            .map(|l| l.min(CHIP_MAX_COLUMNS))
+            .collect();
+        let fit = chips_that_fit(&lens, chip_budget(layout.depth));
+        let role_shown = role.is_some() && fit > 0;
+        let labels_shown = fit - usize::from(role_shown);
+        let rest: Vec<String> = role
+            .iter()
+            .filter(|_| !role_shown)
+            .map(|r| ChipTarget::Role(r.to_string()).word())
+            .chain(
+                chips[labels_shown..]
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}")),
+            )
+            .collect();
         div()
             .flex()
             .flex_row()
-            .flex_wrap()
+            .overflow_hidden()
+            .whitespace_nowrap()
             .gap(px(space::XXS))
             .pl(px(ROW_INDENT))
-            .children(role.map(|r| role_chip(id, r, theme, cx)))
-            .children(chips.into_iter().map(|(k, v)| chip(id, k, v, theme, cx)))
+            .children(
+                role.filter(|_| role_shown)
+                    .map(|r| role_chip(id, r, theme, cx)),
+            )
+            .children(
+                chips
+                    .into_iter()
+                    .take(labels_shown)
+                    .map(|(k, v)| chip(id, k, v, theme, cx)),
+            )
+            .children((!rest.is_empty()).then(|| more_chip(id, rest, theme)))
     });
     // The agent's open question, with its choices as buttons (ADR 0078).
     let question = open_question(&row.info).map(|q| {
@@ -743,8 +811,73 @@ fn render_tab(
         }))
 }
 
-/// A label chip: the value, with `key=value` as its tooltip. A click
-/// filters the sidebar by it (ADR 0087).
+/// Caption columns a row's chip line holds after its indent: an
+/// estimate, as the chips are chosen before gpui lays the text out.
+fn chip_budget(depth: usize) -> usize {
+    let width = chrome::SIDEBAR_WIDTH - ROW_INDENT - 2.0 * space::SM - TREE_INDENT * depth as f32;
+    (width.max(0.0) / CHIP_COLUMN) as usize
+}
+
+/// The width of a caption column, rounded up.
+const CHIP_COLUMN: f32 = 6.5;
+
+/// A chip is truncated at half the sidebar.
+const CHIP_MAX_COLUMNS: usize = (chrome::SIDEBAR_WIDTH / 2.0 / CHIP_COLUMN) as usize;
+
+/// What every chip does (ADR 0162): a plain click is the row's (shows the
+/// agent; ⌘/⇧ pick rows); ⌥-click filters by it, a second ⌥-click takes
+/// the filter out; a right-click opens its menu (Filter by, Copy).
+fn chip_actions(
+    el: gpui::Stateful<Div>,
+    target: ChipTarget,
+    theme: &Theme,
+    cx: &Context<Workspace>,
+) -> gpui::Stateful<Div> {
+    let menu_target = target.clone();
+    let tip = Tip::new(target.tip());
+    controls::with_tip(el, tip, theme)
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+            if ev.modifiers().alt {
+                this.filter_by_chip(&target, cx);
+                // Not also the row's click, which would show the agent.
+                cx.stop_propagation();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, _, _, cx| {
+                // Not the row's menu.
+                cx.stop_propagation();
+                this.open_chip_menu(menu_target.clone(), cx);
+            }),
+        )
+}
+
+/// The "+N" chip after the chips that fit: its tooltip lists the rest; a
+/// click is the row's.
+fn more_chip(id: u64, rest: Vec<String>, theme: &Theme) -> impl IntoElement + use<> {
+    let n = rest.len();
+    controls::with_tip(
+        div().id(("tab-chip-more", id)),
+        Tip::new(rest.join("\n")),
+        theme,
+    )
+    .debug_selector(move || format!("tab-{id}-chip-more"))
+    .flex_none()
+    .px(px(space::XS))
+    .rounded(px(radius::SM))
+    .type_style(text::CAPTION)
+    .text_color(theme.tertiary)
+    .child(
+        div()
+            .debug_selector(move || format!("tab-{id}-chip-more-{n}"))
+            .child(SharedString::from(format!("+{n}"))),
+    )
+}
+
+/// A label chip: the value, with `key=value` as its tooltip; see
+/// [`chip_actions`].
 fn chip(
     id: u64,
     key: String,
@@ -752,12 +885,12 @@ fn chip(
     theme: &Theme,
     cx: &Context<Workspace>,
 ) -> impl IntoElement + use<> {
-    let tip = SharedString::from(format!("{key}={value}"));
-    let tip_theme = *theme;
+    let hover_theme = *theme;
     let selector = format!("tab-{id}-chip-{key}");
-    div()
+    let el = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
+        .flex_none()
         .px(px(space::XS))
         .rounded(px(radius::SM))
         .bg(theme.hover)
@@ -765,25 +898,13 @@ fn chip(
         .text_color(theme.secondary)
         .max_w(px(chrome::SIDEBAR_WIDTH / 2.0))
         .truncate()
-        .cursor_pointer()
-        .hover(move |s| s.bg(tip_theme.pressed).text_color(tip_theme.text))
-        .child(SharedString::from(value.clone()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.filter_by_label(&key, &value, cx);
-            // Not also the row's click, which would show the agent.
-            cx.stop_propagation();
-        }))
-        .tooltip(move |_, cx| {
-            cx.new(|_| Tooltip {
-                text: tip.clone(),
-                theme: tip_theme,
-            })
-            .into()
-        })
+        .hover(move |s| s.bg(hover_theme.pressed).text_color(hover_theme.text))
+        .child(SharedString::from(value.clone()));
+    chip_actions(el, ChipTarget::Label { key, value }, theme, cx)
 }
 
 /// An agent's role (its `fleet.role`, ADR 0135) as a chip, in the accent
-/// and apart from the user's label chips; a click filters by it. The text
+/// and apart from the user's label chips; see [`chip_actions`]. The text
 /// is made when the list changes ([`AppState::role_chips`]); the tooltip
 /// only on hover.
 fn role_chip(
@@ -792,9 +913,8 @@ fn role_chip(
     theme: &Theme,
     cx: &Context<Workspace>,
 ) -> impl IntoElement + use<> {
-    let tip_theme = *theme;
-    let tip_role = role.clone();
-    div()
+    let target = ChipTarget::Role(role.to_string());
+    let el = div()
         .id(("tab-role", id))
         .debug_selector(move || format!("tab-{id}-role"))
         .px(px(space::XS))
@@ -805,21 +925,10 @@ fn role_chip(
         .type_style(text::CAPTION)
         .text_color(theme.accent)
         .max_w(px(chrome::SIDEBAR_WIDTH / 2.0))
+        .flex_none()
         .truncate()
-        .cursor_pointer()
-        .child(role.clone())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.filter_by_role(&role, cx);
-            cx.stop_propagation();
-        }))
-        .tooltip(move |_, cx| {
-            let text = SharedString::from(format!("role {tip_role}"));
-            cx.new(|_| Tooltip {
-                text,
-                theme: tip_theme,
-            })
-            .into()
-        })
+        .child(role);
+    chip_actions(el, target, theme, cx)
 }
 
 /// Where a row's second and third lines start: under the title, past
@@ -832,8 +941,9 @@ const TREE_INDENT: f32 = space::MD;
 /// A row's hover group (its agent buttons show on hover).
 const ROW_GROUP: &str = "agent-row";
 
-/// A button on a row: its id, icon and the action it dispatches.
-type RowButton = (&'static str, Icon, Box<dyn Action>);
+/// A button on a row: its id, icon, the action it dispatches and its
+/// tooltip.
+type RowButton = (&'static str, Icon, Box<dyn Action>, &'static str);
 
 /// The row's buttons, over its "since" (hidden meanwhile), invisible and
 /// not clickable until the row is hovered.
@@ -846,8 +956,8 @@ fn row_buttons(
     if buttons.is_empty() {
         return None;
     }
-    let buttons = buttons.into_iter().map(|(name, icon, action)| {
-        controls::icon_button(name, icon, theme, true)
+    let buttons = buttons.into_iter().map(|(name, icon, action, tip)| {
+        controls::icon_button(name, icon, theme, true, Tip::new(tip))
             .debug_selector(move || format!("tab-{agent_id}-{name}"))
             .invisible()
             .group_hover(ROW_GROUP, |s| s.visible())
@@ -872,7 +982,7 @@ fn row_buttons(
 
 #[cfg(test)]
 mod tests {
-    use super::{program_name, state_mark};
+    use super::{program_name, state_mark, state_tip};
     use crate::core::session::AgentRow;
     use fleet_proto::{AgentInfo, AgentState};
 
@@ -894,6 +1004,10 @@ mod tests {
         assert_eq!(state_mark(&row(AgentState::Running, None)), "●");
         assert_eq!(state_mark(&row(AgentState::Exited, Some(2))), "○ ✕2");
         assert_eq!(state_mark(&row(AgentState::Lost, None)), "?");
+        assert_eq!(state_tip(&row(AgentState::Running, None)), "Running");
+        assert_eq!(state_tip(&row(AgentState::Exited, Some(2))), "Exited 2");
+        assert_eq!(state_tip(&row(AgentState::Exited, None)), "Exited");
+        assert_eq!(state_tip(&row(AgentState::Lost, None)), "Lost");
         assert_eq!(program_name("/bin/sh"), "sh");
         assert_eq!(program_name("claude"), "claude");
     }
