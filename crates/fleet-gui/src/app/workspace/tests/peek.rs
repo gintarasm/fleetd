@@ -106,3 +106,36 @@ fn resting_on_a_graph_card_peeks(cx: &mut TestAppContext) {
     assert_eq!(peeked(&mut s), None);
     assert!(s.cx.debug_bounds("graph-card-2").is_some());
 }
+
+/// The palette's and the Agent menu's Peek (#230): the selected row,
+/// else the focused pane's agent; offered only with one of them.
+#[gpui::test]
+fn peek_command_peeks_at_the_selected_row_else_the_focused_agent(cx: &mut TestAppContext) {
+    use crate::app::keymap::PeekFocused;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![row(1, "/w", 1), row(2, "/w", 2)]);
+    let can_peek = |s: &mut Setup<'_>| s.ws.read_with(s.cx, |w, cx| w.palette_state(cx).can_peek);
+    assert!(!can_peek(&mut s));
+    s.cx.dispatch_action(PeekFocused);
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), None, "nothing to peek at");
+
+    s.app.update(s.cx, |a, cx| a.show_agent(1, cx));
+    s.cx.run_until_parked();
+    assert!(can_peek(&mut s));
+    s.cx.dispatch_action(PeekFocused);
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), Some(1), "the focused pane's agent");
+    s.cx.simulate_keystrokes("escape");
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), None);
+
+    let at = center(&mut s, "tab-2");
+    s.cx.simulate_click(at, Modifiers::command());
+    s.cx.run_until_parked();
+    s.cx.dispatch_action(PeekFocused);
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), Some(2), "the selected row first");
+}

@@ -67,6 +67,22 @@ impl Workspace {
         cx.notify();
     }
 
+    /// What Peek (palette, Agent menu) looks at: the sidebar's selected
+    /// row, else the focused pane's agent.
+    pub(super) fn peek_target(&self, cx: &App) -> Option<u64> {
+        let app = self.app.read(cx);
+        sidebar_target(&self.row_selection)
+            .or_else(|| app.layout().agent(app.focused()))
+            .filter(|id| app.agents.iter().any(|r| r.info.id == *id))
+    }
+
+    /// Peek from the palette or the Agent menu (#230).
+    pub(super) fn peek_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.peek_target(cx) {
+            self.open_peek(id, window, cx);
+        }
+    }
+
     fn peek_event(
         &mut self,
         _: &Entity<PeekView>,
@@ -217,6 +233,38 @@ impl Workspace {
 
     pub(crate) fn toggle_group(&mut self, title: &str, cx: &mut Context<Self>) {
         self.app.update(cx, |a, cx| a.toggle_group(title, cx));
+    }
+
+    /// The sidebar's groups (as grouped now, whatever the filter): how
+    /// many are expanded and how many collapsed.
+    pub(super) fn group_counts(&self, cx: &App) -> (usize, usize) {
+        let collapsed = self.app.read(cx).collapsed_groups();
+        let titles = self.group_titles(cx);
+        let folded = titles.iter().filter(|t| collapsed.contains(*t)).count();
+        (titles.len() - folded, folded)
+    }
+
+    fn group_titles(&self, cx: &App) -> Vec<String> {
+        let app = self.app.read(cx);
+        group_agents_by(app.shown_agents(), &app.home, app.group_by())
+            .into_iter()
+            .map(|g| g.title)
+            .collect()
+    }
+
+    /// Collapses (or expands) every sidebar group shown (#230).
+    pub(crate) fn fold_all_groups(&mut self, collapse: bool, cx: &mut Context<Self>) {
+        let collapsed = self.app.read(cx).collapsed_groups();
+        let change: Vec<String> = self
+            .group_titles(cx)
+            .into_iter()
+            .filter(|t| collapsed.contains(t) != collapse)
+            .collect();
+        self.app.update(cx, |a, cx| {
+            for title in &change {
+                a.toggle_group(title, cx);
+            }
+        });
     }
 
     /// Groups the sidebar `by` folder or repository (ADR 0085).

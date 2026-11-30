@@ -94,6 +94,18 @@ actions!(
         OpenInMainView,
         BackToGraph,
         ToggleChildren,
+        // Unbound sidebar commands (palette and View menu, #230): peek at
+        // the selected row (else the focused pane's agent), group by,
+        // the status filter, and every group collapsed or expanded.
+        PeekFocused,
+        GroupByFolder,
+        GroupByRepo,
+        ShowAll,
+        ShowNeedsYou,
+        ShowRunning,
+        ShowExited,
+        CollapseAllGroups,
+        ExpandAllGroups,
     ]
 );
 

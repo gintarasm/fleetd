@@ -760,7 +760,7 @@ Agents that spawn agents (see [Agents that spawn agents](#agents-that-spawn-agen
 
 ### Menu bar
 
-A status item is always present: Show fleetd, the running agents, New agent…, Switch fleetd…, Restart fleetd, Install agent skill and Quit. The app menu has Switch fleetd…, Install agent skill and Quit too. Closing the window keeps the app resident (the Dock icon hides); Show fleetd brings it back (not yet verified by hand, see above). **Quit only quits the GUI; agents keep running.**
+A status item is always present: Show fleetd, the running agents, New agent…, Switch fleetd…, Restart fleetd, Install agent skill and Quit. The app menu has Switch fleetd…, Install agent skill and Quit too. File, Edit, Agent, View and Window hold every app shortcut (new agent, terminal and tab, splits, close and reopen; restart, kill, rename, peek, Show Changes; the graph, Switch Project…, the sidebar's filter, status filters, grouping and Collapse/Expand All Groups; next and previous agent and the focus moves); the palette has all of these too. Closing the window keeps the app resident (the Dock icon hides); Show fleetd brings it back (not yet verified by hand, see above). **Quit only quits the GUI; agents keep running.**
 
 ### Configuration
 
