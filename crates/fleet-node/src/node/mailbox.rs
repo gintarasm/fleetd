@@ -8,8 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Mutex;
 
-use fleet_proto::{AgentInfo, Broadcast, MessagesSent, ReportedState, RoleSnapshot, SendMessage};
-use prost::Message as _;
+use fleet_proto::{AgentInfo, Broadcast, MessagesSent, SendMessage};
 use tokio::sync::broadcast;
 use tracing::warn;
 
@@ -52,16 +51,18 @@ pub struct WaitSpec {
     pub states: HashSet<WaitState>,
 }
 
-/// Posts an exiting agent's `exit` report and announces it. Runs on the
+/// Posts an exiting agent's `exit` report and announces it. `ended_on`:
+/// fleetd stopped it on that report (ADR 0175). Runs on the
 /// agent's reader thread once its output has ended.
 pub(super) fn report_exit(
     store: &Mutex<Store>,
     notices: &broadcast::Sender<Notice>,
     agent: u64,
     code: i32,
+    ended_on: Option<&str>,
 ) {
     let db = lock(store);
-    let body = match ended_on(&db, agent) {
+    let body = match ended_on {
         Some(state) => format!("ended on {state} (stopped by fleetd; exited with code {code})"),
         None => format!("exited with code {code}"),
     };
@@ -86,20 +87,6 @@ pub(super) fn report_exit(
         agent,
         state: WaitState::Exited,
     });
-}
-
-/// `"done"` or `"error"` when an exiting agent ended on that report (ADR
-/// 0174): its role sets `ends_on_done` and its last report is one of them.
-/// Read from the store, so it holds across a daemon restart too.
-fn ended_on(db: &Store, agent: u64) -> Option<&'static str> {
-    let state = match db.reported_state(agent).ok().flatten()? {
-        s if s == ReportedState::ReportedDone as i32 => "done",
-        s if s == ReportedState::ReportedError as i32 => "error",
-        _ => return None,
-    };
-    let row = db.role(agent).ok().flatten()?;
-    let snapshot = RoleSnapshot::decode(row.snapshot.as_slice()).ok()?;
-    crate::roles::ends_on_done(&snapshot).then_some(state)
 }
 
 /// The most edges one `ListMessageEdges` returns.

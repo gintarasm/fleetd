@@ -223,12 +223,12 @@ pub struct Spec {
     /// `models` (ADR 0170): the models the role may run, the first the
     /// default. Empty: the role takes no model.
     pub models: Vec<String>,
-    /// `ends_on_done` (ADR 0174): fleetd stops the agent once it reports
+    /// `ends_on_done` (ADR 0175): fleetd stops the agent once it reports
     /// done or error.
     pub ends_on_done: bool,
 }
 
-/// Whether an agent's role snapshot sets `ends_on_done` (ADR 0174): its
+/// Whether an agent's role snapshot sets `ends_on_done` (ADR 0175): its
 /// agent is stopped once it reports done or error. A snapshot stored before
 /// the key existed reads as false.
 pub fn ends_on_done(snapshot: &RoleSnapshot) -> bool {

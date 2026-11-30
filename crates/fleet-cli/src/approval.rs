@@ -137,7 +137,7 @@ fn table(pending: &[PendingSpawn], names: &HashMap<u64, String>, now_ms: i64) ->
             } else {
                 format!(", model {}", crate::role::cell(&p.model))
             };
-            // ADR 0174: it stops once it reports done or error.
+            // ADR 0175: it stops once it reports done or error.
             let ends = if p.ends_on_done { ", ends on done" } else { "" };
             out.push(format!(
                 "    role {}{model}{ends}",

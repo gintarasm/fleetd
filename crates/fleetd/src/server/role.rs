@@ -1391,7 +1391,7 @@ mod tests {
         assert!(f.node.role_snapshot(b.id).unwrap().is_some());
     }
 
-    // ---- ends_on_done (ADR 0174) ----
+    // ---- ends_on_done (ADR 0175) ----
 
     use fleet_proto::{MessageKind, ReportedState};
 
@@ -1403,9 +1403,19 @@ mod tests {
         f.node.spawn_role_by(caller, p.spawn, &p.stamp).unwrap().id
     }
 
-    /// The messages in `parent`'s mailbox (marked read).
-    fn inbox(f: &Fx, parent: u64) -> Vec<fleet_proto::Message> {
-        f.node.inbox(Caller::Agent(parent), Some(0), 0).unwrap().0
+    /// `caller`'s unread messages up to an exit report, which is posted
+    /// just after the exit code shows (then marked read).
+    async fn unread_to_exit(f: &Fx, caller: Caller) -> Vec<fleet_proto::Message> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut got = Vec::new();
+        loop {
+            got.extend(f.node.inbox(caller, None, 0).unwrap().0);
+            if got.iter().any(|m| m.kind() == MessageKind::Exit) {
+                return got;
+            }
+            assert!(std::time::Instant::now() < deadline, "no exit: {got:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn still_running(node: &Node, id: u64) {
@@ -1432,7 +1442,7 @@ mod tests {
             .report(w, ReportedState::ReportedDone, "PR #12 merged")
             .unwrap();
         wait_exited(&f.node, w).await;
-        let got = inbox(&f, lead);
+        let got = unread_to_exit(&f, Caller::Agent(lead)).await;
         let kinds: Vec<_> = got.iter().map(|m| (m.kind(), m.body.as_str())).collect();
         assert_eq!(kinds.len(), 4, "{kinds:?}");
         assert_eq!(kinds[2], (MessageKind::Status, "PR #12 merged"));
@@ -1461,7 +1471,7 @@ mod tests {
             .report(w, ReportedState::ReportedError, "no PR")
             .unwrap();
         wait_exited(&f.node, w).await;
-        let got = inbox(&f, lead);
+        let got = unread_to_exit(&f, Caller::Agent(lead)).await;
         assert_eq!(got[0].status, "error");
         assert!(
             got[1]
@@ -1486,7 +1496,7 @@ mod tests {
             // An exit after a done report, without the key, is a plain exit.
             f.node.kill(a).unwrap();
             wait_exited(&f.node, a).await;
-            let got = inbox(&f, lead);
+            let got = unread_to_exit(&f, Caller::Agent(lead)).await;
             let exit = got.last().unwrap();
             assert_eq!(exit.kind(), MessageKind::Exit);
             assert!(exit.body.starts_with("exited with code "), "{}", exit.body);
@@ -1582,5 +1592,147 @@ mod tests {
         let pending = wait_pending(&f.node).await;
         assert_eq!(pending.role, "watcher");
         assert!(pending.ends_on_done);
+    }
+
+    fn exits(got: &[fleet_proto::Message]) -> Vec<String> {
+        got.iter()
+            .filter(|m| m.kind() == MessageKind::Exit)
+            .map(|m| m.body.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_report_before_the_agent_is_live_stops_it_once_it_is() {
+        let f = fx(Quotas::default());
+        f.role("watcher", &format!("{SLEEP}\nends_on_done = true\n"));
+        let r = f.spawn_role("watcher", &[]);
+        let p = prepare(&f.node, f.state.path(), Caller::User, &r).unwrap();
+        let node = Arc::clone(&f.node);
+        let mut early = None;
+        // Runs once the agent's row is stored, before it is registered live:
+        // the report is stored and must not fail.
+        let (a, _ok, _sub) = f
+            .node
+            .spawn_role_attached_by(
+                Caller::User,
+                p.spawn,
+                &p.stamp,
+                fleet_node::node::ConnId(1),
+                |id| early = Some(node.report(id, ReportedState::ReportedDone, "early")),
+            )
+            .unwrap();
+        early.expect("before_start ran").unwrap();
+        wait_exited(&f.node, a.id).await;
+        let got = unread_to_exit(&f, Caller::User).await;
+        assert_eq!(got[0].status, "done");
+        assert_eq!(
+            exits(&got),
+            ["ended on done (stopped by fleetd; exited with code 1)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_report_after_done_never_fails_on_the_stop() {
+        let f = fx(Quotas::default());
+        f.role("watcher", &format!("{SLEEP}\nends_on_done = true\n"));
+        for second in [ReportedState::ReportedDone, ReportedState::ReportedError] {
+            let w = f.user_spawned("watcher");
+            f.node
+                .report(w, ReportedState::ReportedDone, "one")
+                .unwrap();
+            // Racing the stop: stored, or refused only because it has
+            // exited; never a failed stop.
+            if let Err(e) = f.node.report(w, second, "two") {
+                assert_eq!(e.to_string(), format!("agent {w} is not running"));
+            }
+            wait_exited(&f.node, w).await;
+            let got = unread_to_exit(&f, Caller::User).await;
+            let ex = exits(&got);
+            assert_eq!(ex.len(), 1, "{ex:?}");
+            assert!(
+                ex[0].starts_with("ended on done (stopped by fleetd;")
+                    || ex[0].starts_with("ended on error (stopped by fleetd;"),
+                "{ex:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_stored_snapshot_row_does_not_end_and_a_later_kill_is_a_plain_exit() {
+        use prost::Message as _;
+        let f = fx(Quotas::default());
+        f.role("watcher", &format!("{SLEEP}\nends_on_done = true\n"));
+        let w = f.user_spawned("watcher");
+        // Rewrite the stored row as a daemon before the key wrote it: no
+        // field 16 in the snapshot's spec.
+        let mut snap = f.node.role_snapshot(w).unwrap().unwrap();
+        snap.role
+            .as_mut()
+            .unwrap()
+            .spec
+            .as_mut()
+            .unwrap()
+            .ends_on_done = false;
+        let bytes = snap.encode_to_vec();
+        let db = rusqlite::Connection::open(f.state.path().join("state.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let n = db
+            .execute(
+                "UPDATE agent_roles SET snapshot = ?1 WHERE agent_id = ?2",
+                (&bytes, w as i64),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(db);
+        f.node.report(w, ReportedState::ReportedDone, "").unwrap();
+        still_running(&f.node, w).await;
+        // fleetd did not stop it, so its exit does not say so.
+        f.node.kill(w).unwrap();
+        wait_exited(&f.node, w).await;
+        assert_eq!(
+            exits(&unread_to_exit(&f, Caller::User).await),
+            ["exited with code 1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_from_the_snapshot_keeps_the_key_and_a_current_role_without_it_wins() {
+        let mut f = fx(Quotas::default());
+        f.role("watcher", &format!("{SLEEP}\nends_on_done = true\n"));
+        let w = f.user_spawned("watcher");
+        f.node.report(w, ReportedState::ReportedDone, "").unwrap();
+        wait_exited(&f.node, w).await;
+        // The role is gone: restarted from its snapshot, key and all.
+        std::fs::remove_file(f.state.path().join("roles/watcher.toml")).unwrap();
+        let restart = |id| {
+            request::Kind::Restart(RestartAgent {
+                agent_id: id,
+                ..Default::default()
+            })
+        };
+        let b = match f.call(1, restart(w)).await {
+            response::Kind::Restarted(r) => {
+                assert_eq!(
+                    r.note,
+                    "role \"watcher\" not found; restarted from its snapshot"
+                );
+                r.agent.unwrap().id
+            }
+            other => panic!("{other:?}"),
+        };
+        let snap = f.node.role_snapshot(b).unwrap().unwrap();
+        assert!(snap.role.unwrap().spec.unwrap().ends_on_done);
+        f.node.report(b, ReportedState::ReportedDone, "").unwrap();
+        wait_exited(&f.node, b).await;
+        // The role is back without the key: the current definition wins.
+        f.role("watcher", SLEEP);
+        let c = match f.call(2, restart(b)).await {
+            response::Kind::Restarted(r) => r.agent.unwrap().id,
+            other => panic!("{other:?}"),
+        };
+        let snap = f.node.role_snapshot(c).unwrap().unwrap();
+        assert!(!snap.role.unwrap().spec.unwrap().ends_on_done);
+        f.node.report(c, ReportedState::ReportedDone, "").unwrap();
+        still_running(&f.node, c).await;
     }
 }

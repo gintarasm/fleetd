@@ -411,7 +411,7 @@ fn render_detail(d: &RoleDetail) -> String {
     out
 }
 
-/// What `ends on done:` says (ADR 0174).
+/// What `ends on done:` says (ADR 0175).
 const ENDS_ON_DONE: &str = "yes (stopped once it reports done or error)";
 
 /// `fleet role show --agent`: what the agent was spawned with.
