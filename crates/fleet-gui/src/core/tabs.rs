@@ -140,13 +140,27 @@ impl Tabs {
             .collect()
     }
 
+    /// One tab with one empty pane, `pane` (another project's tabs hold
+    /// the lower ids).
+    pub fn single_at(pane: PaneId) -> Tabs {
+        Tabs::from_layout(Layout::single_with(pane))
+    }
+
     /// The lowest pane id no tab has handed out.
-    fn next_free(&self) -> u32 {
+    pub fn next_free(&self) -> u32 {
         self.tabs
             .iter()
             .map(|t| t.layout.next_id())
             .max()
             .unwrap_or(1)
+    }
+
+    /// New panes get ids from `next` up (other projects' tabs hold the
+    /// lower ones); never lowers what is reserved.
+    pub fn reserve_ids(&mut self, next: u32) {
+        for t in &mut self.tabs {
+            t.layout.reserve_ids(next);
+        }
     }
 
     /// Splits the shown tab's focused pane; the new pane (unique across
@@ -253,6 +267,13 @@ impl Tabs {
     /// an earlier one is dropped; none left gives [`Tabs::single`]. An
     /// unknown `active` shows the first tab. Each tab focuses its first pane.
     pub fn from_saved(saved: &SavedTabs) -> Tabs {
+        Tabs::from_saved_avoiding(saved, &|_| false).unwrap_or_else(Tabs::single)
+    }
+
+    /// As [`Tabs::from_saved`], also dropping a tab with a pane id `taken`
+    /// says is used elsewhere (another project's tabs); `None` when no tab
+    /// is left.
+    pub fn from_saved_avoiding(saved: &SavedTabs, taken: &dyn Fn(PaneId) -> bool) -> Option<Tabs> {
         let mut tabs: Vec<Tab> = Vec::new();
         let mut active = 0;
         for (i, s) in saved.tabs.iter().enumerate() {
@@ -263,7 +284,7 @@ impl Tabs {
             let clash = layout
                 .panes()
                 .iter()
-                .any(|p| tabs.iter().any(|t| t.layout.panes().contains(p)));
+                .any(|p| taken(*p) || tabs.iter().any(|t| t.layout.panes().contains(p)));
             if clash {
                 continue;
             }
@@ -273,9 +294,9 @@ impl Tabs {
             tabs.push(Tab::new(layout));
         }
         if tabs.is_empty() {
-            return Tabs::single();
+            return None;
         }
-        Tabs { tabs, active }
+        Some(Tabs { tabs, active })
     }
 }
 
@@ -530,6 +551,29 @@ mod tests {
         assert_eq!(back.focused(), PaneId(1));
         assert_eq!(back.tab_focused(0), Some(PaneId(1)));
         assert_eq!(back.tab_focused(1), None);
+    }
+
+    #[test]
+    fn reserved_ids_hold_across_new_tabs_splits_and_closes() {
+        let mut t = Tabs::single();
+        t.reserve_ids(10);
+        assert_eq!(t.split(Axis::Horizontal), Some(PaneId(10)));
+        assert_eq!(t.new_tab(), Some(PaneId(11)));
+        t.close_tab(0);
+        assert_eq!(t.next_free(), 12);
+        t.reserve_ids(3);
+        assert_eq!(t.next_free(), 12);
+        assert_eq!(Tabs::single_at(PaneId(7)).panes(), [PaneId(7)]);
+    }
+
+    #[test]
+    fn saved_tabs_avoid_ids_taken_elsewhere() {
+        let mut t = Tabs::single();
+        t.new_tab();
+        let saved = t.to_saved();
+        let back = Tabs::from_saved_avoiding(&saved, &|p| p == PaneId(1)).unwrap();
+        assert_eq!(back.panes(), [PaneId(2)]);
+        assert_eq!(Tabs::from_saved_avoiding(&saved, &|_| true), None);
     }
 
     #[test]

@@ -20,12 +20,14 @@ use crate::app::keymap::{
     ShowShortcuts, SplitDown, SplitRight, ToggleGraph, WORKSPACE_CONTEXT, ZoomIn, ZoomOut,
     ZoomReset,
 };
+use crate::app::keymap::{EditProjects, NewProject, SwitchProject};
 use crate::app::kill_sheet::{self};
 use crate::app::peek_view::{self};
 use crate::app::send_sheet::{self};
 use crate::app::sidebar_view::{SidebarData, render_pending, render_sidebar};
 use crate::app::theme::{Theme, Typography};
-use crate::app::titlebar_view::{BarData, render_bar, sheet_drag_strip};
+use crate::app::titlebar_view::{BarData, ProjectChip, render_bar, sheet_drag_strip};
+use crate::app::workspace::projects::open_projects_settings;
 use crate::core::feedback::{self, Tween};
 use crate::core::layout::{Axis, Dir, MAX_PANES, Rect};
 use crate::core::menus::PaneMenuItem;
@@ -150,6 +152,7 @@ impl Workspace {
             )
             .debug_selector(move || format!("exit-toast-{id}-restart"))
             .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
                 this.app.update(cx, |a, cx| a.restart_from_toast(id, cx));
             }));
             let close = div()
@@ -161,6 +164,7 @@ impl Workspace {
                 .hover(move |s| s.text_color(theme.text))
                 .child("✕")
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.app.update(cx, |a, cx| a.dismiss_exit(id, cx));
                 }));
             let card = div()
@@ -181,6 +185,11 @@ impl Workspace {
                 .text_color(theme.text)
                 .type_style(text::CALLOUT)
                 .occlude()
+                .cursor_pointer()
+                // A click shows the agent, in its project (projects spec §4).
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.reveal_in_project(id, window, cx);
+                }))
                 .children(party.then(|| celebration(id, &theme, reduce_motion)))
                 .child(SharedString::from(note.text()))
                 .child(restart)
@@ -261,6 +270,13 @@ fn celebration(agent_id: u64, theme: &Theme, reduce_motion: bool) -> gpui::AnyEl
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::app::bench::frame_started();
+        // Once: the projects are fetched after the first frame, never on
+        // the cold-start path (projects spec §4).
+        if !self.painted {
+            self.painted = true;
+            let app = self.app.clone();
+            cx.defer(move |cx| app.update(cx, |a, cx| a.first_painted(cx)));
+        }
         self.follow_pane_focus(window, cx);
         self.follow_choosers(window, cx);
         {
@@ -282,7 +298,8 @@ impl Render for Workspace {
         let app = self.app.read(cx);
         let theme = app.theme;
         let agent_emoji = app.config.agent_emoji;
-        let rows = &app.agents;
+        // The shown project's agents (All: every one), not a copy.
+        let rows = app.shown_agents();
         let titles = &app.titles;
         let pending = &app.pending_spawns;
         let error = app.error.clone();
@@ -307,6 +324,7 @@ impl Render for Workspace {
         }
         let data = SidebarData {
             rows,
+            all_rows: &app.agents,
             now_ms: now_ms(),
             titles,
             marks: app.tab_marks(),
@@ -326,12 +344,17 @@ impl Render for Workspace {
         #[cfg(test)]
         {
             self.drawn_rows = super::DrawnRow::of(&data);
+            self.drawn_askers = data
+                .pending
+                .iter()
+                .map(|p| crate::app::sidebar_view::pending_asker(data.all_rows, p, data.titles))
+                .collect();
         }
         let sidebar = render_sidebar(data, &theme, cx);
         // The sidebar is hidden under the graph: its spawn requests float
         // over the graph instead (ADR 0079).
         let graph_pending = if self.graph_shown {
-            render_pending(pending, rows, titles, &theme, cx).map(|block| {
+            render_pending(pending, &app.agents, titles, &theme, cx).map(|block| {
                 div()
                     .id("graph-pending-spawns")
                     .absolute()
@@ -353,8 +376,9 @@ impl Render for Workspace {
             None
         };
         let ended_rows = rows.iter().filter(|r| ended(r)).count();
-        // What Clear exited removes (an ended parent of a running agent stays).
-        let removable_rows = removable_ended(rows);
+        // What Clear exited removes (an ended parent of a running agent
+        // stays), in every project.
+        let removable_rows = removable_ended(&app.agents);
         let bar = {
             let link = if !app.is_live() {
                 Link::Connecting
@@ -377,6 +401,10 @@ impl Render for Workspace {
                 tabs: self.tab_labels(cx),
                 active_tab: app.tabs().active(),
                 graph: self.graph_shown,
+                project: (app.is_live() && app.offers_projects()).then(|| ProjectChip {
+                    title: app.project_chip().0.clone(),
+                    badge: app.project_chip().1.clone(),
+                }),
             }
         };
         let bar = render_bar(&bar, &theme, cx);
@@ -764,6 +792,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::send_to_agents))
             .on_action(cx.listener(Self::search_all_agents))
             .on_action(cx.listener(|this, _: &NextNeedsYou, w, cx| this.next_needs_you(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &SwitchProject, w, cx| this.open_project_picker(w, cx)),
+            )
+            .on_action(cx.listener(|_, _: &NewProject, _, cx| open_projects_settings(true, cx)))
+            .on_action(cx.listener(|_, _: &EditProjects, _, cx| open_projects_settings(false, cx)))
             .on_action(cx.listener(Self::restart_pane))
             .on_action(cx.listener(|this, _: &ZoomIn, w, cx| this.zoom(Zoom::In, w, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, w, cx| this.zoom(Zoom::Out, w, cx)))

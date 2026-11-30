@@ -47,6 +47,9 @@ pub enum Action {
         dir: Option<String>,
         command: Option<String>,
     },
+    /// The user's spawn landed as `agent` (the GUI stamps its project,
+    /// ADR 0140).
+    Spawned(u64),
 }
 
 /// The actions change the layout.
@@ -154,8 +157,12 @@ impl PaneSync {
         let mut actions = vec![Action::Show(pane, shown)];
         let dir = self.spawn_dirs.remove(&pane);
         let command = self.spawn_commands.remove(&pane);
+        let spawned = dir.is_some();
         if dir.is_some() || command.is_some() {
             actions.push(Action::RecordRecent { dir, command });
+        }
+        if spawned {
+            actions.push(Action::Spawned(shown));
         }
         actions
     }
@@ -340,6 +347,7 @@ mod tests {
                     dir: Some("~/src".into()),
                     command: Some("claude".into()),
                 },
+                Action::Spawned(7),
             ]
         );
         assert!(changes_layout(&actions));
@@ -521,6 +529,7 @@ mod tests {
                     dir: Some("/d".into()),
                     command: None
                 },
+                Action::Spawned(3),
             ]
         );
     }

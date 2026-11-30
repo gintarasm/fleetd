@@ -95,6 +95,12 @@ pub enum Command {
     RunAction,
     /// Archive the focused pane's ended agent's worktree (ADR 0094).
     ArchiveWorktree,
+    /// ⌘⌥P: the project picker (projects spec §4).
+    SwitchProject,
+    /// Settings › Projects, with a new project's form open.
+    NewProject,
+    /// Settings › Projects.
+    EditProjects,
     Quit,
 }
 
@@ -128,6 +134,8 @@ pub struct PaletteState {
     pub can_archive: bool,
     /// The daemon offers workflow actions (Run Action…).
     pub has_actions: bool,
+    /// The daemon has the projects workflow (Switch Project…).
+    pub has_projects: bool,
 }
 
 impl Command {
@@ -203,6 +211,9 @@ impl Command {
         Command::ShowChanges,
         Command::RunAction,
         Command::ArchiveWorktree,
+        Command::SwitchProject,
+        Command::NewProject,
+        Command::EditProjects,
         Command::Quit,
     ];
 
@@ -272,6 +283,9 @@ impl Command {
             Command::ShowChanges => "Show Changes",
             Command::RunAction => "Run Action…",
             Command::ArchiveWorktree => "Archive Worktree…",
+            Command::SwitchProject => "Switch Project…",
+            Command::NewProject => "New Project…",
+            Command::EditProjects => "Edit Projects…",
         };
         title.to_owned()
     }
@@ -326,6 +340,8 @@ impl Command {
             Command::ShowChanges => "diff git worktree review changed",
             Command::RunAction => "workflow action form git worktree",
             Command::ArchiveWorktree => "git worktree remove delete clean",
+            Command::SwitchProject => "project workspace repo all",
+            Command::NewProject | Command::EditProjects => "project folders repos settings",
             _ => "",
         }
     }
@@ -372,6 +388,7 @@ impl Command {
             Command::ShowChanges => s.can_show_changes,
             Command::ArchiveWorktree => s.can_archive,
             Command::RunAction => s.has_actions,
+            Command::SwitchProject | Command::NewProject | Command::EditProjects => s.has_projects,
             _ => true,
         }
     }
@@ -389,6 +406,8 @@ pub enum Entry {
     Role(String),
     /// "Show Changes: <agent>" (ADR 0094).
     Changes(u64),
+    /// "Switch to Project <name>" (`None`: All, projects spec §4).
+    Project(Option<String>),
 }
 
 impl Entry {
@@ -400,6 +419,7 @@ impl Entry {
             Entry::Folder(dir) => format!("folder:{dir}"),
             Entry::Role(name) => format!("role:{name}"),
             Entry::Changes(id) => format!("changes:{id}"),
+            Entry::Project(p) => format!("project:{}", p.as_deref().unwrap_or("")),
         }
     }
 }
@@ -504,6 +524,49 @@ pub fn palette_items(
                 title: tilde(dir, home),
                 detail: "new agent here".to_owned(),
                 keywords: "folder directory recent".to_owned(),
+                shortcut: None,
+                preview: String::new(),
+            },
+        ));
+    }
+    out
+}
+
+/// "Switch to Project <name>" for each project but `current`, with its
+/// badge, and "Switch to All Projects" unless All is shown.
+pub fn project_items(
+    projects: &[fleet_client::projects::Project],
+    badges: &std::collections::BTreeMap<String, super::projects::Badge>,
+    current: &Option<String>,
+) -> Vec<(Entry, PickerItem)> {
+    let mut out = Vec::new();
+    if current.is_some() {
+        let entry = Entry::Project(None);
+        out.push((
+            entry.clone(),
+            PickerItem {
+                key: entry.key(),
+                title: "Switch to All Projects".to_owned(),
+                detail: "every agent".to_owned(),
+                keywords: "project all everything".to_owned(),
+                shortcut: None,
+                preview: String::new(),
+            },
+        ));
+    }
+    for p in projects
+        .iter()
+        .filter(|p| Some(&p.name) != current.as_ref())
+    {
+        let entry = Entry::Project(Some(p.name.clone()));
+        let badge = badges.get(&p.name).and_then(|b| b.text());
+        out.push((
+            entry.clone(),
+            PickerItem {
+                key: entry.key(),
+                title: format!("Switch to Project {}", p.name),
+                detail: badge.unwrap_or_else(|| p.folders.join(", ")),
+                keywords: format!("project {}", p.aliases.join(" ")),
                 shortcut: None,
                 preview: String::new(),
             },
@@ -668,7 +731,54 @@ mod tests {
             can_show_changes: true,
             can_archive: true,
             has_actions: true,
+            has_projects: true,
         }
+    }
+
+    #[test]
+    fn project_commands_need_the_projects_workflow() {
+        let none = PaletteState {
+            has_projects: false,
+            ..everything()
+        };
+        let listed = shown(&none);
+        for c in [
+            Command::SwitchProject,
+            Command::NewProject,
+            Command::EditProjects,
+        ] {
+            assert!(!listed.contains(&c), "{c:?}");
+            assert!(shown(&everything()).contains(&c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn project_rows_leave_out_the_shown_one() {
+        use crate::core::projects::Badge;
+        let p = |n: &str| fleet_client::projects::Project {
+            name: n.into(),
+            folders: vec![format!("/{n}")],
+            default_folder: None,
+            aliases: vec![],
+        };
+        let ps = vec![p("a"), p("b")];
+        let badges = [(
+            "b".to_owned(),
+            Badge {
+                needs_you: 1,
+                ended: 0,
+            },
+        )]
+        .into();
+        let rows = project_items(&ps, &badges, &Some("a".into()));
+        let titles: Vec<_> = rows.iter().map(|(_, i)| i.title.as_str()).collect();
+        assert_eq!(titles, ["Switch to All Projects", "Switch to Project b"]);
+        assert_eq!(rows[1].1.detail, "1 needs you");
+        assert_eq!(rows[1].0.key(), "project:b");
+        assert_eq!(rows[0].0.key(), "project:");
+        let all = project_items(&ps, &badges, &None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].1.detail, "/a");
     }
 
     fn shown(s: &PaletteState) -> Vec<Command> {

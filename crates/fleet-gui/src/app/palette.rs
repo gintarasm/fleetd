@@ -7,7 +7,9 @@
 
 use gpui::{Action, Window};
 
-use super::keymap::{ArchiveWorktree, RunAction, ShowChanges};
+use super::keymap::{
+    ArchiveWorktree, EditProjects, NewProject, RunAction, ShowChanges, SwitchProject,
+};
 use super::keymap::{
     ClearScrollback, ClosePane, CloseTab, Copy, CopyLastOutput, DuplicatePane, EditLabelsPane,
     Find, FindNext, FindPrevious, FocusDown, FocusFilter, FocusLeft, FocusPane1, FocusPane2,
@@ -115,6 +117,9 @@ pub fn command_action(c: Command) -> Box<dyn Action> {
         Command::ShowChanges => Box::new(ShowChanges),
         Command::RunAction => Box::new(RunAction),
         Command::ArchiveWorktree => Box::new(ArchiveWorktree),
+        Command::SwitchProject => Box::new(SwitchProject),
+        Command::NewProject => Box::new(NewProject),
+        Command::EditProjects => Box::new(EditProjects),
     }
 }
 

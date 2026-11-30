@@ -84,6 +84,11 @@ actions!(
         SearchAllAgents,
         // ⌘J: the next agent that needs you (ADR 0100).
         NextNeedsYou,
+        // ⌘⌥P: the project picker; New Project… and Edit Projects… open
+        // Settings › Projects (projects spec §4).
+        SwitchProject,
+        NewProject,
+        EditProjects,
         // The graph's terminal panel (ADR 0105).
         OpenAgentPanel,
         OpenInMainView,
@@ -233,6 +238,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", BackToGraph, Some(GRAPH_PANEL_KEYS_CONTEXT)),
         KeyBinding::new("cmd-enter", OpenInMainView, Some(GRAPH_PANEL_CONTEXT)),
         KeyBinding::new("cmd-shift-c", ShowChanges, None),
+        KeyBinding::new("cmd-alt-p", SwitchProject, None),
     ]);
     super::diff_pane::bind_keys(cx);
 }

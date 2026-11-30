@@ -97,16 +97,22 @@ fn new_agent_prefills_default_command(cx: &mut TestAppContext) {
     let size = s.app.read_with(s.cx, |a, cx| {
         a.pane_view(PaneId(1)).unwrap().read(cx).grid().unwrap()
     });
-    assert!(fake.calls().contains(&Call::Spawn {
-        req: SpawnRequest {
-            program: "sh".into(),
-            args: vec!["-c".into(), "echo hi".into()],
-            cwd: "/tmp".into(),
-            labels: HashMap::from([("name".into(), name)]),
-        },
-        size,
-        pane: PaneId(1),
-    }));
+    assert!(
+        fake.calls().contains(&Call::Spawn {
+            req: SpawnRequest {
+                program: "sh".into(),
+                args: vec!["-c".into(), "echo hi".into()],
+                // Sent as its real path (ADR 0140): `/private/tmp` on macOS.
+                cwd: std::fs::canonicalize("/tmp")
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                labels: HashMap::from([("name".into(), name)]),
+            },
+            size,
+            pane: PaneId(1),
+        })
+    );
     assert!(s.ws.read_with(s.cx, |w, _| w.sheet().is_none()));
     let recent = |s: &mut Setup<'_>| {
         s.app

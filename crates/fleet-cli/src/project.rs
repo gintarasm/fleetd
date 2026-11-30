@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args as ClapArgs, Subcommand};
 use fleet_client::names::NAME_LABEL;
 use fleet_client::projects::{
-    LS_ACTION, PROJECT_LABEL, Project, parse_projects, project_for_dir, project_of_agent,
+    LS_ACTION, PROJECT_LABEL, Project, parse_projects, project_of_agent, stamp_for,
 };
 use fleet_client::tree::PARENT_LABEL;
 use fleet_client::{Connection, Error, Result};
@@ -192,9 +192,8 @@ pub fn stamp_spawned(client: &mut Connection, agent: &AgentInfo) {
         _ => None,
     };
     let info = listed.as_ref().unwrap_or(agent);
-    let main = info.git.as_ref().map_or("", |g| g.main_checkout.as_str());
     let cwd = real_dir(Path::new("/"), Path::new(&info.cwd));
-    let Some(project) = project_for_dir(&cwd.to_string_lossy(), main, &projects) else {
+    let Some(project) = stamp_for(info, &cwd.to_string_lossy(), &projects) else {
         return;
     };
     let req = SetLabels {

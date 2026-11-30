@@ -52,6 +52,43 @@ pub struct GuiState {
     /// Target strings whose New agent sheet last spawned into a new
     /// worktree: its "New worktree" checkbox starts checked (ADR 0094).
     pub new_worktree: BTreeSet<String>,
+    /// Keyed by target string, then project name: each project's own tabs
+    /// (projects spec §4). `tabs` and `layouts` keep meaning the All view,
+    /// so older builds still read them. Entries that do not parse are
+    /// dropped.
+    #[serde(deserialize_with = "lenient_project_tabs")]
+    pub project_tabs: BTreeMap<String, BTreeMap<String, SavedTabs>>,
+    /// Keyed by target string: the project shown (absent: All). Entries
+    /// that do not parse are dropped.
+    #[serde(deserialize_with = "lenient_names")]
+    pub current_project: BTreeMap<String, String>,
+}
+
+fn lenient_names<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let raw = BTreeMap::<String, toml::Value>::deserialize(d).unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            toml::Value::String(s) => Some((k, s)),
+            _ => None,
+        })
+        .collect())
+}
+
+fn lenient_project_tabs<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, BTreeMap<String, SavedTabs>>, D::Error> {
+    let raw = BTreeMap::<String, BTreeMap<String, toml::Value>>::deserialize(d).unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .map(|(target, projects)| {
+            let projects = projects
+                .into_iter()
+                .filter_map(|(k, v)| v.try_into().ok().map(|t| (k, t)))
+                .collect();
+            (target, projects)
+        })
+        .collect())
 }
 
 fn lenient_group_by<'de, D: Deserializer<'de>>(d: D) -> Result<GroupBy, D::Error> {
@@ -121,6 +158,97 @@ impl GuiState {
         let key = target.to_string();
         self.layouts.insert(key.clone(), tabs.layout().to_saved());
         self.tabs.insert(key, tabs.to_saved());
+    }
+
+    /// Project `project`'s saved tabs on `target` (`None`: All, as
+    /// [`GuiState::saved_tabs`]); `None` for a project never opened.
+    pub fn saved_project_tabs(&self, target: &Target, project: Option<&str>) -> Option<Tabs> {
+        match project {
+            None => Some(self.saved_tabs(target)),
+            Some(p) => self
+                .project_tabs
+                .get(&target.to_string())
+                .and_then(|m| m.get(p))
+                .map(Tabs::from_saved),
+        }
+    }
+
+    /// Records `tabs` as project `project`'s on `target` (`None`: All,
+    /// as [`GuiState::set_tabs`]).
+    pub fn set_project_tabs(&mut self, target: &Target, project: Option<&str>, tabs: &Tabs) {
+        match project {
+            None => self.set_tabs(target, tabs),
+            Some(p) => {
+                self.project_tabs
+                    .entry(target.to_string())
+                    .or_default()
+                    .insert(p.to_owned(), tabs.to_saved());
+            }
+        }
+    }
+
+    /// The lowest pane id no saved tabs of `target` use (All's and every
+    /// project's): what new panes start from, so pane ids stay unique
+    /// across projects.
+    pub fn pane_floor(&self, target: &Target) -> u32 {
+        let key = target.to_string();
+        let all = self.saved_tabs(target).next_free();
+        self.project_tabs
+            .get(&key)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .flat_map(|t| t.tabs.iter())
+            .map(|l| Layout::from_saved(l).next_id())
+            .fold(all, u32::max)
+    }
+
+    /// Whether `target` has saved tabs for project `name`.
+    pub fn has_project_tabs(&self, target: &Target, name: &str) -> bool {
+        self.project_tabs
+            .get(&target.to_string())
+            .is_some_and(|m| m.contains_key(name))
+    }
+
+    /// Project `old` on `target` was renamed `new` (projects are a
+    /// daemon's, so other targets keep theirs): its saved tabs and the
+    /// shown project move. Saved tabs already under `new` are never
+    /// overwritten: then nothing moves and `false` comes back.
+    pub fn rename_project(&mut self, target: &Target, old: &str, new: &str) -> bool {
+        if self.has_project_tabs(target, new) {
+            return false;
+        }
+        let key = target.to_string();
+        if let Some(m) = self.project_tabs.get_mut(&key)
+            && let Some(t) = m.remove(old)
+        {
+            m.insert(new.to_owned(), t);
+        }
+        if let Some(p) = self.current_project.get_mut(&key)
+            && p == old
+        {
+            *p = new.to_owned();
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn current_project_for(&self, key: &str) -> Option<&str> {
+        self.current_project.get(key).map(String::as_str)
+    }
+
+    /// The project shown on `target` (`None`: All).
+    pub fn current_project(&self, target: &Target) -> Option<&str> {
+        self.current_project
+            .get(&target.to_string())
+            .map(String::as_str)
+    }
+
+    pub fn set_current_project(&mut self, target: &Target, project: Option<&str>) {
+        let key = target.to_string();
+        match project {
+            Some(p) => self.current_project.insert(key, p.to_owned()),
+            None => self.current_project.remove(&key),
+        };
     }
 
     /// Atomic (temp file + rename), mode 0600.
@@ -299,6 +427,113 @@ mod tests {
         // Nothing saved: one empty pane.
         let ssh = Target::Ssh { dest: "b".into() };
         assert_eq!(s.saved_tabs(&ssh), Tabs::single());
+    }
+
+    #[test]
+    fn old_state_opens_as_all() {
+        // A state file from before projects: its tabs are the All view.
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::single();
+        tabs.new_tab();
+        let old = GuiState {
+            tabs: [("local".to_owned(), tabs.to_saved())].into(),
+            ..GuiState::default()
+        };
+        old.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("gui-state.toml")).unwrap();
+        let text: String = text
+            .lines()
+            .filter(|l| !l.contains("project"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("gui-state.toml"), text).unwrap();
+        let s = GuiState::load(dir.path());
+        assert_eq!(s.current_project(&Target::Local), None);
+        assert_eq!(s.saved_project_tabs(&Target::Local, None), Some(tabs));
+        assert_eq!(s.saved_project_tabs(&Target::Local, Some("rent")), None);
+    }
+
+    #[test]
+    fn project_tabs_roundtrip_apart_from_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = GuiState::default();
+        let all = Tabs::single();
+        let mut rent = Tabs::single_at(PaneId(5));
+        rent.new_tab();
+        s.set_project_tabs(&Target::Local, None, &all);
+        s.set_project_tabs(&Target::Local, Some("rent"), &rent);
+        s.set_current_project(&Target::Local, Some("rent"));
+        s.save(dir.path()).unwrap();
+        let back = GuiState::load(dir.path());
+        assert_eq!(back, s);
+        assert_eq!(
+            back.saved_project_tabs(&Target::Local, Some("rent")),
+            Some(rent)
+        );
+        // All stays in `tabs`, where older builds read it.
+        assert_eq!(back.tabs["local"], all.to_saved());
+        assert_eq!(back.current_project(&Target::Local), Some("rent"));
+        assert_eq!(back.pane_floor(&Target::Local), 7);
+        s.set_current_project(&Target::Local, None);
+        assert_eq!(s.current_project(&Target::Local), None);
+    }
+
+    #[test]
+    fn a_bad_project_tabs_entry_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("gui-state.toml"),
+            "[project_tabs.local]\nrent = 3\n[project_tabs.local.web]\ntabs = []\n",
+        )
+        .unwrap();
+        let s = GuiState::load(dir.path());
+        assert!(!s.project_tabs["local"].contains_key("rent"));
+        assert!(s.project_tabs["local"].contains_key("web"));
+    }
+
+    #[test]
+    fn rename_moves_saved_tabs() {
+        let mut s = GuiState::default();
+        let t = Tabs::single_at(PaneId(3));
+        s.set_project_tabs(&Target::Local, Some("old"), &t);
+        s.set_current_project(&Target::Local, Some("old"));
+        // Another target has a project of the same name: untouched.
+        let ssh = Target::Ssh { dest: "box".into() };
+        let theirs = Tabs::single_at(PaneId(9));
+        s.set_project_tabs(&ssh, Some("old"), &theirs);
+        s.set_current_project(&ssh, Some("old"));
+        assert!(s.rename_project(&Target::Local, "old", "new"));
+        assert_eq!(
+            s.saved_project_tabs(&Target::Local, Some("new")),
+            Some(t.clone())
+        );
+        assert_eq!(s.saved_project_tabs(&Target::Local, Some("old")), None);
+        assert_eq!(s.current_project(&Target::Local), Some("new"));
+        assert_eq!(
+            s.saved_project_tabs(&ssh, Some("old")),
+            Some(theirs.clone())
+        );
+        assert_eq!(s.current_project(&ssh), Some("old"));
+        // Tabs already saved under the new name are kept, nothing moves.
+        s.set_project_tabs(&ssh, Some("new"), &t);
+        assert!(!s.rename_project(&ssh, "old", "new"));
+        assert_eq!(s.saved_project_tabs(&ssh, Some("new")), Some(t));
+        assert_eq!(s.saved_project_tabs(&ssh, Some("old")), Some(theirs));
+        assert_eq!(s.current_project(&ssh), Some("old"));
+    }
+
+    #[test]
+    fn a_bad_current_project_is_dropped_not_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("gui-state.toml"),
+            "recent_targets = [\"local\"]\n[current_project]\nlocal = 3\nbox = \"rent\"\n",
+        )
+        .unwrap();
+        let s = GuiState::load(dir.path());
+        assert_eq!(s.recent_targets, [Target::Local]);
+        assert_eq!(s.current_project(&Target::Local), None);
+        assert_eq!(s.current_project_for("box"), Some("rent"));
     }
 
     #[test]

@@ -99,7 +99,7 @@ impl Workspace {
         };
         let titles = &app.titles;
         narrow_groups(
-            group_agents_by(&app.agents, &app.home, app.group_by()),
+            group_agents_by(app.shown_agents(), &app.home, app.group_by()),
             &app.home,
             &filter,
             &|r| tab_title(r, titles),

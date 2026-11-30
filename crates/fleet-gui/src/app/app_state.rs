@@ -2,12 +2,13 @@
 //! layout, the panes and the saved state. [`AppState`] is a gpui global
 //! entity; the [`Workspace`](super::workspace::Workspace) window draws it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use fleet_client::names::{live_names, name_of};
+use fleet_client::projects::Project;
 use fleet_proto::PendingSpawn;
 use fleet_term::Palette;
 use gpui::{App, AppContext, Context, Entity, Global, Task, WindowHandle, px};
@@ -33,6 +34,7 @@ use crate::core::new_children::NewChildren;
 use crate::core::pane::{PaneModel, PaneState};
 use crate::core::pane_sync::{Action, PaneSnap, PaneSync, changes_layout};
 use crate::core::peek::PEEK_PANE;
+use crate::core::projects::{self, Badge, Membership, Parked, View};
 use crate::core::question::open_question;
 use crate::core::roles::{Preset, Roles, detect_presets, usable};
 use crate::core::row_preview::only_activity_changed;
@@ -67,6 +69,10 @@ pub struct ListedRoles {
     /// [`AppState::roles_seq`] when it arrived.
     pub seq: u64,
 }
+
+/// How long a user's spawn whose folder is in no project waits for its
+/// git facts before it is left unstamped (ADR 0143).
+pub const STAMP_WAIT: Duration = Duration::from_secs(5);
 
 /// Saved state is written once it has been still this long.
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -452,6 +458,30 @@ fn lock(m: &Mutex<PaneModel>) -> MutexGuard<'_, PaneModel> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The view saved as shown on `target`, and its tabs, their new panes
+/// numbered above every saved view's (pane ids stay unique across
+/// projects).
+fn view_tabs(state: &GuiState, target: &Target) -> (View, Tabs) {
+    let project = state.current_project(target).map(str::to_owned);
+    let floor = state.pane_floor(target);
+    let mut tabs = state
+        .saved_project_tabs(target, project.as_deref())
+        .unwrap_or_else(|| Tabs::single_at(PaneId(floor)));
+    tabs.reserve_ids(floor);
+    (project, tabs)
+}
+
+/// `dir` as a local process will run in it: its real path when it exists
+/// (projects' folders are stored as real paths, ADR 0140), else as given.
+fn real_dir(dir: &str) -> String {
+    if dir.is_empty() {
+        return String::new();
+    }
+    std::fs::canonicalize(dir)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| dir.to_owned())
+}
+
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
@@ -569,6 +599,39 @@ pub struct AppState {
     diff_panes: HashMap<PaneId, Entity<DiffPane>>,
     /// The daemon's workflow actions (ADR 0094), asked once per connect.
     actions: Actions,
+    /// The project shown (`None`: All; projects spec §4). `tabs` are its.
+    project: View,
+    /// The other views' tabs opened this session, their panes attached.
+    parked: Parked,
+    /// The daemon's projects as last listed (`projects.ls`), fetched after
+    /// the first frame, never at launch.
+    projects: Vec<Project>,
+    /// `projects.ls` answered this session.
+    projects_listed: bool,
+    /// Bumped by every `projects.ls` asked: only the latest one's answer
+    /// is taken (an older one arriving late would undo a newer list).
+    projects_gen: u64,
+    /// Why the last `projects.ls` failed (Settings › Projects says so).
+    projects_error: Option<String>,
+    /// Which project each agent is in: computed when the agent list or
+    /// the project list changes, never per frame.
+    membership: Membership,
+    /// The shown project's rows (All shows `agents` itself).
+    project_rows: Vec<AgentRow>,
+    /// Per project, its ended agents when last shown.
+    seen_ended: HashMap<String, HashSet<u64>>,
+    /// Each project's badge.
+    badges: BTreeMap<String, Badge>,
+    /// The titlebar picker's title and badge, kept so a frame copies no
+    /// strings.
+    project_chip: (gpui::SharedString, Option<gpui::SharedString>),
+    /// The window drew its first frame.
+    painted: bool,
+    /// The user's spawns not yet stamped `project=` (ADR 0140), with when
+    /// they were asked for.
+    to_stamp: HashMap<u64, Instant>,
+    /// Agents the user restarted: their successors are stamped too.
+    restarted: HashSet<u64>,
     _events: Task<()>,
 }
 
@@ -585,7 +648,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Self {
         let gui_state = GuiState::load(&state_dir);
-        let tabs = gui_state.saved_tabs(&target);
+        let (project, tabs) = view_tabs(&gui_state, &target);
         session.set_palette(theme.palette);
         cx.set_global(theme);
         let events = follow(ui, cx);
@@ -641,9 +704,24 @@ impl AppState {
             save_task: None,
             diff_panes: HashMap::new(),
             actions: Actions::Unknown,
+            project,
+            parked: Parked::default(),
+            projects: Vec::new(),
+            projects_listed: false,
+            projects_gen: 0,
+            projects_error: None,
+            membership: Membership::default(),
+            project_rows: Vec::new(),
+            seen_ended: HashMap::new(),
+            badges: BTreeMap::new(),
+            project_chip: ("All".into(), None),
+            painted: false,
+            to_stamp: HashMap::new(),
+            restarted: HashSet::new(),
             _events: events,
         };
         s.refresh_role_chips();
+        s.refresh_membership();
         for pane in s.tabs.panes() {
             let agent = s.tabs.agent(pane);
             s.open(pane, agent, cx);
@@ -696,7 +774,16 @@ impl AppState {
         self.target = target;
         self.session.set_palette(self.theme.palette);
         self._events = follow(ui, cx);
-        self.tabs = self.gui_state.saved_tabs(&self.target);
+        (self.project, self.tabs) = view_tabs(&self.gui_state, &self.target);
+        self.parked.clear();
+        // Projects are the daemon's: the new one lists its own.
+        self.projects.clear();
+        self.projects_listed = false;
+        self.projects_gen += 1;
+        self.projects_error = None;
+        self.seen_ended.clear();
+        self.to_stamp.clear();
+        self.restarted.clear();
         self.panes.clear();
         self.diff_panes.clear();
         self.actions = Actions::Unknown;
@@ -734,6 +821,7 @@ impl AppState {
         self.updating = false;
         self.agents = self.session.agents();
         self.refresh_role_chips();
+        self.refresh_membership();
         for pane in self.tabs.panes() {
             let agent = self.tabs.agent(pane);
             self.open(pane, agent, cx);
@@ -986,6 +1074,17 @@ impl AppState {
                     let quiet = only_activity_changed(&self.agents, &rows);
                     let before = std::mem::replace(&mut self.agents, rows);
                     self.refresh_role_chips();
+                    if !quiet {
+                        // Membership only when what it is computed from
+                        // changed; ended agents and statuses move badges.
+                        if projects::inputs_changed(&before, &self.agents) {
+                            self.membership.update(&self.agents, &self.projects);
+                        }
+                        self.refresh_badges();
+                        self.stamp_spawns();
+                    }
+                    // The rows' output previews are new either way.
+                    self.refresh_project_rows();
                     if self.live {
                         let exited = feedback::newly_exited(&before, &self.agents);
                         self.show_exits(exited, cx);
@@ -1076,6 +1175,13 @@ impl AppState {
                         }
                     }
                     layout |= self.follow_removed(agent_id, replaced_by, cx);
+                    // A restart the user asked for: its successor is a
+                    // user spawn, stamped like one (ADR 0143).
+                    if self.restarted.remove(&agent_id)
+                        && let Some(new) = replaced_by
+                    {
+                        self.stamp_later(new);
+                    }
                 }
                 UiEvent::LaunchDropped(pane) => self.launch_dropped(pane, cx),
                 UiEvent::Connection(state) => {
@@ -1155,7 +1261,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> bool {
         let shown = lock(view.read(cx).model_handle()).agent_id();
-        let actions = self.pane_sync.adopt(pane, self.tabs.agent(pane), shown);
+        let actions = self.pane_sync.adopt(pane, self.pane_agent(pane), shown);
         self.apply_sync(actions, cx)
     }
 
@@ -1175,7 +1281,7 @@ impl AppState {
         if !self.panes.contains_key(&pane) {
             return;
         }
-        let actions = self.pane_sync.launch_dropped(pane, self.tabs.agent(pane));
+        let actions = self.pane_sync.launch_dropped(pane, self.pane_agent(pane));
         self.apply_sync(actions, cx);
         self.refresh_chrome(cx);
         cx.notify();
@@ -1198,12 +1304,13 @@ impl AppState {
 
     /// Every pane, in any tab: its layout agent and its grid.
     fn pane_snaps(&self, cx: &App) -> Vec<PaneSnap> {
-        self.tabs
-            .panes()
+        let mut panes = self.tabs.panes();
+        panes.extend(self.parked.panes());
+        panes
             .into_iter()
             .map(|pane| PaneSnap {
                 pane,
-                layout: self.tabs.agent(pane),
+                layout: self.pane_agent(pane),
                 view: self.panes.get(&pane).map(|v| {
                     let m = lock(v.read(cx).model_handle());
                     (m.state(), m.agent_id())
@@ -1219,13 +1326,15 @@ impl AppState {
             match action {
                 Action::Replace { old, new } => {
                     self.tabs.replace_agent(old, new);
+                    self.parked.replace_agent(old, new);
                 }
-                Action::Show(pane, agent) => self.tabs.set_agent(pane, Some(agent)),
+                Action::Show(pane, agent) => self.set_pane_agent(pane, Some(agent)),
                 Action::Attach(pane, agent) => self.session.attach(pane, agent),
                 Action::Empty(pane) => {
-                    self.tabs.set_agent(pane, None);
+                    self.set_pane_agent(pane, None);
                     self.open(pane, None, cx);
                 }
+                Action::Spawned(agent) => self.stamp_later(agent),
                 Action::RecordRecent { dir, command } => {
                     let target = self.target.to_string();
                     if let Some(dir) = dir {
@@ -1252,6 +1361,7 @@ impl AppState {
         if self.live && self.session.listed() {
             self.agents = self.session.agents();
             self.refresh_role_chips();
+            self.refresh_membership();
             super::bench::agents_listed();
         }
     }
@@ -1279,6 +1389,7 @@ impl AppState {
         if now != self.statuses {
             self.refresh_diffs_on(&now, cx);
             self.statuses = now;
+            self.refresh_badges();
             self.refresh_chrome(cx);
             cx.notify();
         }
@@ -1426,9 +1537,7 @@ impl AppState {
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
         // Unconnected, the layout is a placeholder: the target's saved one stays.
         if self.live {
-            let panes: Vec<PaneId> = self.diff_panes.keys().copied().collect();
-            let saved = crate::core::diff::without_panes(&self.tabs, &panes);
-            self.gui_state.set_tabs(&self.target, &saved);
+            self.record_tabs();
             self.schedule_save(cx);
         }
         self.refresh_chrome(cx);
@@ -1766,7 +1875,7 @@ impl AppState {
             .unwrap_or((80, 24));
         let cwd = self.expand(&req.cwd);
         let req = SpawnRequest {
-            cwd: cwd.clone(),
+            cwd: self.spawn_dir(&cwd),
             ..req
         };
         self.session.spawn(req, cols, rows, pane)?;
@@ -1829,12 +1938,15 @@ impl AppState {
             .gui_state
             .recent_dirs
             .get(&self.target.to_string())
-            .map_or(&[][..], Vec::as_slice);
+            .cloned()
+            .unwrap_or_default();
+        // In a project its default folder comes before the recent ones.
+        let recent = projects::dirs_for(self.current_project(), recent);
         let home = match self.target {
             Target::Local => self.home.to_string_lossy().into_owned(),
             Target::Ssh { .. } => String::new(),
         };
-        terminal_dir(cwd, recent, &home)
+        terminal_dir(cwd, &recent, &home)
     }
 
     /// `pane` shows an agent, or a spawn is on its way into it.
@@ -1850,6 +1962,16 @@ impl AppState {
             .into_iter()
             .filter_map(|p| layout.agent(p))
             .collect()
+    }
+
+    /// A spawn's folder as sent: on this Mac its real path (so the new
+    /// agent's cwd matches the projects' stored folders); a remote one as
+    /// typed.
+    pub(super) fn spawn_dir(&self, dir: &str) -> String {
+        match self.target {
+            Target::Local => real_dir(dir),
+            Target::Ssh { .. } => dir.to_owned(),
+        }
     }
 
     /// `~` is the home directory for a local daemon; remote paths are the
@@ -1877,7 +1999,8 @@ impl AppState {
     }
 
     /// Restarts an exited agent from the sidebar: panes showing it follow.
-    pub fn restart(&self, agent_id: u64) {
+    pub fn restart(&mut self, agent_id: u64) {
+        self.restarted.insert(agent_id);
         self.session.restart(agent_id);
     }
 
@@ -1980,7 +2103,7 @@ impl AppState {
     pub fn bracketed_paste(&self, agent_id: u64, cx: &App) -> Option<bool> {
         self.panes
             .iter()
-            .filter(|(pane, _)| self.tabs.agent(**pane) == Some(agent_id))
+            .filter(|(pane, _)| self.pane_agent(**pane) == Some(agent_id))
             .map(|(_, view)| view.read(cx).bracketed_paste())
             .reduce(|a, b| a || b)
     }
@@ -2113,6 +2236,7 @@ impl AppState {
         let (cols, rows) = view.read(cx).grid().unwrap_or((80, 24));
         match self.session.restart_in_pane(pane, agent, cols, rows) {
             Ok(()) => {
+                self.restarted.insert(agent);
                 self.pane_sync.restart_started(pane, agent);
             }
             Err(e) => {
@@ -2130,7 +2254,7 @@ impl AppState {
             .recent_dirs
             .get(&self.target.to_string())
             .map_or(&[][..], Vec::as_slice);
-        dir_choices(recent, &self.agents)
+        projects::dirs_for(self.current_project(), dir_choices(recent, &self.agents))
     }
 
     /// The New agent sheet's recent commands for the target, most recent
@@ -2282,15 +2406,17 @@ impl AppState {
             .get(&pane)
             .and_then(|v| v.read(cx).grid())
             .unwrap_or((80, 24));
-        let req = fleet_proto::SpawnRole {
-            cwd: self.expand(&req.cwd),
-            from_dir: self.expand(&req.from_dir),
-            ..req
-        };
-        let recent = if req.cwd.is_empty() {
-            req.from_dir.clone()
+        let cwd = self.expand(&req.cwd);
+        let from_dir = self.expand(&req.from_dir);
+        let recent = if cwd.is_empty() {
+            from_dir.clone()
         } else {
-            req.cwd.clone()
+            cwd.clone()
+        };
+        let req = fleet_proto::SpawnRole {
+            cwd: self.spawn_dir(&cwd),
+            from_dir,
+            ..req
         };
         self.session.spawn_role(req, cols, rows, pane)?;
         self.pane_sync.spawn_started(pane, recent);
@@ -2497,6 +2623,389 @@ fn unix_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// Projects (projects spec §4, ADR 0143).
+impl AppState {
+    /// The project shown; `None`: All.
+    pub fn project(&self) -> &View {
+        &self.project
+    }
+
+    /// The daemon's projects as last listed.
+    pub fn projects(&self) -> &[Project] {
+        &self.projects
+    }
+
+    /// The daemon has the projects workflow.
+    pub fn has_projects(&self) -> bool {
+        self.actions.has(fleet_client::projects::LS_ACTION)
+    }
+
+    /// The picker and its palette rows are offered: the daemon has
+    /// projects, or a project view is shown (All is always a way out).
+    pub fn offers_projects(&self) -> bool {
+        self.has_projects() || self.project.is_some()
+    }
+
+    /// `projects.ls` answered this session.
+    pub fn projects_listed(&self) -> bool {
+        self.projects_listed
+    }
+
+    /// The shown project, while it is one the daemon lists.
+    pub fn current_project(&self) -> Option<&Project> {
+        projects::find(&self.projects, &self.project)
+    }
+
+    pub fn membership(&self) -> &Membership {
+        &self.membership
+    }
+
+    /// Each project's badge.
+    pub fn badges(&self) -> &BTreeMap<String, Badge> {
+        &self.badges
+    }
+
+    /// The agents the sidebar and the graph show: the shown project's
+    /// (All, or before the projects are listed: every agent). No copy.
+    pub fn shown_agents(&self) -> &[AgentRow] {
+        if self.project.is_none() || !self.projects_listed {
+            &self.agents
+        } else {
+            &self.project_rows
+        }
+    }
+
+    /// The tabs of a view not shown, opened this session (tests).
+    pub fn parked_tabs(&self, view: &View) -> Option<&Tabs> {
+        self.parked.get(view)
+    }
+
+    /// The agent `pane` shows, in any tab of any view.
+    fn pane_agent(&self, pane: PaneId) -> Option<u64> {
+        self.tabs.agent(pane).or_else(|| self.parked.agent(pane))
+    }
+
+    fn set_pane_agent(&mut self, pane: PaneId, agent: Option<u64>) {
+        if self.tabs.tab_of(pane).is_some() {
+            self.tabs.set_agent(pane, agent);
+        } else {
+            self.parked.set_agent(pane, agent);
+        }
+    }
+
+    /// Writes every opened view's tabs (diff panes left out) and the view
+    /// shown into the saved state.
+    fn record_tabs(&mut self) {
+        let diff: Vec<PaneId> = self.diff_panes.keys().copied().collect();
+        let saved = crate::core::diff::without_panes(&self.tabs, &diff);
+        self.gui_state
+            .set_project_tabs(&self.target, self.project.as_deref(), &saved);
+        for (view, tabs) in self.parked.iter() {
+            let saved = crate::core::diff::without_panes(tabs, &diff);
+            self.gui_state
+                .set_project_tabs(&self.target, view.as_deref(), &saved);
+        }
+        self.gui_state
+            .set_current_project(&self.target, self.project.as_deref());
+    }
+
+    /// Shows view `to` (a project's name, or All): the shown tabs stay
+    /// open, hidden, and `to`'s come back as left (else its saved ones,
+    /// else one empty pane). Nothing is detached or killed.
+    pub fn switch_project(&mut self, to: View, cx: &mut Context<Self>) {
+        let saved = self
+            .gui_state
+            .saved_project_tabs(&self.target, to.as_deref());
+        let floor = self
+            .gui_state
+            .pane_floor(&self.target)
+            .max(self.tabs.next_free());
+        let leaving = self.project.clone();
+        let Some(opened) = projects::switch(
+            &mut self.tabs,
+            &mut self.project,
+            &mut self.parked,
+            to,
+            saved,
+            floor,
+        ) else {
+            return;
+        };
+        if let Some(p) = leaving {
+            let seen = projects::ended_in(&self.agents, &self.membership, &p);
+            self.seen_ended.insert(p, seen);
+        }
+        self.maximized = None;
+        for pane in opened {
+            let agent = self.tabs.agent(pane);
+            self.open(pane, agent, cx);
+        }
+        self.refresh_project_rows();
+        self.refresh_badges();
+        self.layout_changed(cx);
+    }
+
+    /// The agent list or the project list changed: membership, the shown
+    /// project's rows and the badges follow.
+    fn refresh_membership(&mut self) {
+        self.membership.update(&self.agents, &self.projects);
+        self.refresh_project_rows();
+        self.refresh_badges();
+    }
+
+    fn refresh_project_rows(&mut self) {
+        self.project_rows = match &self.project {
+            None => Vec::new(),
+            view => projects::rows_in(&self.agents, &self.membership, view),
+        };
+        // What is shown is seen.
+        if let Some(p) = &self.project {
+            let seen = projects::ended_in(&self.agents, &self.membership, p);
+            self.seen_ended.insert(p.clone(), seen);
+        }
+    }
+
+    fn refresh_badges(&mut self) {
+        self.badges = projects::badges(
+            &self.agents,
+            &self.membership,
+            &self.statuses,
+            &self.seen_ended,
+        );
+        let title = projects::view_title(&self.project);
+        let badge = projects::bar_badge(&self.badges, &self.project);
+        if self.project_chip.0.as_ref() != title {
+            self.project_chip.0 = title.to_owned().into();
+        }
+        if self.project_chip.1.as_ref().map(|b| b.as_ref()) != badge.as_deref() {
+            self.project_chip.1 = badge.map(Into::into);
+        }
+    }
+
+    /// The titlebar picker's title and badge.
+    pub fn project_chip(&self) -> &(gpui::SharedString, Option<gpui::SharedString>) {
+        &self.project_chip
+    }
+
+    /// The window drew its first frame: the projects are fetched from now
+    /// on (never on the cold-start path).
+    pub fn first_painted(&mut self, cx: &mut Context<Self>) {
+        if !self.painted {
+            self.painted = true;
+            self.fetch_projects(cx);
+        }
+    }
+
+    /// Asks the daemon for its projects: after the first frame, once the
+    /// daemon is known to have them; again on reconnect, after the GUI's
+    /// own edits and when the picker opens.
+    pub fn fetch_projects(&mut self, cx: &mut Context<Self>) {
+        if !self.painted || !self.live || !self.has_projects() {
+            return;
+        }
+        self.projects_gen += 1;
+        let generation = self.projects_gen;
+        let job = self.session.run_action(projects::ls_call());
+        let epoch = self.session_epoch;
+        cx.spawn(async move |this, cx| {
+            let listed = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update(cx, |s, cx| {
+                // Another target, or a newer list asked meanwhile.
+                if s.session_epoch != epoch || s.projects_gen != generation {
+                    return;
+                }
+                match projects::ls_outcome(listed) {
+                    Ok(ps) => {
+                        s.projects_error = None;
+                        s.set_projects(ps, cx);
+                    }
+                    Err(e) => {
+                        eprintln!("fleet-gui: cannot list projects: {e}");
+                        s.projects_error = Some(e);
+                        s.no_projects(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Why the last `projects.ls` failed, if it did.
+    pub fn projects_error(&self) -> Option<&str> {
+        self.projects_error.as_deref()
+    }
+
+    /// The daemon has no projects to show (no projects workflow, or its
+    /// list failed): a project view falls back to All, its tabs kept
+    /// saved for later, so the window is never stuck in a view it
+    /// cannot leave.
+    fn no_projects(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_some() {
+            self.switch_project(None, cx);
+            cx.notify();
+        }
+    }
+
+    /// The daemon's projects arrived. A project renamed elsewhere takes
+    /// its saved and open tabs along (its old name is an alias); a shown
+    /// project that is gone shows All.
+    pub fn set_projects(&mut self, list: Vec<Project>, cx: &mut Context<Self>) {
+        let first = !self.projects_listed;
+        self.projects_listed = true;
+        let changed = list != self.projects;
+        self.projects = list;
+        let mut layout = false;
+        let renames: Vec<(String, String)> = self
+            .projects
+            .iter()
+            .flat_map(|p| p.aliases.iter().map(|a| (a.clone(), p.name.clone())))
+            .collect();
+        for (old, new) in renames {
+            layout |= self.rename_project(&old, &new);
+        }
+        if let Some(p) = self.project.clone()
+            && !self.projects.iter().any(|q| q.name == p)
+        {
+            self.switch_project(None, cx);
+            layout = false;
+        }
+        if first || changed {
+            self.refresh_membership();
+        }
+        self.stamp_spawns();
+        if layout {
+            self.layout_changed(cx);
+        } else {
+            self.refresh_chrome(cx);
+        }
+        cx.notify();
+    }
+
+    /// Project `old` is now `new`: its saved tabs, open tabs and the view
+    /// shown follow. True if anything moved.
+    /// Nothing moves when `new` already has tabs (saved, open or shown):
+    /// they are never overwritten, and the old ones stay saved under
+    /// `old`.
+    pub fn rename_project(&mut self, old: &str, new: &str) -> bool {
+        let saved = self.gui_state.has_project_tabs(&self.target, old);
+        let parked = self.parked.get(&Some(old.to_owned())).is_some();
+        let shown = self.project.as_deref() == Some(old);
+        if !saved && !parked && !shown {
+            return false;
+        }
+        let taken = self.gui_state.has_project_tabs(&self.target, new)
+            || self.parked.get(&Some(new.to_owned())).is_some()
+            || self.project.as_deref() == Some(new);
+        if taken {
+            return false;
+        }
+        self.gui_state.rename_project(&self.target, old, new);
+        self.parked.rename(old, new);
+        if shown {
+            self.project = Some(new.to_owned());
+        }
+        if let Some(seen) = self.seen_ended.remove(old) {
+            self.seen_ended.insert(new.to_owned(), seen);
+        }
+        true
+    }
+
+    /// The user's spawn `agent` landed: it gets `project=` once listed.
+    pub fn stamp_later(&mut self, agent: u64) {
+        self.to_stamp.insert(agent, Instant::now());
+        self.stamp_spawns();
+    }
+
+    /// Stamps `project=` on the user's spawns the daemon now lists, when
+    /// their folder (its real path, on this Mac) or their repository's
+    /// main checkout is in a project and they have no `project` label and
+    /// no parent (ADR 0140). One whose folder is in no project waits for
+    /// its git facts (a worktree's main checkout) for up to
+    /// [`STAMP_WAIT`]; then it is left to membership by folder.
+    fn stamp_spawns(&mut self) {
+        if self.to_stamp.is_empty() || !self.projects_listed {
+            return;
+        }
+        let local = self.target == Target::Local;
+        let mut stamps = Vec::new();
+        let mut done = Vec::new();
+        for (id, asked) in &self.to_stamp {
+            let waited = asked.elapsed() >= STAMP_WAIT;
+            let Some(row) = self.agents.iter().find(|r| r.info.id == *id) else {
+                if waited {
+                    done.push(*id);
+                }
+                continue;
+            };
+            let cwd = if local {
+                real_dir(&row.info.cwd)
+            } else {
+                row.info.cwd.clone()
+            };
+            match projects::stamp(row, &cwd, &self.projects) {
+                Some(p) => {
+                    stamps.push((*id, p.to_owned()));
+                    done.push(*id);
+                }
+                None if row.info.git.is_some() || waited => done.push(*id),
+                None => {}
+            }
+        }
+        for id in done {
+            self.to_stamp.remove(&id);
+        }
+        for (id, project) in stamps {
+            let label = fleet_client::projects::PROJECT_LABEL.to_owned();
+            self.session
+                .set_labels(id, HashMap::from([(label, project)]), Vec::new());
+        }
+    }
+
+    /// A notification's or toast's agent (or the next one needing you):
+    /// shows its project first when another one is shown, then the agent.
+    pub fn reveal_in_project(&mut self, agent: u64, cx: &mut Context<Self>) {
+        if self.projects_listed
+            && let Some(view) =
+                projects::reveal_view(&self.project, self.membership.project_of(agent))
+        {
+            self.switch_project(view, cx);
+        }
+        self.show_agent(agent, cx);
+    }
+
+    /// Runs a `projects.*` edit (Settings › Projects); the projects are
+    /// listed again after it. `done` gets its outcome.
+    pub fn run_project_edit(
+        &mut self,
+        call: fleet_proto::RunAction,
+        rename: Option<(String, String)>,
+        done: impl FnOnce(Result<String, String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let job = self.session.run_action(call);
+        let epoch = self.session_epoch;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { job() }).await;
+            let outcome = projects::edit_outcome(result);
+            let _ = this.update(cx, |s, cx| {
+                if s.session_epoch != epoch {
+                    return;
+                }
+                if outcome.is_ok() {
+                    if let Some((old, new)) = &rename
+                        && s.rename_project(old, new)
+                    {
+                        s.layout_changed(cx);
+                    }
+                    s.fetch_projects(cx);
+                }
+            });
+            let _ = cx.update(|cx| done(outcome, cx));
+        })
+        .detach();
+    }
+}
+
 /// Diff panes and workflow actions (ADR 0094).
 impl AppState {
     /// The daemon's workflow actions, as last listed.
@@ -2518,10 +3027,18 @@ impl AppState {
                 match listed {
                     Ok(actions) => {
                         s.actions = actions;
+                        s.fetch_projects(cx);
+                        if !s.has_projects() {
+                            s.no_projects(cx);
+                        }
                         s.refresh_chrome(cx);
                         cx.notify();
                     }
-                    Err(e) => eprintln!("fleet-gui: cannot list actions: {e}"),
+                    Err(e) => {
+                        eprintln!("fleet-gui: cannot list actions: {e}");
+                        // No workflows known: no projects either.
+                        s.no_projects(cx);
+                    }
                 }
             });
         })

@@ -108,6 +108,8 @@ impl TabMarks {
 /// What the sidebar draws, gathered from the app state.
 pub struct SidebarData<'a> {
     pub rows: &'a [AgentRow],
+    /// Every agent, in every project: who asks in a spawn request.
+    pub all_rows: &'a [AgentRow],
     pub now_ms: i64,
     /// OSC titles of agents shown in panes.
     pub titles: &'a HashMap<u64, String>,
@@ -185,7 +187,7 @@ pub fn render_sidebar(
         .child(render_filter(&data, theme, cx))
         .children(render_pending(
             data.pending,
-            data.rows,
+            data.all_rows,
             data.titles,
             theme,
             cx,
@@ -216,6 +218,18 @@ pub fn render_sidebar(
 /// asks, the command, its folder and labels, and Deny / Approve. Above the
 /// agents, so a request is never scrolled out of sight.
 /// The graph view shows the same block over the graph.
+/// Who asks for spawn `p`: its parent's title, looked up in `rows` (every
+/// agent, whichever project is shown).
+pub fn pending_asker(
+    rows: &[AgentRow],
+    p: &fleet_proto::PendingSpawn,
+    titles: &HashMap<u64, String>,
+) -> Option<String> {
+    rows.iter()
+        .find(|r| r.info.id == p.parent)
+        .map(|r| tab_title(r, titles))
+}
+
 pub fn render_pending(
     pending: &[PendingSpawn],
     rows: &[AgentRow],
@@ -230,10 +244,7 @@ pub fn render_pending(
         .iter()
         .map(|p| {
             let id = p.id;
-            let asker = rows
-                .iter()
-                .find(|r| r.info.id == p.parent)
-                .map(|r| tab_title(r, titles));
+            let asker = pending_asker(rows, p, titles);
             let t = pending_text(p, asker.as_deref());
             let labels = (!t.labels.is_empty()).then(|| {
                 div()

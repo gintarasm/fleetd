@@ -16,6 +16,7 @@ mod graph;
 mod menus;
 mod palette;
 mod panes;
+mod projects;
 mod render;
 mod sheets;
 mod sidebar;
@@ -257,6 +258,10 @@ pub struct Workspace {
     modal: Option<Modal>,
     /// The sidebar rows picked with ⌘-click and ⇧-click (ADR 0083).
     row_selection: RowSelection,
+    /// The first frame was drawn (projects are fetched after it).
+    painted: bool,
+    /// The project view last drawn (`None`: All).
+    shown_project: crate::core::projects::View,
     /// The palette's recent picks, most recent first.
     palette_recents: Recents,
     /// The split chooser of each pane a split opened that is still empty,
@@ -297,6 +302,9 @@ pub struct Workspace {
     /// What the last frame handed the sidebar for each row (#147).
     #[cfg(test)]
     drawn_rows: Vec<DrawnRow>,
+    /// Who the last frame named as asking in each spawn request.
+    #[cfg(test)]
+    drawn_askers: Vec<Option<String>>,
     /// The settings the window last applied.
     look: Look,
     /// Panes easing in (opened or split), since when.
@@ -346,6 +354,15 @@ impl Workspace {
             }
             // Roles listed since: the views that show them follow.
             this.follow_roles(window, cx);
+            // The view changed under the window (a deleted project, a
+            // daemon without projects): the keyboard goes to its focused
+            // pane, and the old view's selection and choosers go.
+            if app.read(cx).project() != &this.shown_project {
+                this.shown_project = app.read(cx).project().clone();
+                this.row_selection = RowSelection::default();
+                this.choosers.clear();
+                this.focus_current(window, cx);
+            }
             // A sheet for an agent that went (or a question that closed).
             if this
                 .modal
@@ -414,11 +431,14 @@ impl Workspace {
         let filtered = cx.observe(&filter_field, |_, _, cx| cx.notify());
         let graph = new_graph(&app, window, cx);
         let magnify = pinch_to_graph(window, cx);
+        let shown_project = app.read(cx).project().clone();
         let ws = Workspace {
             app,
             _ticker: ticker,
             modal: None,
             row_selection: RowSelection::default(),
+            painted: false,
+            shown_project,
             palette_recents: Recents::default(),
             choosers: HashMap::new(),
             choosers_drawn: false,
@@ -443,6 +463,8 @@ impl Workspace {
             drawn_sidebar: Vec::new(),
             #[cfg(test)]
             drawn_rows: Vec::new(),
+            #[cfg(test)]
+            drawn_askers: Vec::new(),
             graph,
             graph_shown: false,
             _magnify: magnify,

@@ -212,7 +212,14 @@ fn saving_creates_the_file_when_missing() {
 fn sections_are_appearance_behaviour_agents_keys() {
     assert_eq!(
         Section::ALL.map(Section::title),
-        ["Appearance", "Behaviour", "Agents", "Roles", "Keys"]
+        [
+            "Appearance",
+            "Behaviour",
+            "Agents",
+            "Roles",
+            "Projects",
+            "Keys"
+        ]
     );
 }
 

@@ -33,6 +33,7 @@ mod resident;
 mod save_role_sheet;
 mod search_all_view;
 mod send_sheet;
+mod settings_projects;
 mod settings_window;
 mod sidebar_view;
 mod split_chooser;

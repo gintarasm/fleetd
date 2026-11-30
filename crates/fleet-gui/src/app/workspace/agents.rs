@@ -113,8 +113,8 @@ impl Workspace {
                 }
             }
             BulkAction::Restart => {
-                let app = self.app.read(cx);
-                ids.iter().for_each(|&id| app.restart(id));
+                self.app
+                    .update(cx, |a, _| ids.iter().for_each(|&id| a.restart(id)));
             }
             BulkAction::Remove => self.app.read(cx).forget_many(ids),
         }
@@ -208,7 +208,8 @@ impl Workspace {
 
     /// Restarts an ended agent from the row menu: no confirmation.
     pub(super) fn restart(&mut self, action: &Restart, _: &mut Window, cx: &mut Context<Self>) {
-        self.app.read(cx).restart(action.agent_id);
+        let id = action.agent_id;
+        self.app.update(cx, |a, _| a.restart(id));
         cx.notify();
     }
 
