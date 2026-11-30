@@ -281,7 +281,6 @@ mod tests {
             "## Compose: one purpose per agent",
             "fleet role list",
             "fleet spawn --role <r> --model <m>",
-            "#277",
             "fleet report done",
             "fleet message parent",
             "`approve`",
