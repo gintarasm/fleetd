@@ -527,9 +527,17 @@ impl Element for TerminalElement {
         if resized {
             self.sink.resize(self.pane, cols, rows);
             // An observer draws at the primary's size (ADR 0022).
-            let mut model = lock(&self.model);
-            if model.is_primary() {
-                model.on_resized(cols, rows);
+            let find_pending = {
+                let mut model = lock(&self.model);
+                if model.is_primary() {
+                    model.on_resized(cols, rows);
+                }
+                model.find_pending()
+            };
+            // The resized grid is scanned again: render, which otherwise
+            // continues an open find, has already run this frame.
+            if find_pending {
+                self.view.update(cx, |view, cx| view.continue_search(cx));
             }
         }
         // Overlays in front (a sheet, a menu) block it.
