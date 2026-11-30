@@ -177,12 +177,14 @@ is the protocol all roles share:
   output: a file in the worktree, or a PR comment.
 - **Helpers** are your children, working **read-only** in your worktree (no
   edits, commits or pushes). Keep a wait running (in the background), read
-  your inbox when it matches, act on the verdict, and wait again:
+  your inbox when it matches, act on the verdict, stop the finished helper
+  (it stays open otherwise; not one waiting on a question), and wait again:
 
   ```sh
   fleet spawn --role code-reviewer --cwd "$PWD" "review the diff against main"
   fleet wait <id> --state done,error,exited,waiting,message --timeout 30m
   fleet inbox
+  fleet kill <id>      # once you have its result: a finished agent stays open
   ```
 - **Escalation.** Decisions go up as `fleet report waiting --question "…"
   --choice "…"` (see "Ask the user a question"). Never answer another agent's
