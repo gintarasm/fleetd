@@ -481,24 +481,50 @@ fn models(v: &Value, program: &[String]) -> Result<Vec<String>, String> {
             super::spawn::base_name(p)
         ));
     }
+    if let Some(flag) = sets_model(program) {
+        return Err(format!(
+            "program already sets a model ({flag}); with models, fleetd passes it"
+        ));
+    }
     Ok(list)
 }
 
-/// A model name: 1 to [`MAX_MODEL_BYTES`] printable characters, no
-/// whitespace, never read as an option.
+/// A model name: 1 to [`MAX_MODEL_BYTES`] of `A-Z a-z 0-9 . _ : / @ + -`,
+/// not starting with `-`. ASCII only, so no bidi or zero-width character
+/// can make an approval card or a listing show another name, and it is
+/// never read as an option.
 fn check_model_name(m: &str) -> Result<(), String> {
     let ok = !m.is_empty()
         && m.len() <= MAX_MODEL_BYTES
         && !m.starts_with('-')
-        && !m.chars().any(|c| c.is_whitespace() || c.is_control());
+        && m.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '+' | '-')
+        });
     if ok {
         Ok(())
     } else {
         Err(format!(
-            "model {m:?} must be 1 to {MAX_MODEL_BYTES} printable characters, no spaces, not \
+            "model {m:?} must be 1 to {MAX_MODEL_BYTES} of A-Z a-z 0-9 . _ : / @ + -, not \
              starting with '-'"
         ))
     }
+}
+
+/// The spelling of `program`'s arguments that already set its model, if
+/// any: `--model`, `--model=…`, and for codex `-m`, `-m…`.
+fn sets_model(program: &[String]) -> Option<&'static str> {
+    let flags: &[&'static str] = match super::spawn::base_name(program.first()?) {
+        "claude" | "omp" => &["--model"],
+        "codex" => &["-m", "--model"],
+        _ => return None,
+    };
+    program[1..].iter().find_map(|a| {
+        flags.iter().copied().find(|f| {
+            a == f
+                || (f.starts_with("--") && a.starts_with(&format!("{f}=")))
+                || (!f.starts_with("--") && a.starts_with(f) && !a.starts_with("--"))
+        })
+    })
 }
 
 fn spawnable_by(v: &Value) -> Result<SpawnableBy, String> {

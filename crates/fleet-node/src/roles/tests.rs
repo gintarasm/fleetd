@@ -1104,11 +1104,14 @@ fn argv_per_program() {
 fn models_list_the_models_a_role_may_run() {
     let r = load(
         "r",
-        "program = [\"claude\"]\nmodels = [\"opus\", \"claude-sonnet-5-5\", \"opus[1m]\"]\n",
+        "program = [\"claude\"]\nmodels = [\"opus\", \"claude-sonnet-5-5\", \"anthropic/x@v1:2+b_c\"]\n",
         false,
     );
     assert_eq!(r.error, None);
-    assert_eq!(r.spec.models, ["opus", "claude-sonnet-5-5", "opus[1m]"]);
+    assert_eq!(
+        r.spec.models,
+        ["opus", "claude-sonnet-5-5", "anthropic/x@v1:2+b_c"]
+    );
     assert_eq!(r.to_proto().spec.unwrap().models, r.spec.models);
     // No key: no models.
     assert!(load("r", OK, false).spec.models.is_empty());
@@ -1116,6 +1119,9 @@ fn models_list_the_models_a_role_may_run() {
     let p = load("r", "program = [\"codex\"]\nmodels = [\"gpt-5\"]\n", true);
     assert_eq!(p.error, None);
     let list = "models must be a non-empty array of model names";
+    let bad = |m: &str| {
+        format!("model {m:?} must be 1 to 128 of A-Z a-z 0-9 . _ : / @ + -, not starting with '-'")
+    };
     for (models, want) in [
         ("[]", list.to_owned()),
         ("\"opus\"", list.to_owned()),
@@ -1124,25 +1130,44 @@ fn models_list_the_models_a_role_may_run() {
             "[\"opus\", \"opus\"]",
             "models: \"opus\" is listed twice".to_owned(),
         ),
-        (
-            "[\"-x\"]",
-            "model \"-x\" must be 1 to 128 printable characters, no spaces, not starting with '-'"
-                .to_owned(),
-        ),
-        (
-            "[\"a b\"]",
-            "model \"a b\" must be 1 to 128 printable characters, no spaces, not starting with '-'"
-                .to_owned(),
-        ),
-        (
-            "[\"\"]",
-            "model \"\" must be 1 to 128 printable characters, no spaces, not starting with '-'"
-                .to_owned(),
-        ),
+        ("[\"-x\"]", bad("-x")),
+        ("[\"a b\"]", bad("a b")),
+        ("[\"\"]", bad("")),
+        ("[\"opus[1m]\"]", bad("opus[1m]")),
+        // Bidi and zero-width characters could spoof a card or a listing.
+        ("[\"opus\\u202e\"]", bad("opus\u{202e}")),
+        ("[\"op\\u200bus\"]", bad("op\u{200b}us")),
+        ("[\"ópus\"]", bad("ópus")),
     ] {
         let text = format!("program = [\"claude\"]\nmodels = {models}\n");
         assert_eq!(error_of(&text), want, "{models}");
     }
+    let long = "m".repeat(MAX_MODEL_BYTES + 1);
+    assert_eq!(
+        error_of(&format!("program = [\"claude\"]\nmodels = [{long:?}]\n")),
+        bad(&long)
+    );
+    // The program already names a model: refused, whichever spelling.
+    for (program, flag) in [
+        ("\"claude\", \"--model\", \"x\"", "--model"),
+        ("\"claude\", \"--model=x\"", "--model"),
+        ("\"omp\", \"--model\", \"x\"", "--model"),
+        ("\"codex\", \"-m\", \"x\"", "-m"),
+        ("\"codex\", \"-mx\"", "-m"),
+        ("\"codex\", \"--model\", \"x\"", "--model"),
+        ("\"codex\", \"--model=x\"", "--model"),
+    ] {
+        assert_eq!(
+            error_of(&format!("program = [{program}]\nmodels = [\"y\"]\n")),
+            format!("program already sets a model ({flag}); with models, fleetd passes it"),
+            "{program}"
+        );
+    }
+    // Without models, a program may name its own model as before.
+    assert_eq!(
+        load("r", "program = [\"claude\", \"--model\", \"x\"]\n", false).error,
+        None
+    );
     let many: Vec<String> = (0..=MAX_MODELS).map(|i| format!("\"m{i}\"")).collect();
     assert_eq!(
         error_of(&format!(
@@ -1165,6 +1190,12 @@ fn argv_with_a_model() {
     assert_eq!(model_flag("codex"), Some("-m"));
     assert_eq!(model_flag("omp"), Some("--model"));
     assert_eq!(model_flag("sh"), None);
+    // A prompt that looks like an option still goes after `--`, the model
+    // before it.
+    assert_eq!(
+        build_argv(&s(&["claude"]), Some("m"), None, "-prompt").unwrap(),
+        s(&["claude", "--model", "m", "--", "-prompt"])
+    );
     assert_eq!(
         build_argv(
             &s(&["claude", "--continue"]),
@@ -1223,6 +1254,8 @@ fn save_writes_a_role_the_loader_reads_back() {
     s.name_pattern = "coder-{issue}".into();
     s.vars = vec!["issue".into()];
     s.spawnable_by = vec!["user".into(), "overseer".into()];
+    // With models, the program may not name its own.
+    s.program = vec!["claude".into(), "--continue".into()];
     s.models = vec!["opus".into(), "sonnet".into()];
     // Ignored: the daemon decides the instructions file.
     s.instructions_file = "elsewhere.md".into();
@@ -1232,7 +1265,7 @@ fn save_writes_a_role_the_loader_reads_back() {
     assert_eq!(
         text,
         "description  = 'Writes \"code\"'\n\
-         program      = [\"claude\", \"--model\", \"opus 4\"]\n\
+         program      = [\"claude\", \"--continue\"]\n\
          models       = [\"opus\", \"sonnet\"]\n\
          instructions = \"coder.md\"\n\
          cwd          = \"~/w\"\n\

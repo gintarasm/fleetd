@@ -424,7 +424,7 @@ fleet spawn --role coder --var issue=212 --model sonnet   # one of the role's mo
 |---|---|
 | `description` | shown in lists (at most 200 characters) |
 | `program` | **required:** the command, as an array |
-| `models` | the models the role may run, the first the default (`["opus", "sonnet"]`); only for `claude`, `codex` and `omp` |
+| `models` | the models the role may run, the first the default (`["opus", "sonnet"]`); only for `claude`, `codex` and `omp`, whose `program` must not set its own model; names use `A-Z a-z 0-9 . _ : / @ + -` |
 | `instructions` or `instructions_text` | a file next to the role file, or the text itself (at most 64 KiB) |
 | `cwd` | the folder: absolute or `~/…`; a project role may use a path relative to the checkout |
 | `worktree` | `true` starts each agent in a new [git worktree](#worktrees-fleet-wt) |

@@ -1008,7 +1008,7 @@ mod tests {
         let e = error_text(f.call(4, request::Kind::SpawnRole(Box::new(r))).await);
         assert_eq!(
             e,
-            "role coder has no model haiku (its models: opus, sonnet)"
+            "role coder has no model \"haiku\" (its models: opus, sonnet)"
         );
         let mut r = f.spawn_role("plain", &[]);
         r.model = "opus".into();
@@ -1089,6 +1089,98 @@ mod tests {
         assert_eq!(pending.role, "coder");
         assert_eq!(pending.model, "sonnet");
         assert_eq!(pending.args, ["--model", "sonnet"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_default_model_while_waiting_for_approval_is_refused() {
+        let quotas = Quotas {
+            spawn_approval: true,
+            ..Default::default()
+        };
+        let mut f = fx(quotas);
+        let claude = fake_claude(&f);
+        f.role(
+            "overseer",
+            &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+        );
+        f.role(
+            "coder",
+            &format!("program = [{claude:?}]\nmodels = [\"opus\", \"sonnet\"]\n"),
+        );
+        let o = f.user_spawned("overseer");
+        f.conn.caller = Caller::Agent(o);
+        let (approved_tx, mut approved_rx) = mpsc::unbounded_channel();
+        f.conn.approved_tx = approved_tx;
+        // No model asked: the card shows the default...
+        let r = f.spawn_role("coder", &[]);
+        assert!(
+            f.conn
+                .handle(Request {
+                    id: 1,
+                    kind: Some(request::Kind::SpawnRole(Box::new(r))),
+                })
+                .await
+        );
+        let pending = wait_pending(&f.node).await;
+        assert_eq!(pending.model, "opus");
+        // ...which changes before the user approves.
+        f.role(
+            "coder",
+            &format!("program = [{claude:?}]\nmodels = [\"sonnet\", \"opus\"]\n"),
+        );
+        f.node.approvals().decide(pending.id, true).unwrap();
+        let approval::Approved { req, expected } = approved_rx.recv().await.unwrap();
+        f.conn.approved.insert(req.id);
+        f.conn.role_expected.insert(req.id, expected.unwrap());
+        assert!(f.conn.handle(req).await);
+        let r = next_response(&mut f.rx).await;
+        assert_eq!(
+            error_text(r.kind.unwrap()),
+            "the role changed while waiting for approval"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_role_spawns_approval_card_shows_the_model() {
+        let quotas = Quotas {
+            spawn_approval: true,
+            ..Default::default()
+        };
+        let mut f = fx(quotas);
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let main = worktree_fx(&f, &tmp);
+        let claude = fake_claude(&f);
+        f.role(
+            "overseer",
+            &format!("{SLEEP}\nspawnable_by = [\"user\"]\nmanages = \"fleet\"\n"),
+        );
+        f.role(
+            "coder",
+            &format!("program = [{claude:?}]\nmodels = [\"opus\", \"sonnet\"]\nworktree = true\n"),
+        );
+        let o = f.user_spawned("overseer");
+        f.conn.caller = Caller::Agent(o);
+        let mut r = f.spawn_role("coder", &[]);
+        r.cwd = main;
+        r.name = "modelled".into();
+        r.model = "sonnet".into();
+        assert!(
+            f.conn
+                .handle(Request {
+                    id: 1,
+                    kind: Some(request::Kind::SpawnRole(Box::new(r))),
+                })
+                .await
+        );
+        // Asked inside the workflow's host (server/action.rs).
+        let pending = wait_pending(&f.node).await;
+        assert_eq!(pending.role, "coder");
+        assert_eq!(pending.model, "sonnet");
+        assert_eq!(pending.args, ["--model", "sonnet"]);
+        f.node.approvals().decide(pending.id, false).unwrap();
+        let r = next_response(&mut f.rx).await;
+        assert_eq!(r.id, 1);
     }
 
     fn git(cwd: &Path, args: &[&str]) {

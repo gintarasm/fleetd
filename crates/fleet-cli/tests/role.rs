@@ -383,7 +383,28 @@ fn spawn_role_with_a_model() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(
         text(&out.stderr),
-        "fleet: role pick has no model haiku (its models: opus, sonnet)\n"
+        "fleet: role pick has no model \"haiku\" (its models: opus, sonnet)\n"
+    );
+    // An explicitly empty --model is refused, never the default.
+    let out = d.fleet(
+        Path::new("/tmp"),
+        &["spawn", "--role", "pick", "--model", ""],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    // A role without models takes none.
+    std::fs::write(
+        d.dir.path().join("roles/plain.toml"),
+        format!("program = [{:?}]\n", claude),
+    )
+    .unwrap();
+    let out = d.fleet(
+        Path::new("/tmp"),
+        &["spawn", "--role", "plain", "--model", "opus"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        text(&out.stderr),
+        "fleet: role plain takes no model (it lists no models)\n"
     );
     // --model without --role: usage.
     let out = d.fleet(Path::new("/"), &["spawn", "--model", "x", "--", "sh"]);

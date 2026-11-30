@@ -88,8 +88,12 @@ enum Command {
         #[arg(long)]
         role: Option<String>,
         /// The model to run: one of the role's `models` (default: its
-        /// first; with --role)
-        #[arg(long, requires = "role")]
+        /// first; with --role). An empty one is refused.
+        #[arg(
+            long,
+            requires = "role",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
         model: Option<String>,
         /// A role variable as NAME=VALUE (repeatable; with --role)
         #[arg(long = "var", value_name = "NAME=VALUE", requires = "role")]

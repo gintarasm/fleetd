@@ -206,9 +206,27 @@ fn pick_model(role: &Role, asked: &str) -> Result<Option<String>, String> {
         if models.is_empty() {
             "takes no model (it lists no models)".to_owned()
         } else {
-            format!("has no model {asked} (its models: {})", models.join(", "))
+            format!(
+                "has no model {} (its models: {})",
+                shown_model(asked),
+                models.join(", ")
+            )
         }
     ))
+}
+
+/// An asked model in an error: quoted (escaped) and cut to
+/// [`super::MAX_MODEL_BYTES`].
+fn shown_model(m: &str) -> String {
+    let max = super::MAX_MODEL_BYTES;
+    if m.len() <= max {
+        return format!("{m:?}");
+    }
+    let mut end = max;
+    while !m.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{:?}…", &m[..end])
 }
 
 /// The cwd of a role spawn: the asked one, else the role's (`~`
@@ -873,8 +891,18 @@ mod tests {
         a.model = "haiku".into();
         assert_eq!(
             build(&r, &a, Path::new(HOME), &[], 0).unwrap_err(),
-            "role coder has no model haiku (its models: opus, sonnet)"
+            "role coder has no model \"haiku\" (its models: opus, sonnet)"
         );
+        // Quoted, so a control character is shown, not run; and capped.
+        a.model = "x\u{1b}[2J".into();
+        assert_eq!(
+            build(&r, &a, Path::new(HOME), &[], 0).unwrap_err(),
+            "role coder has no model \"x\\u{1b}[2J\" (its models: opus, sonnet)"
+        );
+        a.model = "y".repeat(10_000);
+        let e = build(&r, &a, Path::new(HOME), &[], 0).unwrap_err();
+        assert!(e.len() < 200, "{e}");
+        assert!(e.ends_with("yyy\"… (its models: opus, sonnet)"), "{e}");
         // A role without models takes none, and runs as before.
         let plain = role("plain", &["claude"]);
         assert_eq!(
@@ -885,6 +913,30 @@ mod tests {
         let b = built(&plain, &a);
         assert_eq!(b.args, s(&["go"]));
         assert_eq!(b.stamp.snapshot.model, "");
+    }
+
+    #[test]
+    fn a_snapshot_stored_before_models_reads_back_without_one() {
+        use prost::Message as _;
+        // A snapshot stored before ADR 0170 has no field 8; one with an
+        // empty model encodes to the same bytes (proto3 leaves out a
+        // default), which the check on the tag pins.
+        let r = role("coder", &["claude"]);
+        let old = built(&r, &ask("/w")).stamp.snapshot;
+        let bytes = old.encode_to_vec();
+        let mut buf = bytes.as_slice();
+        while !buf.is_empty() {
+            let (tag, wire) = prost::encoding::decode_key(&mut buf).unwrap();
+            assert_ne!(tag, 8, "field 8 written");
+            prost::encoding::skip_field(wire, tag, &mut buf, Default::default()).unwrap();
+        }
+        let back = RoleSnapshot::decode(bytes.as_slice()).unwrap();
+        assert_eq!(back.model, "");
+        assert_eq!(back, old);
+        assert!(RoleStamp::from_snapshot(back.clone()).is_some());
+        // Its role, unchanged: restarts as it was, with no model flag.
+        assert!(!changed_since(Some(&r), &back));
+        assert!(rebuild(&r, &back, 0).unwrap().args.is_empty());
     }
 
     #[test]
