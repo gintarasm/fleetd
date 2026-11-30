@@ -124,21 +124,43 @@ fn state_path(state_dir: &Path) -> PathBuf {
 }
 
 impl GuiState {
-    /// A missing or corrupt file gives the default (corruption is reported on stderr).
+    /// A missing or corrupt file gives the default; see
+    /// [`GuiState::load_reporting`] for what happens to a bad file.
     pub fn load(state_dir: &Path) -> GuiState {
+        Self::load_reporting(state_dir).0
+    }
+
+    /// Loads the saved state, with the error to show when the file could
+    /// not be used (ADR 0154). A missing file is no error. A corrupt or
+    /// unreadable one is moved aside to `gui-state.toml.bad-<unix>` first,
+    /// so the next save does not overwrite it, and the defaults are used.
+    pub fn load_reporting(state_dir: &Path) -> (GuiState, Option<String>) {
         let path = state_path(state_dir);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return GuiState::default(),
-            Err(e) => {
-                eprintln!("fleet-gui: cannot read {}: {e}", path.display());
-                return GuiState::default();
-            }
+        let problem = match std::fs::read_to_string(&path) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(state) => return (state, None),
+                Err(e) => format!("it is corrupt ({})", e.message().trim()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (GuiState::default(), None),
+            Err(e) => format!("it cannot be read ({e})"),
         };
-        toml::from_str(&text).unwrap_or_else(|e| {
-            eprintln!("fleet-gui: ignoring corrupt {}: {e}", path.display());
-            GuiState::default()
-        })
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let backup = state_dir.join(format!("gui-state.toml.bad-{unix}"));
+        let message = match std::fs::rename(&path, &backup) {
+            Ok(()) => format!(
+                "Saved tabs and recents were reset: {} {problem}; it was kept as {}",
+                path.display(),
+                backup.display()
+            ),
+            Err(e) => format!(
+                "Saved tabs and recents were reset: {} {problem}, and moving it aside failed ({e})",
+                path.display()
+            ),
+        };
+        eprintln!("fleet-gui: {message}");
+        (GuiState::default(), Some(message))
     }
 
     /// `target`'s saved tabs; else one tab with its layout saved before
@@ -369,6 +391,58 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("gui-state.toml"), "recent_targets = [[[").unwrap();
         assert_eq!(GuiState::load(dir.path()), GuiState::default());
+    }
+
+    /// Issue #241: a corrupt file is kept aside, not overwritten by the
+    /// next save, and the caller is told where.
+    #[test]
+    fn corrupt_state_is_kept_as_a_backup_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui-state.toml");
+        std::fs::write(&path, "recent_targets = [[[").unwrap();
+        let (state, error) = GuiState::load_reporting(dir.path());
+        assert_eq!(state, GuiState::default());
+        let error = error.expect("an error");
+        assert!(!path.exists(), "moved aside");
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with("gui-state.toml.bad-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(&backups[0])).unwrap(),
+            "recent_targets = [[["
+        );
+        assert!(error.contains(&backups[0]), "{error}");
+        // Saving now leaves the backup alone.
+        GuiState::default().save(dir.path()).unwrap();
+        assert!(dir.path().join(&backups[0]).exists());
+    }
+
+    #[test]
+    fn a_missing_or_good_state_reports_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            GuiState::load_reporting(dir.path()),
+            (GuiState::default(), None)
+        );
+        let s = GuiState {
+            sidebar_group_by: GroupBy::Folder,
+            ..GuiState::default()
+        };
+        s.save(dir.path()).unwrap();
+        assert_eq!(GuiState::load_reporting(dir.path()), (s, None));
+    }
+
+    /// An unreadable file (here: a directory in its place) is reported too.
+    #[test]
+    fn unreadable_state_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("gui-state.toml")).unwrap();
+        let (state, error) = GuiState::load_reporting(dir.path());
+        assert_eq!(state, GuiState::default());
+        assert!(error.is_some());
     }
 
     #[test]

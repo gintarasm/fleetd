@@ -44,7 +44,9 @@ pub enum PeekEvent {
 
 pub struct PeekView {
     app: Entity<AppState>,
-    agent: u64,
+    /// The agent the peek opened on; it follows a restart (issue #244),
+    /// so [`PeekView::agent`] asks the app.
+    opened: u64,
     pub(crate) pane: Entity<PaneView>,
 }
 
@@ -54,11 +56,21 @@ impl PeekView {
     /// Opens the peek's connection on `agent` (closing any other peek).
     pub fn new(app: Entity<AppState>, agent: u64, cx: &mut Context<Self>) -> Self {
         let pane = app.update(cx, |a, cx| a.open_peek(agent, cx));
-        PeekView { app, agent, pane }
+        PeekView {
+            app,
+            opened: agent,
+            pane,
+        }
     }
 
-    pub fn agent(&self) -> u64 {
-        self.agent
+    /// The agent the peek shows: the one it opened on, or its successor.
+    pub fn agent(&self, cx: &App) -> u64 {
+        self.app.read(cx).peek().map_or(self.opened, |(id, _)| id)
+    }
+
+    /// The agent the peek opened on.
+    pub fn opened(&self) -> u64 {
+        self.opened
     }
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -75,7 +87,7 @@ impl PeekView {
         let m = &ev.keystroke.modifiers;
         match peek_key(&ev.keystroke.key, m.platform, m.control, m.alt, m.shift) {
             PeekKey::Close => cx.emit(PeekEvent::Close),
-            PeekKey::OpenInPane => cx.emit(PeekEvent::OpenInPane(self.agent)),
+            PeekKey::OpenInPane => cx.emit(PeekEvent::OpenInPane(self.agent(cx))),
             PeekKey::Type => return,
         }
         cx.stop_propagation();
@@ -113,12 +125,13 @@ pub(super) fn chrome_of(app: &AppState, id: u64) -> PaneChrome {
 impl Render for PeekView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme(cx);
-        let chrome = chrome_of(self.app.read(cx), self.agent);
+        let id = self.agent(cx);
+        let chrome = chrome_of(self.app.read(cx), id);
         let title = chrome
             .name
             .clone()
             .or_else(|| chrome.program.clone())
-            .unwrap_or_else(|| format!("agent {}", self.agent));
+            .unwrap_or_else(|| format!("agent {id}"));
         let status = chrome.status;
         let fill = chrome.status_fill;
         // The agent's grid (an observer never resizes it) at a font that
@@ -168,7 +181,7 @@ impl Render for PeekView {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title),
             )
-            .child(format!("#{}", self.agent))
+            .child(format!("#{id}"))
             .child(div().flex_1())
             .child(hint("⌘⏎", "Open in Pane"))
             .child(hint("esc", "Close"));

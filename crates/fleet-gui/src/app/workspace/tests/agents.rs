@@ -1,5 +1,51 @@
 use super::*;
 
+fn starting(s: &mut Setup<'_>, pane: PaneId) -> bool {
+    s.app.read_with(s.cx, |a, cx| {
+        a.pane_view(pane).unwrap().read(cx).chrome.starting
+    })
+}
+
+/// Issue #240: an error that is not about a launch leaves a pane's spawn
+/// starting; a launch failure ends only its own pane's.
+#[gpui::test]
+fn an_unrelated_error_keeps_a_pending_spawn_starting(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    spawn_via_sheet(&mut s, "/one");
+    s.cx.simulate_keystrokes("cmd-d");
+    spawn_via_sheet(&mut s, "/two");
+    s.cx.run_until_parked();
+    assert!(starting(&mut s, PaneId(1)) && starting(&mut s, PaneId(2)));
+    // Remove Exited refused an agent meanwhile.
+    s.ui.try_send(UiEvent::Error(
+        "1 agent not removed (running or unknown)".into(),
+    ))
+    .unwrap();
+    s.cx.run_until_parked();
+    assert!(starting(&mut s, PaneId(1)) && starting(&mut s, PaneId(2)));
+    let shown = s.app.read_with(s.cx, |a, _| a.error().map(str::to_owned));
+    assert_eq!(
+        shown.as_deref(),
+        Some("1 agent not removed (running or unknown)")
+    );
+    // Pane 2's spawn fails: pane 1's still starts.
+    s.ui.try_send(UiEvent::LaunchFailed {
+        pane: PaneId(2),
+        text: "spawn failed: /two: no such directory".into(),
+    })
+    .unwrap();
+    s.cx.run_until_parked();
+    assert!(starting(&mut s, PaneId(1)));
+    assert!(!starting(&mut s, PaneId(2)));
+    let shown = s.app.read_with(s.cx, |a, _| a.error().map(str::to_owned));
+    assert_eq!(
+        shown.as_deref(),
+        Some("spawn failed: /two: no such directory")
+    );
+}
+
 #[gpui::test]
 fn spawn_is_adopted_though_another_spawn_failed(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -8,10 +54,11 @@ fn spawn_is_adopted_though_another_spawn_failed(cx: &mut TestAppContext) {
     spawn_via_sheet(&mut s, "/one");
     s.cx.simulate_keystrokes("cmd-d");
     spawn_via_sheet(&mut s, "/two");
-    // Pane 1's spawn fails; the error is not pane-specific.
-    s.ui.try_send(UiEvent::Error(
-        "spawn failed: /one: no such directory".into(),
-    ))
+    // Pane 1's spawn fails.
+    s.ui.try_send(UiEvent::LaunchFailed {
+        pane: PaneId(1),
+        text: "spawn failed: /one: no such directory".into(),
+    })
     .unwrap();
     s.cx.run_until_parked();
     // Pane 2's spawn lands afterwards.

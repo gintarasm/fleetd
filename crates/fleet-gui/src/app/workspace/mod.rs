@@ -207,7 +207,11 @@ impl Modal {
         match self {
             Modal::Rename(s, _) => info(s.read(cx).agent_id).is_none(),
             Modal::Labels(s, _) => info(s.read(cx).agent_id).is_none(),
-            Modal::Peek(p, _) => info(p.read(cx).agent()).is_none(),
+            // The app closes the peek when its agent is removed, or moves
+            // it to the successor, which may not be listed yet (#244).
+            Modal::Peek(p, _) => app
+                .peek()
+                .is_none_or(|(id, _)| id == p.read(cx).opened() && info(id).is_none()),
             Modal::Answer(s, _) => {
                 let s = s.read(cx);
                 info(s.agent_id)
