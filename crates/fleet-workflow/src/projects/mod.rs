@@ -13,8 +13,8 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fleet_proto::{ActionCallers, ActionData, ActionDone, ActionSpec, ParamKind, ParamSpec};
 
@@ -40,6 +40,18 @@ pub struct Projects {
     /// Set while a `new`, `edit` or `delete` runs: they read every project,
     /// check, then write, so two at once could both pass the overlap check.
     busy: AtomicBool,
+    /// The projects as last read, for the spawn hook (ADR 0144): a spawn
+    /// reads storage only after a change. Only this workflow writes its
+    /// storage, and every change drops it.
+    cache: Mutex<Cache>,
+}
+
+/// [`Projects::cache`]: the list, and a generation every change bumps, so
+/// a list read while a change ran is never kept.
+#[derive(Default)]
+struct Cache {
+    generation: u64,
+    projects: Option<Arc<Vec<Project>>>,
 }
 
 /// Holds [`Projects::busy`] until dropped.
@@ -57,7 +69,37 @@ impl Projects {
             home,
             canon,
             busy: AtomicBool::new(false),
+            cache: Mutex::new(Cache::default()),
         }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every project: the cached list, else read from `storage` (and kept
+    /// unless a change ran meanwhile).
+    async fn cached(&self, storage: &dyn Storage) -> HostResult<Arc<Vec<Project>>> {
+        let generation = {
+            let c = self.cache();
+            if let Some(p) = &c.projects {
+                return Ok(Arc::clone(p));
+            }
+            c.generation
+        };
+        let read = Arc::new(store::all_in(storage).await?);
+        let mut c = self.cache();
+        if c.generation == generation {
+            c.projects = Some(Arc::clone(&read));
+        }
+        Ok(read)
+    }
+
+    /// Drops the cached list (after a change, whatever its outcome).
+    fn changed(&self) {
+        let mut c = self.cache();
+        c.generation += 1;
+        c.projects = None;
     }
 
     /// The real filesystem: `~` from `HOME`, real paths by
@@ -193,8 +235,12 @@ fn done(message: String) -> ActionOutcome {
 
 async fn ls(host: &dyn Host) -> Result<ActionOutcome, ActionError> {
     let projects = store::all(host).await?;
-    let json = serde_json::to_string_pretty(&serde_json::json!({ "projects": projects }))
-        .map_err(|e| ActionError::failed(e.to_string()))?;
+    // `stamps_at_spawn`: this daemon stamps `project` itself (ADR 0144),
+    // so a client skips its own stamping after a spawn.
+    let json = serde_json::to_string_pretty(
+        &serde_json::json!({ "projects": projects, "stamps_at_spawn": true }),
+    )
+    .map_err(|e| ActionError::failed(e.to_string()))?;
     Ok(ActionOutcome::Data(ActionData { json }))
 }
 
@@ -366,19 +412,27 @@ pub fn project_for_dir<'a>(
     holding(dir, projects).or_else(|| holding(main_checkout, projects))
 }
 
-/// The spawn hook (ADR 0144): `project=<name>` for the project holding the
-/// spawn's cwd, else its main checkout, unless the spawn (or its role)
-/// gives a `project` label.
-async fn stamp(storage: &dyn Storage, spawn: &SpawnContext) -> HostResult<Labels> {
-    let mut out = Labels::new();
-    if spawn.labels.contains_key(PROJECT_LABEL) {
-        return Ok(out);
+impl Projects {
+    /// The spawn hook (ADR 0144): `project=<name>` for the project holding
+    /// the spawn's cwd, else its main checkout, unless the spawn (or its
+    /// role) gives a `project` label. The projects first: with none, the
+    /// cwd is never resolved; the main checkout only when the cwd is in no
+    /// project.
+    async fn stamp(&self, storage: &dyn Storage, spawn: &SpawnContext) -> HostResult<Labels> {
+        let mut out = Labels::new();
+        if spawn.labels.contains_key(PROJECT_LABEL) {
+            return Ok(out);
+        }
+        let all = self.cached(storage).await?;
+        if all.is_empty() {
+            return Ok(out);
+        }
+        let name = holding(spawn.cwd(), &all).or_else(|| holding(spawn.main_checkout(), &all));
+        if let Some(name) = name {
+            out.insert(PROJECT_LABEL.to_owned(), name.to_owned());
+        }
+        Ok(out)
     }
-    let all = store::all_in(storage).await?;
-    if let Some(name) = project_for_dir(&spawn.cwd, &spawn.main_checkout, &all) {
-        out.insert(PROJECT_LABEL.to_owned(), name.to_owned());
-    }
-    Ok(out)
 }
 
 impl Workflow for Projects {
@@ -400,13 +454,15 @@ impl Workflow for Projects {
         call: ActionCall,
     ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
         Box::pin(async move {
-            match call.action.as_str() {
-                "ls" => ls(host).await,
+            let changed = match call.action.as_str() {
+                "ls" => return ls(host).await,
                 "new" => self.new_project(host, &call).await,
                 "edit" => self.edit(host, &call).await,
                 "delete" => self.delete(host, &call).await,
-                other => Err(ActionError::invalid(format!("no action {ID}.{other}"))),
-            }
+                other => return Err(ActionError::invalid(format!("no action {ID}.{other}"))),
+            };
+            self.changed();
+            changed
         })
     }
 
@@ -415,6 +471,6 @@ impl Workflow for Projects {
         storage: &'a dyn Storage,
         spawn: &'a SpawnContext,
     ) -> BoxFuture<'a, HostResult<Labels>> {
-        Box::pin(stamp(storage, spawn))
+        Box::pin(self.stamp(storage, spawn))
     }
 }

@@ -1,24 +1,33 @@
 //! The workflows' spawn hook in the server (ADR 0144): before the user's
 //! spawn of a root agent starts, the workflows with `stamp:` capabilities
 //! may add labels (the projects workflow its `project`). fleetd calls it on
-//! every spawn path: `Spawn` (attached too), `SpawnRole`, a workflow's
-//! spawn (`git-worktree.new-agent`, a worktree role) and the user's restart
-//! of an agent. The node knows nothing of it.
+//! every spawn path: `Spawn` (attached too), `SpawnRole` and a workflow's
+//! spawn (`git-worktree.new-agent`, a worktree role). Never on a restart,
+//! which keeps the agent's labels as they are. The node knows nothing of
+//! it.
 //!
 //! It runs inside the spawn's own call on the blocking pool, so a spawn
-//! takes no extra hop: the registry (built on first use), the cwd's real
-//! path, its git facts (read from files, never by running `git`) and the
-//! hooks' storage reads, which the node answers at once.
+//! takes no extra hop: the registry (built on first use), the hooks'
+//! storage reads (which the node answers at once; the projects workflow
+//! caches its list), and only if a hook asks, the cwd's real path and its
+//! git facts (read from files, never by running `git`). It never fails a
+//! spawn: a hook that fails, panics or waits adds nothing, and labels the
+//! node would refuse are dropped.
 
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use fleet_node::node::Node;
+use fleet_node::node::{
+    MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, Node, RESERVED_LABEL_PREFIX,
+};
 use fleet_node::scope::{Caller, PARENT_LABEL};
 use fleet_proto::SpawnAgent;
-use fleet_workflow::{ActionError, BoxFuture, HostResult, Labels, SpawnContext, Storage};
+use fleet_workflow::{
+    ActionError, BoxFuture, HostResult, Labels, SpawnContext, SpawnPlace, Storage,
+};
 use tracing::warn;
 
 use super::Shared;
@@ -67,13 +76,62 @@ fn at_once<F: Future>(fut: F) -> Option<F::Output> {
     }
 }
 
+/// Where a spawn starts on this host, found only when a hook asks.
+struct HostPlace {
+    /// As requested; empty: the daemon's working directory, as the node
+    /// starts it.
+    cwd: String,
+}
+
+impl SpawnPlace for HostPlace {
+    fn cwd(&self) -> String {
+        let dir = if self.cwd.is_empty() {
+            std::env::current_dir().unwrap_or_default()
+        } else {
+            Path::new(&self.cwd).to_path_buf()
+        };
+        // Folders are stored as real paths: compare the cwd's.
+        let real = std::fs::canonicalize(&dir).unwrap_or(dir);
+        real.to_string_lossy().into_owned()
+    }
+
+    fn main_checkout(&self, cwd: &str) -> String {
+        fleet_node::git::read_git(Path::new(cwd))
+            .map(|g| g.main_checkout)
+            .unwrap_or_default()
+    }
+}
+
+/// `add` without what the node would refuse in a spawn with `labels`: a
+/// bad key, a value over its limit, or a key past [`MAX_LABELS`]. Keys go
+/// in name order, so which one is dropped does not depend on hashing.
+fn within_limits(labels: &Labels, add: Labels) -> Labels {
+    let mut add: Vec<_> = add.into_iter().collect();
+    add.sort();
+    let mut out = Labels::new();
+    for (k, v) in add {
+        let fits = !k.is_empty()
+            && k.len() <= MAX_LABEL_KEY_BYTES
+            && !k.starts_with(RESERVED_LABEL_PREFIX)
+            && v.len() <= MAX_LABEL_VALUE_BYTES
+            && !labels.contains_key(&k)
+            && labels.len() + out.len() < MAX_LABELS;
+        if fits {
+            out.insert(k, v);
+        } else {
+            warn!(key = %k, "a stamped label would not fit the spawn: dropped");
+        }
+    }
+    out
+}
+
 /// The labels the workflows' spawn hooks add to `caller`'s spawn of an
-/// agent with `labels` in `cwd` (empty: the daemon's working directory, as
-/// the node starts it). Only for the user's spawn of a root agent: an
-/// agent's child (any caller but the user, or `fleet.parent` among the
-/// labels, as on the restart of an agent's child) inherits its parent's
-/// labels instead. Never fails: a hook that does is logged and adds
-/// nothing. Blocking: call it on the blocking pool.
+/// agent with `labels` in `cwd` (empty: the daemon's working directory).
+/// Only for the user's spawn of a root agent: an agent's child (any
+/// caller but the user, or `fleet.parent` among the labels) inherits its
+/// parent's labels instead. Never fails: a hook that fails, panics or does
+/// not answer at once is logged and adds nothing, and labels the node
+/// would refuse are dropped. Blocking: call it on the blocking pool.
 pub(super) fn labels_for(
     shared: &Shared,
     node: &Node,
@@ -90,60 +148,39 @@ pub(super) fn labels_for(
     if !registry.stamps(labels) {
         return Labels::new();
     }
-    let dir = if cwd.is_empty() {
-        std::env::current_dir().unwrap_or_default()
-    } else {
-        Path::new(cwd).to_path_buf()
-    };
-    // Folders are stored as real paths: compare the cwd's.
-    let real = std::fs::canonicalize(&dir).unwrap_or(dir);
-    let main_checkout = fleet_node::git::read_git(&real)
-        .map(|g| g.main_checkout)
-        .unwrap_or_default();
-    let spawn = SpawnContext {
-        cwd: real.to_string_lossy().into_owned(),
-        main_checkout,
-        labels: labels.clone(),
-    };
-    let hooks = registry.spawn_labels(
-        &spawn,
-        |w| NodeReads {
-            node,
-            workflow: w.id.clone(),
-        },
-        |workflow, e| warn!(workflow, error = %e, "a spawn hook failed"),
+    let spawn = SpawnContext::new(
+        labels.clone(),
+        Box::new(HostPlace {
+            cwd: cwd.to_owned(),
+        }),
     );
-    at_once(hooks).unwrap_or_else(|| {
-        warn!("a spawn hook did not answer at once");
-        Labels::new()
-    })
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        at_once(registry.spawn_labels(
+            &spawn,
+            |w| NodeReads {
+                node,
+                workflow: w.id.clone(),
+            },
+            |workflow, e| warn!(workflow, error = %e, "a spawn hook failed"),
+        ))
+    }));
+    match ran {
+        Ok(Some(add)) => within_limits(labels, add),
+        Ok(None) => {
+            warn!("a spawn hook did not answer at once: nothing stamped");
+            Labels::new()
+        }
+        Err(_) => {
+            warn!("a spawn hook panicked: nothing stamped");
+            Labels::new()
+        }
+    }
 }
 
 /// [`labels_for`] added to `spawn`'s labels.
 pub(super) fn stamp(shared: &Shared, node: &Node, caller: Caller, spawn: &mut SpawnAgent) {
     let add = labels_for(shared, node, caller, &spawn.cwd, &spawn.labels);
     spawn.labels.extend(add);
-}
-
-/// [`labels_for`] the agent a restart started (`info`), set on it at once:
-/// a restart keeps the old agent's labels and the node starts it itself,
-/// so an unlabelled agent the user restarts gets its labels now (its
-/// role's current labels were applied first, and win). The reply carries
-/// them. A failure is logged; the agent keeps running.
-pub(super) fn stamp_restarted(
-    shared: &Shared,
-    node: &Node,
-    caller: Caller,
-    info: &mut fleet_proto::AgentInfo,
-) {
-    let add = labels_for(shared, node, caller, &info.cwd, &info.labels);
-    if add.is_empty() {
-        return;
-    }
-    match node.set_labels(info.id, add.clone(), &[]) {
-        Ok(()) => info.labels.extend(add),
-        Err(e) => warn!(agent = info.id, error = %e, "stamping a restarted agent failed"),
-    }
 }
 
 #[cfg(test)]

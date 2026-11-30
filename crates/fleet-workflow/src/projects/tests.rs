@@ -11,6 +11,7 @@ use crate::checked::CancelFlag;
 use crate::fake::FakeHost;
 use crate::host::{Caller, Labels};
 use crate::registry::Registry;
+use std::sync::atomic::Ordering;
 
 const HOME: &str = "/home/u";
 
@@ -572,14 +573,11 @@ async fn changes_run_one_at_a_time() {
 /// (main checkout `main`) with `labels`, through the registry.
 async fn stamp(host: &FakeHost, cwd: &str, main: &str, labels: &[(&str, &str)]) -> Labels {
     let registry = Registry::new(vec![flow()]).unwrap();
-    let ctx = crate::registry::SpawnContext {
-        cwd: cwd.into(),
-        main_checkout: main.into(),
-        labels: labels
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect(),
-    };
+    let labels = labels
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let ctx = crate::registry::SpawnContext::known(cwd, main, labels);
     registry
         .spawn_labels(&ctx, |_| &host.store, |id, e| panic!("{id}: {e}"))
         .await
@@ -638,4 +636,130 @@ async fn a_given_project_label_wins_and_no_projects_stamp_nothing() {
             .await
             .is_empty()
     );
+}
+
+/// Counts what a spawn hook asks for: storage reads and the place.
+#[derive(Default)]
+struct Counts {
+    reads: std::sync::atomic::AtomicUsize,
+    cwd: std::sync::atomic::AtomicUsize,
+    main: std::sync::atomic::AtomicUsize,
+}
+
+impl Counts {
+    fn take(&self) -> (usize, usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.reads.swap(0, SeqCst),
+            self.cwd.swap(0, SeqCst),
+            self.main.swap(0, SeqCst),
+        )
+    }
+}
+
+struct CountingStorage<'a>(&'a dyn Storage, &'a Counts);
+
+impl Storage for CountingStorage<'_> {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HostResult<Option<Vec<u8>>>> {
+        self.1.reads.fetch_add(1, Ordering::SeqCst);
+        self.0.get(key)
+    }
+    fn put<'a>(&'a self, key: &'a str, value: Vec<u8>) -> BoxFuture<'a, HostResult<()>> {
+        self.0.put(key, value)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HostResult<bool>> {
+        self.0.delete(key)
+    }
+    fn keys<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>> {
+        self.1.reads.fetch_add(1, Ordering::SeqCst);
+        self.0.keys(prefix)
+    }
+}
+
+struct CountingPlace {
+    cwd: &'static str,
+    main: &'static str,
+    counts: Arc<Counts>,
+}
+
+impl crate::registry::SpawnPlace for CountingPlace {
+    fn cwd(&self) -> String {
+        self.counts.cwd.fetch_add(1, Ordering::SeqCst);
+        self.cwd.to_owned()
+    }
+    fn main_checkout(&self, _cwd: &str) -> String {
+        self.counts.main.fetch_add(1, Ordering::SeqCst);
+        self.main.to_owned()
+    }
+}
+
+#[tokio::test]
+async fn a_spawn_reads_storage_only_after_a_change_and_the_place_only_when_needed() {
+    let host = user();
+    let flow = flow();
+    let registry = Registry::new(vec![Arc::clone(&flow)]).unwrap();
+    let counts = Arc::new(Counts::default());
+    let hook = |cwd: &'static str, main: &'static str| {
+        let ctx = crate::registry::SpawnContext::new(
+            Labels::new(),
+            Box::new(CountingPlace {
+                cwd,
+                main,
+                counts: Arc::clone(&counts),
+            }),
+        );
+        let counts = Arc::clone(&counts);
+        let registry = &registry;
+        let host = &host;
+        async move {
+            registry
+                .spawn_labels(
+                    &ctx,
+                    |_| CountingStorage(&host.store, &counts),
+                    |id, e| panic!("{id}: {e}"),
+                )
+                .await
+        }
+    };
+    // No projects: one read of the (empty) key list; the cwd never
+    // resolved. Then nothing at all.
+    assert!(hook("/dev/rent", "").await.is_empty());
+    assert_eq!(counts.take(), (1, 0, 0));
+    assert!(hook("/dev/rent", "").await.is_empty());
+    assert_eq!(counts.take(), (0, 0, 0));
+    // A change drops the cached list: read again once (keys, one record).
+    run_on(
+        Arc::clone(&flow),
+        &host,
+        "new",
+        vec![("name", s("rent")), ("folders", list(&["/dev/rent"]))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(hook("/dev/rent/x", "/m").await, project_label("rent"));
+    assert_eq!(counts.take(), (2, 1, 0), "the cwd placed it: no git read");
+    assert_eq!(hook("/wt/x", "/dev/rent").await, project_label("rent"));
+    assert_eq!(counts.take(), (0, 1, 1));
+    // A refused change drops it too.
+    assert!(
+        run_on(
+            Arc::clone(&flow),
+            &host,
+            "delete",
+            vec![("name", s("nope"))]
+        )
+        .await
+        .is_err()
+    );
+    assert!(hook("/else", "").await.is_empty());
+    assert_eq!(counts.take(), (2, 1, 1));
+}
+
+#[tokio::test]
+async fn ls_says_this_daemon_stamps_at_spawn() {
+    let Ok(ActionOutcome::Data(d)) = run(&user(), "ls", vec![]).await else {
+        panic!("ls answers Data");
+    };
+    let v: serde_json::Value = serde_json::from_str(&d.json).unwrap();
+    assert_eq!(v["stamps_at_spawn"], serde_json::Value::Bool(true));
 }

@@ -1,8 +1,8 @@
 //! The [`Workflow`] trait and the [`Registry`] that lists and runs their
 //! actions (ADR 0092).
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 use fleet_proto::action_result::Outcome;
 use fleet_proto::{ActionCallers, ActionSpec, ParamKind, RunAction};
@@ -28,18 +28,74 @@ pub struct ActionCall {
     pub cwd: String,
 }
 
-/// A spawn as a workflow's spawn hook sees it (ADR 0144): the user's spawn
-/// of a root agent, before it starts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SpawnContext {
-    /// The folder the agent starts in, as a real path on the node's host
-    /// (symlinks resolved, when it exists).
-    pub cwd: String,
+/// Where a spawn starts, found on the node's host only when a spawn hook
+/// asks (ADR 0144): a spawn no hook places never touches the filesystem.
+pub trait SpawnPlace: Send + Sync {
+    /// The folder the agent starts in, as a real path (symlinks resolved,
+    /// when it exists).
+    fn cwd(&self) -> String;
     /// The real path of the main checkout of `cwd`'s repository
     /// (`GitInfo.main_checkout`); empty when none.
-    pub main_checkout: String,
+    fn main_checkout(&self, cwd: &str) -> String;
+}
+
+/// Facts known up front (tests, a host that has them already).
+struct Known {
+    cwd: String,
+    main_checkout: String,
+}
+
+impl SpawnPlace for Known {
+    fn cwd(&self) -> String {
+        self.cwd.clone()
+    }
+    fn main_checkout(&self, _cwd: &str) -> String {
+        self.main_checkout.clone()
+    }
+}
+
+/// A spawn as a workflow's spawn hook sees it (ADR 0144): the user's spawn
+/// of a root agent, before it starts. Its place is found once, when first
+/// asked.
+pub struct SpawnContext {
     /// The labels it is spawned with: the request's, and its role's.
     pub labels: Labels,
+    place: Box<dyn SpawnPlace>,
+    cwd: OnceLock<String>,
+    main_checkout: OnceLock<String>,
+}
+
+impl SpawnContext {
+    pub fn new(labels: Labels, place: Box<dyn SpawnPlace>) -> Self {
+        SpawnContext {
+            labels,
+            place,
+            cwd: OnceLock::new(),
+            main_checkout: OnceLock::new(),
+        }
+    }
+
+    /// A spawn whose place is known.
+    pub fn known(cwd: &str, main_checkout: &str, labels: Labels) -> Self {
+        SpawnContext::new(
+            labels,
+            Box::new(Known {
+                cwd: cwd.to_owned(),
+                main_checkout: main_checkout.to_owned(),
+            }),
+        )
+    }
+
+    /// See [`SpawnPlace::cwd`].
+    pub fn cwd(&self) -> &str {
+        self.cwd.get_or_init(|| self.place.cwd())
+    }
+
+    /// See [`SpawnPlace::main_checkout`].
+    pub fn main_checkout(&self) -> &str {
+        self.main_checkout
+            .get_or_init(|| self.place.main_checkout(self.cwd()))
+    }
 }
 
 /// A workflow: native now, a WASM component behind the same trait in M5.
@@ -176,6 +232,33 @@ fn check_spec(spec: &ActionSpec) -> Result<(), String> {
     Ok(())
 }
 
+/// Each stamped key (ADR 0144) is one workflow's, once, and inside no
+/// workflow's owned label prefix.
+fn check_stamps(entries: &[Entry]) -> Result<(), String> {
+    let mut claimed: HashMap<&str, &str> = HashMap::new();
+    for e in entries {
+        for key in e.manifest.stamp_keys() {
+            if let Some(other) = claimed.insert(key, &e.info.id) {
+                return Err(format!(
+                    "workflows {other} and {} both stamp {key:?}",
+                    e.info.id
+                ));
+            }
+            if let Some(owner) = entries.iter().find(|o| {
+                o.manifest
+                    .owned_prefix()
+                    .is_some_and(|p| key.starts_with(p))
+            }) {
+                return Err(format!(
+                    "workflow {} stamps {key:?}, inside workflow {}'s label prefix",
+                    e.info.id, owner.info.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Registry {
     /// Checks every workflow (id, manifest, action names and schemas);
     /// `Err` names the first problem.
@@ -217,6 +300,7 @@ impl Registry {
                 info,
             });
         }
+        check_stamps(&entries)?;
         Ok(Registry { entries, actions })
     }
 
@@ -308,6 +392,7 @@ mod tests {
     use super::*;
     use crate::fake::{FakeHost, agent};
     use crate::host::{Caller, ExecRequest};
+    use crate::manifest::Capability;
     use fleet_proto::param_value::Value;
     use fleet_proto::{ActionCallers, ActionDone, ParamKind, ParamSpec, ParamValue};
     use std::collections::HashMap;
@@ -605,17 +690,22 @@ mod tests {
     /// A spawn hook for tests: answers `labels`, after trying `storage`.
     struct Stamper {
         id: &'static str,
-        caps: &'static [&'static str],
+        manifest: Manifest,
         labels: &'static [(&'static str, &'static str)],
         fail: bool,
-        called: Mutex<Vec<SpawnContext>>,
+        /// The cwd and labels of each call.
+        called: Mutex<Vec<(String, Labels)>>,
         storage: Mutex<Vec<String>>,
     }
 
     fn stamper(id: &'static str, caps: &'static [&'static str]) -> Stamper {
+        stamper_of(id, Manifest::parse(caps).unwrap())
+    }
+
+    fn stamper_of(id: &'static str, manifest: Manifest) -> Stamper {
         Stamper {
             id,
-            caps,
+            manifest,
             labels: &[("project", "p")],
             fail: false,
             called: Mutex::new(Vec::new()),
@@ -628,7 +718,7 @@ mod tests {
             self.id
         }
         fn manifest(&self) -> Result<Manifest, String> {
-            Manifest::parse(self.caps)
+            Ok(self.manifest.clone())
         }
         fn actions(&self) -> Vec<ActionSpec> {
             Vec::new()
@@ -646,7 +736,10 @@ mod tests {
             spawn: &'a SpawnContext,
         ) -> BoxFuture<'a, HostResult<Labels>> {
             Box::pin(async move {
-                self.called.lock().unwrap().push(spawn.clone());
+                self.called
+                    .lock()
+                    .unwrap()
+                    .push((spawn.cwd().to_owned(), spawn.labels.clone()));
                 let got = storage.get("k").await;
                 let put = storage.put("k", b"x".to_vec()).await;
                 self.storage.lock().unwrap().push(format!(
@@ -666,15 +759,14 @@ mod tests {
         }
     }
 
+    fn labels_of(kv: &[(&str, &str)]) -> Labels {
+        kv.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
     fn spawn_ctx(labels: &[(&str, &str)]) -> SpawnContext {
-        SpawnContext {
-            cwd: "/dev/p".into(),
-            main_checkout: "/dev/p".into(),
-            labels: labels
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
-        }
+        SpawnContext::known("/dev/p", "/dev/p", labels_of(labels))
     }
 
     async fn stamped(r: &Registry, ctx: &SpawnContext) -> (Labels, Vec<String>) {
@@ -690,34 +782,61 @@ mod tests {
     #[tokio::test]
     async fn a_spawn_hook_adds_only_its_stamp_keys() {
         let mut w = stamper("s", &["storage:own", "stamp:project"]);
-        w.labels = &[("project", "p"), ("other", "x"), ("fleet.parent", "1")];
+        w.labels = &[("project", "p"), ("kind", "shell"), ("fleet.parent", "1")];
         let w = Arc::new(w);
         let r = Registry::new(vec![w.clone()]).unwrap();
         let ctx = spawn_ctx(&[("name", "a")]);
         assert!(r.stamps(&ctx.labels));
         let (labels, errors) = stamped(&r, &ctx).await;
-        assert_eq!(labels, Labels::from([("project".into(), "p".into())]));
+        assert_eq!(labels, labels_of(&[("project", "p")]));
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(*w.called.lock().unwrap(), [ctx]);
+        assert_eq!(
+            *w.called.lock().unwrap(),
+            [("/dev/p".to_string(), labels_of(&[("name", "a")]))]
+        );
         assert_eq!(*w.storage.lock().unwrap(), ["get true put false"]);
     }
 
     #[tokio::test]
-    async fn a_workflow_without_stamp_cannot_add_the_key() {
+    async fn a_workflow_without_stamp_project_cannot_add_it() {
         // Declares storage and a label prefix, but no `stamp:project`.
-        let w = Arc::new(stamper("s", &["storage:own", "labels:project."]));
+        let w = Arc::new(stamper("s", &["storage:own", "labels:sneaky."]));
         let r = Registry::new(vec![w.clone(), Arc::new(echo())]).unwrap();
         let ctx = spawn_ctx(&[]);
         assert!(!r.stamps(&ctx.labels));
         let (labels, _) = stamped(&r, &ctx).await;
         assert!(labels.is_empty(), "{labels:?}");
         assert!(w.called.lock().unwrap().is_empty(), "not even called");
-        // A `stamp:` of another key does not cover `project` either.
-        let w = Arc::new(stamper("s", &["stamp:team"]));
-        let r = Registry::new(vec![w.clone()]).unwrap();
-        let (labels, _) = stamped(&r, &ctx).await;
-        assert!(labels.is_empty(), "{labels:?}");
-        assert_eq!(w.called.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn two_workflows_cannot_stamp_one_key() {
+        let a = Arc::new(stamper("a", &["stamp:project"]));
+        let b = Arc::new(stamper("b", &["stamp:project"]));
+        let e = Registry::new(vec![a, b]).err().unwrap();
+        assert!(e.contains("both stamp \"project\""), "{e}");
+        let twice = Manifest::unchecked(vec![
+            Capability::Stamp("project".into()),
+            Capability::Stamp("project".into()),
+        ]);
+        assert!(Registry::new(vec![Arc::new(stamper_of("a", twice))]).is_err());
+    }
+
+    #[test]
+    fn a_stamp_key_cannot_be_inside_a_label_prefix() {
+        // Only `project` parses; built by hand as a later allow-listed key
+        // might be.
+        let inside = Manifest::unchecked(vec![Capability::Stamp("git.repo".into())]);
+        let own = Manifest::unchecked(vec![
+            Capability::Labels("git.".into()),
+            Capability::Stamp("git.repo".into()),
+        ]);
+        let git = Arc::new(stamper("git", &["labels:git."]));
+        let e = Registry::new(vec![git, Arc::new(stamper_of("s", inside))])
+            .err()
+            .unwrap();
+        assert!(e.contains("inside workflow git's label prefix"), "{e}");
+        assert!(Registry::new(vec![Arc::new(stamper_of("s", own))]).is_err());
     }
 
     #[tokio::test]
@@ -729,16 +848,6 @@ mod tests {
         let (labels, _) = stamped(&r, &ctx).await;
         assert!(labels.is_empty());
         assert!(w.called.lock().unwrap().is_empty());
-        // The first workflow's key stands; a later one does not replace it.
-        let mut second = stamper("t", &["stamp:project"]);
-        second.labels = &[("project", "q")];
-        let r = Registry::new(vec![
-            Arc::new(stamper("s", &["stamp:project"])),
-            Arc::new(second),
-        ])
-        .unwrap();
-        let (labels, _) = stamped(&r, &spawn_ctx(&[])).await;
-        assert_eq!(labels.get("project").map(String::as_str), Some("p"));
     }
 
     #[tokio::test]

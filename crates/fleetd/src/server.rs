@@ -1116,19 +1116,16 @@ impl Connection {
         let old_id = r.agent_id;
         let conn = self.id;
         let caller = self.caller;
-        let shared = Arc::clone(&self.shared);
+        // No spawn hook (ADR 0144): a restart keeps the agent's labels as
+        // they are, so one the user took out of a project stays out.
         let (info, attached) = if r.attach {
             let attached = Arc::clone(&self.attached);
             let restarted = blocking(&self.node, move |n| {
                 let mut started = None;
-                let mut res =
-                    n.restart_attached_by(caller, old_id, r.cols, r.rows, conn, |agent_id| {
-                        started = Some(agent_id);
-                        lock(&attached).insert(agent_id);
-                    });
-                if let Ok((out, _, _)) = &mut res {
-                    stamp::stamp_restarted(&shared, n, caller, &mut out.info);
-                }
+                let res = n.restart_attached_by(caller, old_id, r.cols, r.rows, conn, |agent_id| {
+                    started = Some(agent_id);
+                    lock(&attached).insert(agent_id);
+                });
                 Ok((res, started))
             })
             .await;
@@ -1144,9 +1141,7 @@ impl Connection {
             }
         } else {
             match blocking(&self.node, move |n| {
-                let mut out = n.restart_by(caller, old_id, r.cols, r.rows, Some(conn))?;
-                stamp::stamp_restarted(&shared, n, caller, &mut out.info);
-                Ok(out)
+                n.restart_by(caller, old_id, r.cols, r.rows, Some(conn))
             })
             .await
             {

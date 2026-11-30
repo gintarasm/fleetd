@@ -21,23 +21,14 @@ pub enum Capability {
     Stamp(String),
 }
 
-/// Most bytes in a stamped label key (the node's label key limit).
-pub const MAX_STAMP_KEY: usize = 64;
+/// The only label keys a spawn hook may stamp (ADR 0144): an allow-list,
+/// extended only by an ADR. A key like `kind` (`kind=shell` makes an agent
+/// a root shell, ADR 0071) must never be stampable.
+pub const STAMP_KEYS: &[&str] = &["project"];
 
-/// Whether `key` may be stamped: a plain label key (letters, digits, `-`,
-/// `_`, `.`), not a prefix (no trailing `.`), never the core's `fleet.`
-/// keys or `name`.
+/// Whether `key` may be stamped: one of [`STAMP_KEYS`].
 pub fn valid_stamp_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= MAX_STAMP_KEY
-        && !key.starts_with('.')
-        && !key.ends_with('.')
-        && !key.contains("..")
-        && !key.starts_with("fleet.")
-        && key != "name"
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    STAMP_KEYS.contains(&key)
 }
 
 /// Whether `prefix` may be an owned label prefix: the node's rule
@@ -171,6 +162,13 @@ impl Manifest {
         self.owned_prefix().is_some_and(|p| key.starts_with(p))
     }
 
+    /// A manifest of `capabilities` as given, unchecked: for tests of the
+    /// registry's own checks.
+    #[cfg(test)]
+    pub(crate) fn unchecked(capabilities: Vec<Capability>) -> Manifest {
+        Manifest { capabilities }
+    }
+
     /// The label keys its spawn hook may add (its `stamp:` capabilities).
     pub fn stamp_keys(&self) -> impl Iterator<Item = &str> {
         self.capabilities.iter().filter_map(|c| match c {
@@ -280,28 +278,30 @@ mod tests {
     }
 
     #[test]
-    fn stamp_names_exactly_one_key() {
+    fn only_allow_listed_keys_are_stampable() {
         assert_eq!(
             Capability::parse("stamp:project"),
             Ok(Capability::Stamp("project".into()))
         );
         for bad in [
             "stamp:",
+            "stamp:kind",
+            "stamp:team",
             "stamp:fleet.parent",
+            "stamp:fleet.role",
             "stamp:name",
-            "stamp:git.",
-            "stamp:a b",
-            "stamp:.x",
-            "stamp:a..b",
+            "stamp:projects",
+            "stamp:project.",
+            "stamp:Project",
+            "stamp:git.repo",
         ] {
             assert!(Capability::parse(bad).is_err(), "{bad:?}");
         }
-        assert!(Capability::parse(&format!("stamp:{}", "k".repeat(65))).is_err());
-        let m = manifest(&["storage:own", "stamp:project", "stamp:team"]);
-        assert!(m.allows_stamp("project") && m.allows_stamp("team"));
+        let m = manifest(&["storage:own", "stamp:project"]);
+        assert!(m.allows_stamp("project"));
         assert!(!m.allows_stamp("projects"), "a key, not a prefix");
-        assert!(!m.allows_stamp("proj"));
-        assert_eq!(m.stamp_keys().collect::<Vec<_>>(), ["project", "team"]);
+        assert!(!m.allows_stamp("kind"));
+        assert_eq!(m.stamp_keys().collect::<Vec<_>>(), ["project"]);
         assert!(!manifest(&["labels:project."]).allows_stamp("project"));
         assert!(!manifest(&[]).allows_stamp("project"));
     }
