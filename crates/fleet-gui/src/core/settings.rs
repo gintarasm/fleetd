@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::config::{DEFAULT_FONT_FAMILY, GuiConfig, save_gui_values};
 use super::cursor_blink::BlinkChoice;
-use super::glass::GlassChoice;
+use super::glass::{Backdrop, GlassChoice};
 use super::theme::Appearance;
 
 /// The window backdrop's default blur radius in points, a little over
@@ -264,6 +264,144 @@ pub enum Change {
     /// colour (ADR 0064).
     AgentEmoji(bool),
     AgentClipboard(bool),
+}
+
+impl Change {
+    /// The `[gui]` key it writes.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Change::Theme(_) => "theme",
+            Change::Blur(_) => "blur",
+            Change::WindowOpacity(_) => "window_opacity",
+            Change::FontFamily(_) => "font_family",
+            Change::FontSize(_) => "font_size",
+            Change::ReduceMotion(_) => "reduce_motion",
+            Change::CursorBlink(_) => "cursor_blink",
+            Change::ConfirmKill(_) => "confirm_kill",
+            Change::Notifications(_) => "notifications",
+            Change::OptionAsMeta(_) => "option_as_meta",
+            Change::DefaultCommand(_) => "default_command",
+            Change::DefaultDir(_) => "default_dir",
+            Change::FocusMode(_) => "focus_mode",
+            Change::Celebrate(_) => "celebrate",
+            Change::Glass(_) => "glass",
+            Change::Editor(_) => "editor",
+            Change::AgentEmoji(_) => "agent_emoji",
+            Change::AgentClipboard(_) => "agent_clipboard",
+        }
+    }
+}
+
+/// The `[gui]` keys a Settings row writes, each with a Reset to default
+/// (#259). `connection` (the Connect sheet's) and `presets` are not here.
+pub const RESETTABLE: [&str; 18] = [
+    "theme",
+    "blur",
+    "window_opacity",
+    "font_family",
+    "font_size",
+    "reduce_motion",
+    "cursor_blink",
+    "confirm_kill",
+    "notifications",
+    "option_as_meta",
+    "default_command",
+    "default_dir",
+    "focus_mode",
+    "celebrate",
+    "glass",
+    "editor",
+    "agent_emoji",
+    "agent_clipboard",
+];
+
+/// The change that sets `key` back to its default (`GuiConfig::default()`);
+/// none for a key no Settings row writes.
+pub fn default_change(key: &str) -> Option<Change> {
+    let d = GuiConfig::default();
+    Some(match key {
+        "theme" => Change::Theme(d.theme),
+        "blur" => Change::Blur(d.blur),
+        "window_opacity" => Change::WindowOpacity(d.window_opacity),
+        "font_family" => Change::FontFamily(d.font_family),
+        "font_size" => Change::FontSize(d.font_size),
+        "reduce_motion" => Change::ReduceMotion(d.reduce_motion),
+        "cursor_blink" => Change::CursorBlink(d.cursor_blink),
+        "confirm_kill" => Change::ConfirmKill(d.confirm_kill),
+        "notifications" => Change::Notifications(d.notifications),
+        "option_as_meta" => Change::OptionAsMeta(d.option_as_meta),
+        "default_command" => Change::DefaultCommand(d.default_command),
+        "default_dir" => Change::DefaultDir(d.default_dir),
+        "focus_mode" => Change::FocusMode(d.focus_mode),
+        "celebrate" => Change::Celebrate(d.celebrate),
+        "glass" => Change::Glass(d.glass),
+        "editor" => Change::Editor(d.editor),
+        "agent_emoji" => Change::AgentEmoji(d.agent_emoji),
+        "agent_clipboard" => Change::AgentClipboard(d.agent_clipboard),
+        _ => return None,
+    })
+}
+
+/// `c`'s `key` is not its default: its row offers Reset to default.
+pub fn differs_from_default(c: &GuiConfig, key: &str) -> bool {
+    default_change(key).is_some_and(|change| change.apply(&mut c.clone()).is_some())
+}
+
+/// The system state the Settings window explains its disabled controls
+/// by (#259): System Settings' Reduce Transparency and Reduce Motion, and
+/// whether this macOS has liquid glass. Read from AppKit; set in tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemFlags {
+    pub reduce_transparency: bool,
+    pub glass_available: bool,
+    pub reduce_motion: bool,
+}
+
+/// Why a control is off under Reduce Transparency.
+pub const REDUCE_TRANSPARENCY_NOTE: &str = "Off while Reduce Transparency is on in System Settings";
+/// Why Liquid glass is off before macOS 26.
+pub const NO_GLASS_NOTE: &str = "Needs macOS 26; the blur is used instead";
+/// Why Blur is off with glass behind the whole window.
+pub const GLASS_BLUR_NOTE: &str = "Off with Liquid glass on the window: the glass blurs itself";
+/// Window opacity's hint with glass behind the whole window (#270).
+pub const GLASS_OPACITY_HINT: &str = "Sets how solid the terminal panes are under the glass";
+
+/// Why Liquid glass cannot be changed, if it cannot.
+pub fn glass_off_reason(sys: SystemFlags) -> Option<&'static str> {
+    if sys.reduce_transparency {
+        Some(REDUCE_TRANSPARENCY_NOTE)
+    } else if !sys.glass_available {
+        Some(NO_GLASS_NOTE)
+    } else {
+        None
+    }
+}
+
+/// Why Blur does nothing, if it does nothing: the window is opaque, or
+/// glass covers it all (only gpui's blurred backdrop takes the radius).
+pub fn blur_off_reason(c: &GuiConfig, sys: SystemFlags) -> Option<&'static str> {
+    match Backdrop::resolve(c.glass, sys.glass_available, sys.reduce_transparency) {
+        Backdrop::Opaque => Some(REDUCE_TRANSPARENCY_NOTE),
+        b if !b.blurred() => Some(GLASS_BLUR_NOTE),
+        _ => None,
+    }
+}
+
+/// Why Window opacity does nothing, if it does nothing: only an opaque
+/// window. Under glass it sets the panes' cards' alpha (ADR 0161).
+pub fn opacity_off_reason(c: &GuiConfig, sys: SystemFlags) -> Option<&'static str> {
+    match Backdrop::resolve(c.glass, sys.glass_available, sys.reduce_transparency) {
+        Backdrop::Opaque => Some(REDUCE_TRANSPARENCY_NOTE),
+        _ => None,
+    }
+}
+
+/// Window opacity's hint: what it changes with the current backdrop.
+pub fn opacity_hint(c: &GuiConfig, sys: SystemFlags) -> Option<&'static str> {
+    match Backdrop::resolve(c.glass, sys.glass_available, sys.reduce_transparency) {
+        Backdrop::GlassWindow => Some(GLASS_OPACITY_HINT),
+        _ => None,
+    }
 }
 
 /// Rounds to two decimals, so repeated steps do not drift.

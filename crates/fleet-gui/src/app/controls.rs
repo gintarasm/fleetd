@@ -313,7 +313,7 @@ pub fn error_text(message: impl IntoElement, theme: &Theme) -> Div {
 /// press on it never reaches what is behind it (the bar's window drag).
 /// Its `tip` is required: an icon alone does not say what it does (#249).
 pub fn icon_button(
-    id: &'static str,
+    id: impl Into<ElementId>,
     icon: Icon,
     theme: &Theme,
     enabled: bool,
@@ -563,6 +563,8 @@ pub struct SettingRow {
     id: SharedString,
     label: SharedString,
     control: AnyElement,
+    /// Reset to default (#259), after the control on its line.
+    reset: Option<AnyElement>,
     hint: Option<SharedString>,
     notes: Vec<AnyElement>,
     theme: Theme,
@@ -579,6 +581,7 @@ pub fn setting_row(
         id: id.into(),
         label: label.into(),
         control: control.into_any_element(),
+        reset: None,
         hint: None,
         notes: Vec::new(),
         theme: *theme,
@@ -602,6 +605,13 @@ impl SettingRow {
     /// applied.
     pub fn note(mut self, note: impl IntoElement) -> Self {
         self.notes.push(note.into_any_element());
+        self
+    }
+
+    /// A Reset to default button after the control, when there is one
+    /// (only while the value is not the default, #259).
+    pub fn maybe_reset(mut self, reset: Option<impl IntoElement>) -> Self {
+        self.reset = reset.map(IntoElement::into_any_element);
         self
     }
 
@@ -646,10 +656,14 @@ impl RenderOnce for SettingRow {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .child(self.control),
+                            .gap(px(space::SM))
+                            .child(self.control)
+                            .children(self.reset),
                     )
                     .children(self.hint.map(|h| {
+                        let id = self.id.clone();
                         div()
+                            .debug_selector(move || format!("settings-hint-{id}"))
                             .type_style(text::SUBHEADLINE)
                             .text_color(self.theme.tertiary)
                             .child(h)

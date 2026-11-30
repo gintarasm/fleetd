@@ -3,42 +3,50 @@
 //! (read-only, ADR 0135), Projects and Keys) beside a scrolling pane of
 //! grouped rows. Every control writes its `[gui]` key of `config.toml` at
 //! once and takes effect live ([`AppState::change_settings`]); text fields
-//! apply on Return or when they lose focus. Every `[gui]` key has a control
-//! but `presets`, which Roles supersede (#258). Under the sidebar, Open
+//! apply on Return or when they lose focus, with a brief Saved mark, and
+//! Escape puts back the saved text. Every `[gui]` key has a control but
+//! `presets`, which Roles supersede (#258); each row off its default has
+//! a Reset to default (↺), and a change that fails says why on its row; a
+//! control that is off says why in words (#259). Under the sidebar, Open
 //! config.toml. What each control changes is `core::settings`; this only
 //! draws it.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, DisplayId, Div, ElementId, Entity, FocusHandle,
     Focusable, Global, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window,
+    StatefulInteractiveElement, Styled, Subscription, Task, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, div, point, px, size,
 };
 
 use super::app_state::AppState;
 use super::connect::{switch_fleetd, target_label};
 use super::controls::{
-    ButtonKind, SettingRow, SliderTrack, button, error_text, focus_ring, move_focus,
-    return_is_not_a_click, setting_group, setting_row, slider, tab_stop,
+    ButtonKind, SettingRow, SliderTrack, Tip, appear, button, error_text, focus_ring, icon_button,
+    move_focus, reduces_motion, return_is_not_a_click, setting_group, setting_row, slider,
+    tab_stop,
 };
 use super::keymap::{self, ClosePane};
 use super::native;
 use super::status_item::set_accessory;
 use super::text_field::TextField;
 use super::theme::{Theme, Typography, current as theme};
+use crate::core::config::GuiConfig;
 use crate::core::cursor_blink::BlinkChoice;
 use crate::core::glass::GlassChoice;
+use crate::core::icons::Icon;
 use crate::core::keyboard_nav::{Axis, arrow_step, step_choice};
 use crate::core::links::editor_command;
 use crate::core::roles::{Group, PRESETS_NOTE, Role, source_name};
 use crate::core::settings::{
     BLUR_MAX, BLUR_MIN, BLUR_STEP, Change, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, KeyGroup,
     MotionChoice, OPACITY_MAX, OPACITY_MIN, OPACITY_STEP, OptionAsMeta, SHORTCUTS, Section,
-    ShortcutRow, ThemeChoice, parse_command_line, slider_fraction, slider_value,
+    ShortcutRow, SystemFlags, ThemeChoice, blur_off_reason, differs_from_default, glass_off_reason,
+    opacity_hint, opacity_off_reason, parse_command_line, slider_fraction, slider_value,
 };
 use crate::core::state::SavedFrame;
 use crate::core::style::{chrome, radius, space, text};
@@ -53,6 +61,13 @@ const SIDEBAR_WIDTH: f32 = 160.0;
 const FIELD_MAX_WIDTH: f32 = 320.0;
 /// How far ↑ and ↓ scroll the Keys list: about a row.
 const KEYS_LINE: f32 = 32.0;
+/// How long a field's Saved mark shows after it applies (#259).
+const SAVED_FOR: Duration = Duration::from_millis(1600);
+
+/// How long a field's Saved mark shows (for tests).
+pub fn settings_saved_for() -> Duration {
+    SAVED_FOR
+}
 
 /// The open Settings window, if any.
 struct SettingsGlobal(WindowHandle<SettingsWindow>);
@@ -154,6 +169,28 @@ pub enum TextSetting {
     Editor,
 }
 
+impl TextSetting {
+    /// The `[gui]` key the field writes.
+    pub fn key(self) -> &'static str {
+        match self {
+            TextSetting::FontFamily => "font_family",
+            TextSetting::DefaultCommand => "default_command",
+            TextSetting::DefaultDir => "default_dir",
+            TextSetting::Editor => "editor",
+        }
+    }
+
+    /// The field's text for the value `c` holds.
+    fn saved_text(self, c: &GuiConfig) -> String {
+        match self {
+            TextSetting::FontFamily => c.font_family.clone(),
+            TextSetting::DefaultDir => c.default_dir.clone(),
+            TextSetting::DefaultCommand => shell_words::join(&c.default_command),
+            TextSetting::Editor => c.editor.clone(),
+        }
+    }
+}
+
 const TEXT_SETTINGS: [TextSetting; 4] = [
     TextSetting::FontFamily,
     TextSetting::DefaultCommand,
@@ -190,8 +227,17 @@ pub struct SettingsWindow {
     /// The folders Settings › Roles offers: the focused pane's agent's,
     /// then the recent ones.
     pub(crate) roles_dirs: Vec<String>,
-    /// Why the last switch, choice or step was not applied.
+    /// Why something not on a row (Open config.toml) failed.
     pub(crate) error: Option<String>,
+    /// Why the last switch, choice, step or reset was not applied, by its
+    /// `[gui]` key: shown on that row (#259).
+    row_error: Option<(&'static str, String)>,
+    /// The field that applied just now, with the timer that ends its
+    /// Saved mark.
+    saved: Option<(TextSetting, Task<()>)>,
+    /// The system flags the disabled controls are explained by; read from
+    /// AppKit unless a test set them.
+    system: Option<SystemFlags>,
     /// Why each text field's text was not applied, by [`TextSetting`];
     /// shown under it until that field applies (ADR 0152).
     field_errors: [Option<String>; TEXT_SETTINGS.len()],
@@ -274,6 +320,9 @@ impl SettingsWindow {
             roles_dir,
             roles_dirs,
             error: None,
+            row_error: None,
+            saved: None,
+            system: None,
             field_errors: Default::default(),
             projects: Default::default(),
             scroll: ScrollHandle::new(),
@@ -309,9 +358,93 @@ impl SettingsWindow {
         self.section
     }
 
-    /// Why the last switch, choice or step was not applied, if it was not.
+    /// Why something not on a row (Open config.toml) failed, if it did.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Why the last change of `key`'s row was not applied, if it was not.
+    pub fn row_error(&self, key: &str) -> Option<&str> {
+        self.row_error
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, e)| e.as_str())
+    }
+
+    /// `key`'s row shows Reset to default: it is off its default.
+    pub fn shows_reset(&self, key: &str, cx: &App) -> bool {
+        differs_from_default(self.app.read(cx).config(), key)
+    }
+
+    /// The field whose Saved mark shows, if one does.
+    pub fn saved_mark(&self) -> Option<TextSetting> {
+        self.saved.as_ref().map(|(w, _)| *w)
+    }
+
+    /// Explains the disabled controls by these flags, not AppKit's (for
+    /// tests).
+    pub fn set_system_flags(&mut self, flags: SystemFlags, cx: &mut Context<Self>) {
+        self.system = Some(flags);
+        cx.notify();
+    }
+
+    /// Why Appearance's `glass`, `blur` or `opacity` control is off, in
+    /// the words its row shows; none while it is on.
+    pub fn off_reason(&self, control: &str, cx: &App) -> Option<&'static str> {
+        let c = self.app.read(cx).config();
+        let sys = self.system();
+        match control {
+            "glass" => glass_off_reason(sys),
+            "blur" => blur_off_reason(c, sys),
+            "opacity" => opacity_off_reason(c, sys),
+            _ => None,
+        }
+    }
+
+    /// Window opacity's hint: why it is off, or what it sets under glass.
+    pub fn opacity_hint(&self, cx: &App) -> Option<&'static str> {
+        let c = self.app.read(cx).config();
+        self.off_reason("opacity", cx)
+            .or(opacity_hint(c, self.system()))
+    }
+
+    fn system(&self) -> SystemFlags {
+        self.system.unwrap_or_else(|| SystemFlags {
+            reduce_transparency: native::reduce_transparency(),
+            glass_available: native::glass_available(),
+            reduce_motion: native::reduce_motion(),
+        })
+    }
+
+    /// `row` with what every `[gui]` row has (#259): Reset to default
+    /// while `key` is off its default, and why its last change failed.
+    fn keyed(
+        &self,
+        row: SettingRow,
+        key: &'static str,
+        c: &GuiConfig,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> SettingRow {
+        let reset = differs_from_default(c, key).then(|| {
+            tab_stop(
+                icon_button(
+                    SharedString::from(format!("reset-{key}")),
+                    Icon::Restart,
+                    theme,
+                    true,
+                    Tip::new("Reset to default"),
+                ),
+                theme,
+            )
+            .debug_selector(move || format!("reset-{key}"))
+            .on_click(cx.listener(move |this, _, _, cx| this.reset(key, cx)))
+        });
+        let note = self.row_error(key).map(|e| {
+            error_text(SharedString::from(e.to_owned()), theme)
+                .debug_selector(move || format!("settings-row-error-{key}"))
+        });
+        row.maybe_reset(reset).maybe_note(note)
     }
 
     /// Why `which`'s text was not applied, if it was not.
@@ -327,12 +460,51 @@ impl SettingsWindow {
         })
     }
 
-    /// `which`'s field, as wide as its row allows up to a limit.
-    fn text_field(&self, which: TextSetting) -> Div {
+    /// `which`'s field, as wide as its row allows up to a limit, and its
+    /// Saved mark.
+    fn text_field(&self, which: TextSetting, theme: &Theme, cx: &App) -> Div {
         div()
             .w_full()
-            .max_w(px(FIELD_MAX_WIDTH))
-            .child(self.field(which).clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(space::SM))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(FIELD_MAX_WIDTH))
+                    .debug_selector(move || format!("field-{which:?}"))
+                    .on_mouse_down(MouseButton::Left, keep_focus)
+                    .child(self.field(which).clone()),
+            )
+            .children(self.saved_mark_el(which, theme, cx))
+    }
+
+    /// ✓ Saved beside a field that applied just now; it fades in unless
+    /// motion is reduced.
+    fn saved_mark_el(&self, which: TextSetting, theme: &Theme, cx: &App) -> Option<AnyElement> {
+        if self.saved_mark() != Some(which) {
+            return None;
+        }
+        let mark = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(space::XXS))
+            .type_style(text::CALLOUT)
+            .text_color(theme.secondary)
+            .debug_selector(move || format!("saved-{which:?}"))
+            .child(super::icons::icon(Icon::Check).text_color(theme.secondary))
+            .child("Saved");
+        Some(appear(
+            mark,
+            SharedString::from(format!("saved-{which:?}")),
+            0.0,
+            150,
+            reduces_motion(cx),
+        ))
     }
 
     fn field(&self, which: TextSetting) -> &Entity<TextField> {
@@ -402,13 +574,54 @@ impl SettingsWindow {
         self.show_section(Section::Roles, cx);
     }
 
-    /// Applies one change; a failure (the file cannot be written) is shown.
+    /// Applies one change; a failure (the file cannot be written) is shown
+    /// on its row.
     pub fn change(&mut self, change: Change, cx: &mut Context<Self>) {
+        let key = change.key();
         let result = self
             .app
             .update(cx, |a, cx| a.change_settings(vec![change], cx));
-        self.error = result.err();
+        self.row_error = result.err().map(|e| (key, e));
+        self.error = None;
         cx.notify();
+    }
+
+    /// Reset to default (#259): `key` goes back to its default, live, and
+    /// leaves `[gui]`; a field shows the default text. A failure is shown
+    /// on its row.
+    pub fn reset(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let result = self.app.update(cx, |a, cx| a.reset_settings(&[key], cx));
+        self.error = None;
+        if let Err(e) = result {
+            self.row_error = Some((key, e));
+            cx.notify();
+            return;
+        }
+        self.row_error = None;
+        if let Some(which) = TEXT_SETTINGS.into_iter().find(|w| w.key() == key) {
+            self.field_errors[which as usize] = None;
+            let text = which.saved_text(self.app.read(cx).config());
+            self.field(which).update(cx, |f, cx| f.set_text(text, cx));
+            if self.saved_mark() == Some(which) {
+                self.saved = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Escape in a field whose text is not the saved value puts the saved
+    /// value back, writing nothing (#259). False when it already was.
+    pub fn revert_field(&mut self, which: TextSetting, cx: &mut Context<Self>) -> bool {
+        let saved = which.saved_text(self.app.read(cx).config());
+        let dirty = self.field_text(which, cx) != saved;
+        if dirty {
+            self.field(which).update(cx, |f, cx| f.set_text(saved, cx));
+        }
+        let had_error = self.field_errors[which as usize].take().is_some();
+        if dirty || had_error {
+            cx.notify();
+        }
+        dirty || had_error
     }
 
     /// Applies a text field's text. One that cannot be applied (a command
@@ -429,6 +642,7 @@ impl SettingsWindow {
                     .map_err(|e| format!("cannot parse the command: {e}"))
             }
         };
+        let before = self.app.read(cx).config().clone();
         let result = change.and_then(|change| {
             self.app
                 .update(cx, |a, cx| a.change_settings(vec![change], cx))
@@ -441,16 +655,29 @@ impl SettingsWindow {
         }
         // Show what was kept (trimmed, or the default family).
         let c = self.app.read(cx).config();
-        let text = match which {
-            TextSetting::FontFamily => c.font_family.clone(),
-            TextSetting::DefaultDir => c.default_dir.clone(),
-            TextSetting::DefaultCommand => shell_words::join(&c.default_command),
-            TextSetting::Editor => c.editor.clone(),
-        };
+        let changed = *c != before;
+        let text = which.saved_text(c);
+        if changed {
+            self.show_saved(which, cx);
+        }
         let field = self.field(which).clone();
         if field.read(cx).text() != text {
             field.update(cx, |f, cx| f.set_text(text, cx));
         }
+    }
+
+    /// ✓ Saved beside `which` for [`SAVED_FOR`]; only when its value was
+    /// written, not on every commit (a click elsewhere that changed
+    /// nothing).
+    fn show_saved(&mut self, which: TextSetting, cx: &mut Context<Self>) {
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.saved = None;
+                cx.notify();
+            });
+        });
+        self.saved = Some((which, timer));
     }
 
     /// Opens `config.toml` with something else than `open` (for tests).
@@ -539,6 +766,18 @@ impl SettingsWindow {
                 cx.stop_propagation();
                 return;
             }
+        }
+        // Escape in a field with unsaved text puts the saved text back.
+        if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+            let focused = TEXT_SETTINGS
+                .into_iter()
+                .find(|w| self.field(*w).read(cx).focus_handle().is_focused(window));
+            if let Some(which) = focused
+                && self.revert_field(which, cx)
+            {
+                cx.stop_propagation();
+            }
+            return;
         }
         if ev.keystroke.key != "enter" {
             return;
@@ -836,19 +1075,24 @@ impl SettingsWindow {
         }
     }
 
-    /// An on/off row writing `change(!on)`.
+    /// An on/off row writing `change(!on)`, with its hint.
+    #[allow(clippy::too_many_arguments)]
     fn switch_row(
         &self,
         id: &'static str,
         label: &'static str,
         on: bool,
         change: fn(bool) -> Change,
+        hint: impl Into<SharedString>,
+        c: &GuiConfig,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> SettingRow {
         let control = switch(id, on, theme)
             .on_click(cx.listener(move |this, _, _, cx| this.change(change(!on), cx)));
-        setting_row(id, label, control, theme)
+        let key = change(on).key();
+        let row = setting_row(id, label, control, theme).hint(hint);
+        self.keyed(row, key, c, theme, cx)
     }
 
     fn general(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -866,7 +1110,7 @@ impl SettingsWindow {
             theme,
             cx,
         );
-        let system_hint = if native::reduce_motion() {
+        let system_hint = if self.system().reduce_motion {
             "System: Reduce Motion is on in System Settings"
         } else {
             "System: Reduce Motion is off in System Settings"
@@ -878,73 +1122,76 @@ impl SettingsWindow {
             .unwrap_or("When an agent needs you or finishes");
         let agents = setting_group("general-agents", theme)
             .title("Agents")
-            .row(
-                self.switch_row(
-                    "confirm-kill",
-                    "Confirm before killing",
-                    c.confirm_kill,
-                    Change::ConfirmKill,
-                    theme,
-                    cx,
-                )
-                .hint("Kill asks first; closing a pane only detaches"),
-            )
-            .row(
-                self.switch_row(
-                    "notifications",
-                    "Notifications",
-                    c.notifications,
-                    Change::Notifications,
-                    theme,
-                    cx,
-                )
-                // Why notifications that are on cannot be shown (#243).
-                .hint(notifications_hint),
-            )
-            .row(
-                self.switch_row(
-                    "celebrate",
-                    "Celebrate success",
-                    c.celebrate,
-                    Change::Celebrate,
-                    theme,
-                    cx,
-                )
-                .hint("A soft sound and a small burst when an agent exits with code 0"),
-            )
-            .row(
-                self.switch_row(
-                    "agent-clipboard",
-                    "Agents may copy",
-                    c.agent_clipboard,
-                    Change::AgentClipboard,
-                    theme,
-                    cx,
-                )
-                // ADR 0168: write only, always with a notice.
-                .hint("OSC 52 copies reach the clipboard, with a notice; agents never read it"),
-            );
+            .row(self.switch_row(
+                "confirm-kill",
+                "Confirm before killing",
+                c.confirm_kill,
+                Change::ConfirmKill,
+                "Kill asks first; closing a pane only detaches",
+                &c,
+                theme,
+                cx,
+            ))
+            // Why notifications that are on cannot be shown (#243).
+            .row(self.switch_row(
+                "notifications",
+                "Notifications",
+                c.notifications,
+                Change::Notifications,
+                notifications_hint,
+                &c,
+                theme,
+                cx,
+            ))
+            .row(self.switch_row(
+                "celebrate",
+                "Celebrate success",
+                c.celebrate,
+                Change::Celebrate,
+                "A soft sound and a small burst when an agent exits with code 0",
+                &c,
+                theme,
+                cx,
+            ))
+            // ADR 0168: write only, always with a notice.
+            .row(self.switch_row(
+                "agent-clipboard",
+                "Agents may copy",
+                c.agent_clipboard,
+                Change::AgentClipboard,
+                "OSC 52 copies reach the clipboard, with a notice; agents never read it",
+                &c,
+                theme,
+                cx,
+            ));
         let window = setting_group("general-window", theme)
             .title("Window")
-            .row(
-                self.switch_row(
-                    "focus-mode",
-                    "Focus mode",
-                    c.focus_mode,
-                    Change::FocusMode,
-                    theme,
-                    cx,
-                )
-                .hint("Dim the panes that do not have focus"),
-            )
-            .row(setting_row("motion", "Motion", motion, theme).hint(system_hint));
+            .row(self.switch_row(
+                "focus-mode",
+                "Focus mode",
+                c.focus_mode,
+                Change::FocusMode,
+                "Dim the panes that do not have focus",
+                &c,
+                theme,
+                cx,
+            ))
+            .row(self.keyed(
+                setting_row("motion", "Motion", motion, theme).hint(system_hint),
+                "reduce_motion",
+                &c,
+                theme,
+                cx,
+            ));
         vec![agents.into_any_element(), window.into_any_element()]
     }
 
     fn appearance(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let c = self.app.read(cx).config().clone();
-        // Reduce Transparency draws the window opaque: no blur, no tint.
-        let solid = native::reduce_transparency();
+        // Each control that does nothing now is off, and says why (#259).
+        let glass_off = self.off_reason("glass", cx);
+        let blur_off = self.off_reason("blur", cx);
+        let opacity_off = self.off_reason("opacity", cx);
         let themes = self.choices(
             Choices {
                 id: "theme",
@@ -963,7 +1210,7 @@ impl SettingsWindow {
                 id: "blur",
                 value: c.blur,
                 range: (BLUR_MIN, BLUR_MAX, BLUR_STEP),
-                enabled: !solid,
+                enabled: blur_off.is_none(),
                 change: Change::Blur,
             },
             theme,
@@ -974,7 +1221,7 @@ impl SettingsWindow {
                 id: "opacity",
                 value: c.window_opacity,
                 range: (OPACITY_MIN, OPACITY_MAX, OPACITY_STEP),
-                enabled: !solid,
+                enabled: opacity_off.is_none(),
                 change: Change::WindowOpacity,
             },
             theme,
@@ -995,20 +1242,14 @@ impl SettingsWindow {
         );
         // Liquid glass (ADR 0049): macOS 26 only, and not under Reduce
         // Transparency.
-        let has_glass = native::glass_available();
-        let glass_hint = if solid {
-            "Off while Reduce Transparency is on in System Settings"
-        } else if !has_glass {
-            "Needs macOS 26; the blur is used instead"
-        } else {
-            "Liquid glass behind the window or only its sidebar and bar"
-        };
+        let glass_hint =
+            glass_off.unwrap_or("Liquid glass behind the window or only its sidebar and bar");
         let glass = self.choices(
             Choices {
                 id: "glass",
                 all: &GlassChoice::ALL,
                 current: c.glass,
-                enabled: !solid && has_glass,
+                enabled: glass_off.is_none(),
                 label: GlassChoice::title,
                 selector: |g| format!("glass-{}", g.title()),
                 pick: |this, g, cx| this.change(Change::Glass(g), cx),
@@ -1016,21 +1257,51 @@ impl SettingsWindow {
             theme,
             cx,
         );
-        let solid_hint = solid.then_some("Off while Reduce Transparency is on in System Settings");
+        let opacity_hint = self.opacity_hint(cx);
         let window = setting_group("appearance-window", theme)
             .title("Window")
-            .row(setting_row("theme", "Theme", themes, theme))
-            .row(setting_row("glass", "Liquid glass", glass, theme).hint(glass_hint))
-            .row(setting_row("blur", "Blur", blur, theme).maybe_hint(solid_hint))
+            .row(self.keyed(
+                setting_row("theme", "Theme", themes, theme),
+                "theme",
+                &c,
+                theme,
+                cx,
+            ))
+            .row(self.keyed(
+                setting_row("glass", "Liquid glass", glass, theme).hint(glass_hint),
+                "glass",
+                &c,
+                theme,
+                cx,
+            ))
+            .row(self.keyed(
+                setting_row("blur", "Blur", blur, theme).maybe_hint(blur_off),
+                "blur",
+                &c,
+                theme,
+                cx,
+            ))
             .row(
-                setting_row("opacity", "Window opacity", opacity_slider, theme)
-                    .maybe_hint(solid_hint),
+                self.keyed(
+                    setting_row("opacity", "Window opacity", opacity_slider, theme)
+                        .maybe_hint(opacity_hint),
+                    "window_opacity",
+                    &c,
+                    theme,
+                    cx,
+                ),
             );
         let agents = setting_group("appearance-agents", theme)
             .title("Agents")
             .row(
-                setting_row("agent-marks", "Agent marks", marks, theme)
-                    .hint("Each agent's mark in the sidebar and its pane header"),
+                self.keyed(
+                    setting_row("agent-marks", "Agent marks", marks, theme)
+                        .hint("Each agent's mark in the sidebar and its pane header"),
+                    "agent_emoji",
+                    &c,
+                    theme,
+                    cx,
+                ),
             );
         vec![window.into_any_element(), agents.into_any_element()]
     }
@@ -1075,44 +1346,76 @@ impl SettingsWindow {
             theme,
             cx,
         );
+        // A step button at the end of the range is off: say so.
+        let size_hint = if size <= FONT_SIZE_MIN {
+            Some("8 pt is the smallest")
+        } else if size >= FONT_SIZE_MAX {
+            Some("32 pt is the largest")
+        } else {
+            None
+        };
+        let family = self.text_field(TextSetting::FontFamily, theme, cx);
         let text_group = setting_group("terminal-text", theme)
             .title("Text")
             .row(
-                setting_row(
-                    "font-family",
-                    "Font",
-                    self.text_field(TextSetting::FontFamily),
+                self.keyed(
+                    setting_row("font-family", "Font", family, theme)
+                        .hint("An installed family; Menlo when it is missing")
+                        .maybe_note(self.error_note(TextSetting::FontFamily, theme)),
+                    "font_family",
+                    &c,
                     theme,
-                )
-                .hint("An installed family; Menlo when it is missing")
-                .maybe_note(self.error_note(TextSetting::FontFamily, theme)),
+                    cx,
+                ),
             )
-            .row(setting_row("font-size", "Font size", font_size, theme))
+            .row(self.keyed(
+                setting_row("font-size", "Font size", font_size, theme).maybe_hint(size_hint),
+                "font_size",
+                &c,
+                theme,
+                cx,
+            ))
             .row(
-                setting_row("cursor-blink", "Cursor blink", blink, theme)
-                    .hint("Only in the focused pane, and never with reduced motion"),
+                self.keyed(
+                    setting_row("cursor-blink", "Cursor blink", blink, theme)
+                        .hint("Only in the focused pane, and never with reduced motion"),
+                    "cursor_blink",
+                    &c,
+                    theme,
+                    cx,
+                ),
             );
         let keyboard = setting_group("terminal-keyboard", theme)
             .title("Keyboard")
-            .row(setting_row(
-                "option-as-meta",
-                "Option as Meta",
-                option_meta,
+            .row(self.keyed(
+                setting_row("option-as-meta", "Option as Meta", option_meta, theme),
+                "option_as_meta",
+                &c,
                 theme,
+                cx,
             ))
             .footer("Option+key sends Esc and the key. The other Option types # @ € [ ]");
         vec![text_group.into_any_element(), keyboard.into_any_element()]
     }
 
     fn agents(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = self.app.read(cx).config().clone();
         let local = *self.app.read(cx).target() == Target::Local;
         let mut folder = div()
             .w_full()
             .max_w(px(FIELD_MAX_WIDTH))
             .flex()
             .flex_row()
+            .items_center()
             .gap(px(space::SM))
-            .child(div().flex_1().min_w_0().child(self.folder.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "field-DefaultDir".to_owned())
+                    .on_mouse_down(MouseButton::Left, keep_focus)
+                    .child(self.folder.clone()),
+            );
         if local {
             folder = folder.child(
                 tab_stop(
@@ -1128,32 +1431,50 @@ impl SettingsWindow {
                 .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
             );
         }
+        let folder = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(space::SM))
+            .child(folder)
+            .children(self.saved_mark_el(TextSetting::DefaultDir, theme, cx));
+        let command = self.text_field(TextSetting::DefaultCommand, theme, cx);
+        let editor = self.text_field(TextSetting::Editor, theme, cx);
         let new_agents = setting_group("agents-new", theme)
             .title("New agents")
             .row(
-                setting_row(
-                    "default-command",
-                    "Default command",
-                    self.text_field(TextSetting::DefaultCommand),
+                self.keyed(
+                    setting_row("default-command", "Default command", command, theme)
+                        .hint("New agent (⌘N) starts with it; shell quoting applies")
+                        .maybe_note(self.error_note(TextSetting::DefaultCommand, theme)),
+                    "default_command",
+                    &c,
                     theme,
-                )
-                .hint("New agent (⌘N) starts with it; shell quoting applies")
-                .maybe_note(self.error_note(TextSetting::DefaultCommand, theme)),
+                    cx,
+                ),
             )
             .row(
-                setting_row("default-folder", "Default folder", folder, theme)
-                    .hint("New agent's folder; empty: the most recent one")
-                    .maybe_note(self.error_note(TextSetting::DefaultDir, theme)),
+                self.keyed(
+                    setting_row("default-folder", "Default folder", folder, theme)
+                        .hint("New agent's folder; empty: the most recent one")
+                        .maybe_note(self.error_note(TextSetting::DefaultDir, theme)),
+                    "default_dir",
+                    &c,
+                    theme,
+                    cx,
+                ),
             );
         let files = setting_group("agents-files", theme).title("Files").row(
-            setting_row(
+            self.keyed(
+                setting_row("editor", "Open files with", editor, theme)
+                    .hint("⌘-click on a path opens it with this command line")
+                    .maybe_note(self.error_note(TextSetting::Editor, theme)),
                 "editor",
-                "Open files with",
-                self.text_field(TextSetting::Editor),
+                &c,
                 theme,
-            )
-            .hint("⌘-click on a path opens it with this command line")
-            .maybe_note(self.error_note(TextSetting::Editor, theme)),
+                cx,
+            ),
         );
         let change = tab_stop(
             button(
@@ -1509,6 +1830,13 @@ impl Render for SettingsWindow {
             .child(sidebar)
             .child(pane)
     }
+}
+
+/// A press on a field stops there: the window's own mouse-down (which
+/// ends editing by taking the focus) would take the focus the field just
+/// got.
+pub(crate) fn keep_focus(_: &gpui::MouseDownEvent, _: &mut Window, cx: &mut App) {
+    cx.stop_propagation();
 }
 
 fn opaque(c: Hsla) -> Hsla {

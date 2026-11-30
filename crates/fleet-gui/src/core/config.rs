@@ -229,6 +229,95 @@ pub fn save_gui_values(state_dir: &Path, values: Vec<(&str, toml_edit::Value)>) 
     write_atomic(&path, doc.to_string().as_bytes(), mode)
 }
 
+/// Removes these keys from `[gui]` (Settings' Reset to default, #259),
+/// leaving every other key and every comment: a comment over a removed
+/// key moves to what follows it. A missing file or `[gui]` is left as is.
+/// The file's mode is kept.
+pub fn remove_gui_keys(state_dir: &Path, keys: &[&str]) -> io::Result<()> {
+    let path = config_path(state_dir);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {e}", path.display()),
+        )
+    })?;
+    let mut removed = false;
+    let mut orphans = String::new();
+    if let Some(gui) = doc.get_mut("gui").and_then(|i| i.as_table_like_mut()) {
+        for key in keys {
+            let order: Vec<String> = gui.iter().map(|(k, _)| k.to_owned()).collect();
+            let Some(at) = order.iter().position(|k| k == key) else {
+                continue;
+            };
+            let comment = gui
+                .key(key)
+                .and_then(|k| k.leaf_decor().prefix())
+                .and_then(|p| p.as_str())
+                .filter(|p| p.contains('#'))
+                .map(str::to_owned);
+            gui.remove(key);
+            removed = true;
+            let Some(comment) = comment else {
+                continue;
+            };
+            match order.get(at + 1).and_then(|next| gui.key_mut(next)) {
+                Some(mut next) => {
+                    let decor = next.leaf_decor_mut();
+                    let rest = decor
+                        .prefix()
+                        .and_then(|p| p.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    decor.set_prefix(format!("{comment}{rest}"));
+                }
+                None => orphans.push_str(comment.trim_start_matches(' ')),
+            }
+        }
+    }
+    if !removed {
+        return Ok(());
+    }
+    if !orphans.is_empty() {
+        // The last key's comment: before the table after `[gui]`, or at
+        // the end of the file.
+        let gui_at = doc
+            .get("gui")
+            .and_then(|i| i.as_table())
+            .and_then(|t| t.position());
+        let next = gui_at.and_then(|at| {
+            doc.as_table()
+                .iter()
+                .filter_map(|(k, i)| Some((k.to_owned(), i.as_table()?.position()?)))
+                .filter(|(_, p)| *p > at)
+                .min_by_key(|(_, p)| *p)
+                .map(|(k, _)| k)
+        });
+        match next.and_then(|k| doc.get_mut(&k)?.as_table_mut()) {
+            Some(t) => {
+                let rest = t
+                    .decor()
+                    .prefix()
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                t.decor_mut().set_prefix(format!("{orphans}{rest}"));
+            }
+            None => {
+                let rest = doc.trailing().as_str().unwrap_or("").to_owned();
+                doc.set_trailing(format!("{orphans}{rest}"));
+            }
+        }
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&path).map_or(0o644, |m| m.permissions().mode() & 0o777);
+    write_atomic(&path, doc.to_string().as_bytes(), mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +484,38 @@ mod tests {
         assert!(!load_config(dir.path()).unwrap().notifications);
         let out = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
         assert!(out.contains("font_size = 15 # big"), "{out}");
+    }
+
+    #[test]
+    fn removing_gui_keys_keeps_comments_and_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "# mine\n[gui]\n# big text\nfont_size = 15 # big\nblur = 20\n\
+             # the end\ntheme = \"dark\"\n[other]\nx = 1 # keep\n",
+        );
+        remove_gui_keys(dir.path(), &["font_size", "theme", "editor"]).unwrap();
+        let out = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(!out.contains("font_size"), "{out}");
+        assert!(!out.contains("theme"), "{out}");
+        assert!(out.contains("# mine"), "{out}");
+        assert!(out.contains("# big text\nblur = 20"), "{out}");
+        assert!(out.contains("# the end"), "{out}");
+        assert!(out.contains("x = 1 # keep"), "{out}");
+        let c = load_config(dir.path()).unwrap();
+        assert_eq!(c.font_size, 13.0);
+        assert_eq!(c.blur, 20.0);
+    }
+
+    #[test]
+    fn removing_from_a_missing_file_or_inline_table() {
+        let dir = tempfile::tempdir().unwrap();
+        remove_gui_keys(dir.path(), &["font_size"]).unwrap();
+        assert!(!dir.path().join("config.toml").exists());
+        write(dir.path(), "gui = { font_size = 15, blur = 20 }\n");
+        remove_gui_keys(dir.path(), &["font_size"]).unwrap();
+        let c = load_config(dir.path()).unwrap();
+        assert_eq!(c.font_size, 13.0);
+        assert_eq!(c.blur, 20.0);
     }
 }

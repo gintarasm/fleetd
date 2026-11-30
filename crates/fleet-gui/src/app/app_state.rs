@@ -20,7 +20,7 @@ use super::sidebar_view::{TabMark, TabMarks, program_name};
 use super::theme::Theme;
 use super::workspace::Workspace;
 use crate::core::broadcast::{RETURN, RETURN_DELAY_MS, SendPlan, encode_text};
-use crate::core::config::{GuiConfig, load_config};
+use crate::core::config::{GuiConfig, load_config, remove_gui_keys};
 use crate::core::drag_drop::DropAction;
 use crate::core::drop_paste::{DROP_NEEDS_LOCAL, dropped_text};
 use crate::core::ended::run_time;
@@ -40,7 +40,7 @@ use crate::core::roles::{Preset, Roles, detect_presets, usable};
 use crate::core::row_preview::only_activity_changed;
 use crate::core::session::RolesReply;
 use crate::core::session::{AgentRow, ConnState, PaneId, Session, UiEvent, restart_failure_text};
-use crate::core::settings::{Change, save_changes};
+use crate::core::settings::{Change, default_change, save_changes};
 use crate::core::shortcuts::ClosedPanes;
 use crate::core::sidebar::display_name;
 use crate::core::sidebar::{GroupBy, ended, tilde, toggle_collapsed};
@@ -2733,6 +2733,28 @@ impl AppState {
         save_changes(&self.state_dir, &next, &keys)
             .map_err(|e| format!("cannot save the settings: {e}"))?;
         if keys.contains(&"theme") {
+            super::native::set_app_appearance(next.theme);
+        }
+        self.set_config(next, cx);
+        Ok(())
+    }
+
+    /// Settings' Reset to default (#259): these keys go back to their
+    /// defaults and are removed from `[gui]` (comments stay), then take
+    /// effect at once. Nothing changes if the file cannot be written.
+    pub fn reset_settings(&mut self, keys: &[&str], cx: &mut Context<Self>) -> Result<(), String> {
+        let mut next = self.config.clone();
+        for key in keys {
+            if let Some(change) = default_change(key) {
+                change.apply(&mut next);
+            }
+        }
+        remove_gui_keys(&self.state_dir, keys)
+            .map_err(|e| format!("cannot save the settings: {e}"))?;
+        if next == self.config {
+            return Ok(());
+        }
+        if next.theme != self.config.theme {
             super::native::set_app_appearance(next.theme);
         }
         self.set_config(next, cx);

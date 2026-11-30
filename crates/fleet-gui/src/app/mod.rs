@@ -63,7 +63,8 @@ pub use native::{glass_available, reduce_transparency};
 pub use pane_view::{InputSink, PaneChrome, PaneView, grid_size};
 pub use picker_view::{PickerEvent, PickerView};
 pub use settings_window::{
-    SettingsWindow, TextSetting, open_settings, open_settings_at, settings_window,
+    SettingsWindow, TextSetting, open_settings, open_settings_at, settings_saved_for,
+    settings_window,
 };
 pub use split_chooser::{ChooserEvent, SplitChooserView};
 pub use terminal_element::TerminalElement;

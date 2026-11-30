@@ -465,3 +465,71 @@ fn sliders_snap_to_their_steps_within_their_ranges() {
     assert_eq!(slider_fraction(0.5, 0.76, 1.0), 0.0);
     assert_eq!(slider_fraction(1.0, 1.0, 1.0), 0.0, "an empty range");
 }
+
+/// Every key a Settings row writes can be reset; a reset is the default's
+/// own change, and a row offers it only off the default (#259).
+#[test]
+fn every_row_key_resets_to_its_default() {
+    use fleet_gui::core::settings::{RESETTABLE, default_change, differs_from_default};
+    let d = GuiConfig::default();
+    for key in RESETTABLE {
+        let change = default_change(key).unwrap_or_else(|| panic!("{key} has no default"));
+        assert_eq!(change.key(), key);
+        assert!(!differs_from_default(&d, key), "{key}");
+    }
+    assert_eq!(default_change("connection"), None);
+    assert_eq!(default_change("presets"), None);
+    let mut c = d.clone();
+    Change::Blur(20.0).apply(&mut c);
+    Change::DefaultCommand(vec!["codex".into()]).apply(&mut c);
+    assert!(differs_from_default(&c, "blur"));
+    assert!(differs_from_default(&c, "default_command"));
+    assert!(!differs_from_default(&c, "font_size"));
+    default_change("blur").unwrap().apply(&mut c);
+    assert_eq!(c.blur, d.blur);
+}
+
+/// Disabled controls say why (#259): Reduce Transparency turns off Glass,
+/// Blur and Opacity; before macOS 26 Glass is off; glass over the whole
+/// window takes Blur, while Opacity still sets the panes' cards (#270).
+#[test]
+fn disabled_appearance_controls_are_explained() {
+    use fleet_gui::core::settings::{
+        GLASS_BLUR_NOTE, GLASS_OPACITY_HINT, NO_GLASS_NOTE, REDUCE_TRANSPARENCY_NOTE, SystemFlags,
+        blur_off_reason, glass_off_reason, opacity_hint, opacity_off_reason,
+    };
+    let modern = SystemFlags {
+        glass_available: true,
+        ..SystemFlags::default()
+    };
+    let solid = SystemFlags {
+        reduce_transparency: true,
+        ..modern
+    };
+    let old = SystemFlags::default();
+    let off = GuiConfig::default();
+    let window = GuiConfig {
+        glass: GlassChoice::Window,
+        ..GuiConfig::default()
+    };
+    let chrome = GuiConfig {
+        glass: GlassChoice::Chrome,
+        ..GuiConfig::default()
+    };
+    assert_eq!(glass_off_reason(modern), None);
+    assert_eq!(glass_off_reason(old), Some(NO_GLASS_NOTE));
+    assert_eq!(glass_off_reason(solid), Some(REDUCE_TRANSPARENCY_NOTE));
+    for c in [&off, &window, &chrome] {
+        assert_eq!(blur_off_reason(c, solid), Some(REDUCE_TRANSPARENCY_NOTE));
+        assert_eq!(opacity_off_reason(c, solid), Some(REDUCE_TRANSPARENCY_NOTE));
+        assert_eq!(opacity_off_reason(c, modern), None);
+        // Without glass, Window falls back to the blur.
+        assert_eq!(blur_off_reason(c, old), None);
+    }
+    assert_eq!(blur_off_reason(&off, modern), None);
+    assert_eq!(blur_off_reason(&chrome, modern), None);
+    assert_eq!(blur_off_reason(&window, modern), Some(GLASS_BLUR_NOTE));
+    assert_eq!(opacity_hint(&window, modern), Some(GLASS_OPACITY_HINT));
+    assert_eq!(opacity_hint(&window, old), None);
+    assert_eq!(opacity_hint(&chrome, modern), None);
+}

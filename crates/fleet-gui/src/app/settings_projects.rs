@@ -3,8 +3,8 @@
 //! sends is `core::projects::ProjectForm`; this only draws it.
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::controls::{ButtonKind, button, error_text, setting_group, setting_row, tab_stop};
@@ -285,7 +285,12 @@ impl SettingsWindow {
                     Some(n) => format!("Edit {n}"),
                     None => "New project".to_owned(),
                 };
-                let field = |field: &Entity<TextField>| div().w_full().child(field.clone());
+                let field = |field: &Entity<TextField>| {
+                    div()
+                        .w_full()
+                        .on_mouse_down(MouseButton::Left, super::settings_window::keep_focus)
+                        .child(field.clone())
+                };
                 body.push(
                     div()
                         .debug_selector(|| "project-form".to_owned())
@@ -314,7 +319,12 @@ impl SettingsWindow {
                                             tab_stop(
                                                 button(
                                                     "project-save",
-                                                    "Save",
+                                                    // Off while saving: say so.
+                                                    if self.projects.busy {
+                                                        "Saving…"
+                                                    } else {
+                                                        "Save"
+                                                    },
                                                     theme,
                                                     ButtonKind::Primary,
                                                     !self.projects.busy,
