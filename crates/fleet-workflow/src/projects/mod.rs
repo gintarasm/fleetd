@@ -3,6 +3,8 @@
 //! (`projects.ls` answers `Data`, ADR 0141) for clients to place agents in
 //! projects (`fleet_client::projects::project_of`). The core never learns
 //! what a project is: membership is the `project` label, else the folder.
+//! Its spawn hook (`stamp:project`, ADR 0144) puts `project=<name>` on the
+//! user's spawn of a root agent whose folder is in a project.
 //!
 //! Folders are stored absolute on the daemon's host: `~` is expanded here,
 //! with the daemon's home, so a client over ssh never expands it.
@@ -17,12 +19,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fleet_proto::{ActionCallers, ActionData, ActionDone, ActionSpec, ParamKind, ParamSpec};
 
 use crate::error::ActionError;
-use crate::host::{BoxFuture, Host};
+use crate::host::{BoxFuture, Host, HostResult, Labels, Storage};
 use crate::manifest::Manifest;
-use crate::registry::{ActionCall, ActionOutcome, Workflow};
+use crate::registry::{ActionCall, ActionOutcome, SpawnContext, Workflow};
 pub use store::Project;
 
 pub const ID: &str = "projects";
+/// The label holding an agent's project (ADR 0025), which the spawn hook
+/// stamps (ADR 0144).
+pub const PROJECT_LABEL: &str = "project";
 
 /// The daemon host's home folder (for `~`), read each call.
 pub type HomeSource = Arc<dyn Fn() -> String + Send + Sync>;
@@ -312,13 +317,77 @@ impl Projects {
     }
 }
 
+/// The components of an absolute path, `.` and empty ones dropped; `None`
+/// for a relative path (or one with `~`) or one with `..`.
+fn components(path: &str) -> Option<Vec<&str>> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut out = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Whether `path` is `dir` or inside it, component by component; a
+/// relative path, `..` anywhere, or `/` as `dir` is inside nothing.
+fn holds(dir: &str, path: &str) -> bool {
+    match (components(path), components(dir)) {
+        (Some(p), Some(d)) => !d.is_empty() && p.starts_with(&d),
+        _ => false,
+    }
+}
+
+fn holding<'a>(path: &str, projects: &'a [Project]) -> Option<&'a str> {
+    if path.is_empty() {
+        return None;
+    }
+    projects
+        .iter()
+        .find(|p| p.folders.iter().any(|f| holds(f, path)))
+        .map(|p| p.name.as_str())
+}
+
+/// The project of a folder: the one holding `dir`, else the one holding
+/// `main_checkout` (empty: not in a repository). The same rules as
+/// `fleet_client::projects::project_for_dir`, which places agents for the
+/// clients: folders are stored as real paths and `dir` is one too, so they
+/// are compared as given.
+pub fn project_for_dir<'a>(
+    dir: &str,
+    main_checkout: &str,
+    projects: &'a [Project],
+) -> Option<&'a str> {
+    holding(dir, projects).or_else(|| holding(main_checkout, projects))
+}
+
+/// The spawn hook (ADR 0144): `project=<name>` for the project holding the
+/// spawn's cwd, else its main checkout, unless the spawn (or its role)
+/// gives a `project` label.
+async fn stamp(storage: &dyn Storage, spawn: &SpawnContext) -> HostResult<Labels> {
+    let mut out = Labels::new();
+    if spawn.labels.contains_key(PROJECT_LABEL) {
+        return Ok(out);
+    }
+    let all = store::all_in(storage).await?;
+    if let Some(name) = project_for_dir(&spawn.cwd, &spawn.main_checkout, &all) {
+        out.insert(PROJECT_LABEL.to_owned(), name.to_owned());
+    }
+    Ok(out)
+}
+
 impl Workflow for Projects {
     fn id(&self) -> &str {
         ID
     }
 
     fn manifest(&self) -> Result<Manifest, String> {
-        Manifest::parse(&["storage:own"])
+        Manifest::parse(&["storage:own", "stamp:project"])
     }
 
     fn actions(&self) -> Vec<ActionSpec> {
@@ -339,5 +408,13 @@ impl Workflow for Projects {
                 other => Err(ActionError::invalid(format!("no action {ID}.{other}"))),
             }
         })
+    }
+
+    fn spawn_labels<'a>(
+        &'a self,
+        storage: &'a dyn Storage,
+        spawn: &'a SpawnContext,
+    ) -> BoxFuture<'a, HostResult<Labels>> {
+        Box::pin(stamp(storage, spawn))
     }
 }

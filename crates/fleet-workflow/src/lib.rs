@@ -29,4 +29,4 @@ pub use host::{
 };
 pub use manifest::{Capability, Manifest};
 pub use params::{Params, validate};
-pub use registry::{ActionCall, ActionOutcome, Registry, Workflow, WorkflowInfo};
+pub use registry::{ActionCall, ActionOutcome, Registry, SpawnContext, Workflow, WorkflowInfo};

@@ -52,6 +52,7 @@ use crate::wait;
 pub(crate) mod action;
 pub(crate) mod lease;
 pub(crate) mod role;
+mod stamp;
 
 /// Concurrent connections served; more are rejected.
 const MAX_CONNECTIONS: usize = 64;
@@ -704,9 +705,14 @@ impl Connection {
             Some(request::Kind::Spawn(spawn)) if spawn.attach => {
                 return self.spawn_attached(req.id, *spawn).await;
             }
-            Some(request::Kind::Spawn(spawn)) => {
+            Some(request::Kind::Spawn(mut spawn)) => {
                 let caller = self.caller;
-                match blocking(&self.node, move |n| n.spawn_by(caller, *spawn)).await {
+                let shared = Arc::clone(&self.shared);
+                let spawned = blocking(&self.node, move |n| {
+                    stamp::stamp(&shared, n, caller, &mut spawn);
+                    n.spawn_by(caller, *spawn)
+                });
+                match spawned.await {
                     Ok(info) => response::Kind::Spawned(Box::new(info)),
                     Err(e) => error(e.to_string()),
                 }
@@ -1055,13 +1061,15 @@ impl Connection {
 
     /// Spawns an agent attached: the reply is `SpawnedAttached`, queued
     /// before any of the agent's output.
-    async fn spawn_attached(&mut self, id: u64, spawn: SpawnAgent) -> bool {
+    async fn spawn_attached(&mut self, id: u64, mut spawn: SpawnAgent) -> bool {
         // The agent is marked attached before it starts, so its exit is
         // announced only by its forwarder, after its output.
         let attached = Arc::clone(&self.attached);
         let conn = self.id;
         let caller = self.caller;
+        let shared = Arc::clone(&self.shared);
         let spawned = blocking(&self.node, move |n| {
+            stamp::stamp(&shared, n, caller, &mut spawn);
             let mut started = None;
             let r = n.spawn_attached_by(caller, spawn, conn, |agent_id| {
                 started = Some(agent_id);
@@ -1108,14 +1116,19 @@ impl Connection {
         let old_id = r.agent_id;
         let conn = self.id;
         let caller = self.caller;
+        let shared = Arc::clone(&self.shared);
         let (info, attached) = if r.attach {
             let attached = Arc::clone(&self.attached);
             let restarted = blocking(&self.node, move |n| {
                 let mut started = None;
-                let res = n.restart_attached_by(caller, old_id, r.cols, r.rows, conn, |agent_id| {
-                    started = Some(agent_id);
-                    lock(&attached).insert(agent_id);
-                });
+                let mut res =
+                    n.restart_attached_by(caller, old_id, r.cols, r.rows, conn, |agent_id| {
+                        started = Some(agent_id);
+                        lock(&attached).insert(agent_id);
+                    });
+                if let Ok((out, _, _)) = &mut res {
+                    stamp::stamp_restarted(&shared, n, caller, &mut out.info);
+                }
                 Ok((res, started))
             })
             .await;
@@ -1131,7 +1144,9 @@ impl Connection {
             }
         } else {
             match blocking(&self.node, move |n| {
-                n.restart_by(caller, old_id, r.cols, r.rows, Some(conn))
+                let mut out = n.restart_by(caller, old_id, r.cols, r.rows, Some(conn))?;
+                stamp::stamp_restarted(&shared, n, caller, &mut out.info);
+                Ok(out)
             })
             .await
             {

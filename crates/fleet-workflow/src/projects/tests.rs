@@ -9,7 +9,7 @@ use fleet_proto::{ParamValue, RunAction, StringList};
 use super::*;
 use crate::checked::CancelFlag;
 use crate::fake::FakeHost;
-use crate::host::Caller;
+use crate::host::{Caller, Labels};
 use crate::registry::Registry;
 
 const HOME: &str = "/home/u";
@@ -399,9 +399,11 @@ async fn default_folder_must_be_one_of_folders() {
 }
 
 #[test]
-fn the_manifest_is_storage_only() {
+fn the_manifest_is_storage_and_the_project_stamp_only() {
     let m = flow().manifest().unwrap();
     assert!(m.allows_storage());
+    assert!(m.allows_stamp("project"));
+    assert_eq!(m.stamp_keys().collect::<Vec<_>>(), ["project"]);
     assert!(!m.allows_spawn());
     assert_eq!(m.owned_prefix(), None);
     assert!(!m.allows_exec("git"));
@@ -564,4 +566,76 @@ async fn changes_run_one_at_a_time() {
     )
     .await
     .unwrap();
+}
+
+/// The labels the projects workflow stamps on a user's spawn in `cwd`
+/// (main checkout `main`) with `labels`, through the registry.
+async fn stamp(host: &FakeHost, cwd: &str, main: &str, labels: &[(&str, &str)]) -> Labels {
+    let registry = Registry::new(vec![flow()]).unwrap();
+    let ctx = crate::registry::SpawnContext {
+        cwd: cwd.into(),
+        main_checkout: main.into(),
+        labels: labels
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    };
+    registry
+        .spawn_labels(&ctx, |_| &host.store, |id, e| panic!("{id}: {e}"))
+        .await
+}
+
+fn project_label(name: &str) -> Labels {
+    [("project".to_string(), name.to_string())].into()
+}
+
+#[tokio::test]
+async fn a_spawn_is_stamped_with_the_project_holding_its_cwd() {
+    let host = user();
+    new(&host, "rent", &["/dev/rent"]).await.unwrap();
+    new(&host, "rent-web", &["/dev/rent-web", "/dev/rent-api"])
+        .await
+        .unwrap();
+    assert_eq!(
+        stamp(&host, "/dev/rent", "", &[]).await,
+        project_label("rent")
+    );
+    assert_eq!(
+        stamp(&host, "/dev/rent-api/src", "", &[]).await,
+        project_label("rent-web")
+    );
+    // Component-wise: `/dev/rentals` is in neither.
+    assert!(stamp(&host, "/dev/rentals", "", &[]).await.is_empty());
+    // A path a client would not resolve is inside nothing.
+    assert!(stamp(&host, "/dev/rent/../rent", "", &[]).await.is_empty());
+    assert!(stamp(&host, "", "", &[]).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_worktree_is_stamped_by_its_main_checkout() {
+    let host = user();
+    new(&host, "fleetd", &["/dev/fleetd"]).await.unwrap();
+    assert_eq!(
+        stamp(&host, "/wt/fleetd/x", "/dev/fleetd", &[]).await,
+        project_label("fleetd")
+    );
+    // The cwd's own project comes first.
+    new(&host, "wt", &["/wt"]).await.unwrap();
+    assert_eq!(
+        stamp(&host, "/wt/fleetd/x", "/dev/fleetd", &[]).await,
+        project_label("wt")
+    );
+    assert!(stamp(&host, "/else", "/also-else", &[]).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_given_project_label_wins_and_no_projects_stamp_nothing() {
+    let host = user();
+    assert!(stamp(&host, "/dev/rent", "", &[]).await.is_empty());
+    new(&host, "rent", &["/dev/rent"]).await.unwrap();
+    assert!(
+        stamp(&host, "/dev/rent", "", &[("project", "other")])
+            .await
+            .is_empty()
+    );
 }

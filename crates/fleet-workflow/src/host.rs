@@ -195,3 +195,19 @@ impl<H: Host + ?Sized> Host for &H {
         (**self).storage()
     }
 }
+
+/// A reference to a storage is a storage (so a host can lend one).
+impl<S: Storage + ?Sized> Storage for &S {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HostResult<Option<Vec<u8>>>> {
+        (**self).get(key)
+    }
+    fn put<'a>(&'a self, key: &'a str, value: Vec<u8>) -> BoxFuture<'a, HostResult<()>> {
+        (**self).put(key, value)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HostResult<bool>> {
+        (**self).delete(key)
+    }
+    fn keys<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>> {
+        (**self).keys(prefix)
+    }
+}

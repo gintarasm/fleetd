@@ -172,6 +172,10 @@ pub fn real_dir(here: &Path, path: &Path) -> PathBuf {
 /// `GitInfo`. Best effort: an old daemon or no projects labels nothing,
 /// and a failed label is a warning (an unlabelled agent is still placed
 /// by its folder).
+///
+/// The fallback for an older daemon: a daemon with the workflows' spawn
+/// hook (ADR 0144) stamps `project` itself before the agent starts, and
+/// then this finds the label and does nothing.
 pub fn stamp_spawned(client: &mut Connection, agent: &AgentInfo) {
     if agent.labels.contains_key(PROJECT_LABEL) || agent.labels.contains_key(PARENT_LABEL) {
         return;

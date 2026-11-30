@@ -9,7 +9,7 @@ use fleet_proto::{ActionCallers, ActionSpec, ParamKind, RunAction};
 
 use crate::checked::{CancelFlag, Checked};
 use crate::error::ActionError;
-use crate::host::{BoxFuture, Caller, Host};
+use crate::host::{BoxFuture, Caller, Host, HostResult, Labels, Storage};
 use crate::manifest::Manifest;
 use crate::params::{Params, validate};
 
@@ -28,6 +28,20 @@ pub struct ActionCall {
     pub cwd: String,
 }
 
+/// A spawn as a workflow's spawn hook sees it (ADR 0144): the user's spawn
+/// of a root agent, before it starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpawnContext {
+    /// The folder the agent starts in, as a real path on the node's host
+    /// (symlinks resolved, when it exists).
+    pub cwd: String,
+    /// The real path of the main checkout of `cwd`'s repository
+    /// (`GitInfo.main_checkout`); empty when none.
+    pub main_checkout: String,
+    /// The labels it is spawned with: the request's, and its role's.
+    pub labels: Labels,
+}
+
 /// A workflow: native now, a WASM component behind the same trait in M5.
 pub trait Workflow: Send + Sync {
     /// `[a-z0-9-]+`, the prefix of its actions' names (`git-worktree`).
@@ -43,6 +57,60 @@ pub trait Workflow: Send + Sync {
         host: &'a dyn Host,
         call: ActionCall,
     ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>>;
+
+    /// Labels to add to the user's spawn of a root agent (ADR 0144). The
+    /// host calls it only for a workflow with `stamp:` capabilities, and
+    /// keeps only the keys they name that the spawn has no value for.
+    /// `storage` is the workflow's own, read-only (and only with
+    /// `storage:own`). None by default.
+    fn spawn_labels<'a>(
+        &'a self,
+        storage: &'a dyn Storage,
+        spawn: &'a SpawnContext,
+    ) -> BoxFuture<'a, HostResult<Labels>> {
+        let _ = (storage, spawn);
+        Box::pin(std::future::ready(Ok(Labels::new())))
+    }
+}
+
+/// A workflow's storage as its spawn hook gets it: reads only, and only
+/// with `storage:own`.
+struct HookStorage<'a> {
+    inner: &'a dyn Storage,
+    allowed: bool,
+}
+
+impl HookStorage<'_> {
+    fn refuse<'a, T: Send + 'a>(why: &str) -> BoxFuture<'a, HostResult<T>> {
+        let e = ActionError::forbidden(why);
+        Box::pin(std::future::ready(Err(e)))
+    }
+
+    fn read<'a, T: Send + 'a>(
+        &self,
+        f: impl FnOnce() -> BoxFuture<'a, HostResult<T>>,
+    ) -> BoxFuture<'a, HostResult<T>> {
+        if self.allowed {
+            f()
+        } else {
+            Self::refuse("the workflow did not declare the capability `storage:own`")
+        }
+    }
+}
+
+impl Storage for HookStorage<'_> {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HostResult<Option<Vec<u8>>>> {
+        self.read(|| self.inner.get(key))
+    }
+    fn put<'a>(&'a self, _key: &'a str, _value: Vec<u8>) -> BoxFuture<'a, HostResult<()>> {
+        Self::refuse("a spawn hook only reads its storage")
+    }
+    fn delete<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, HostResult<bool>> {
+        Self::refuse("a spawn hook only reads its storage")
+    }
+    fn keys<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>> {
+        self.read(|| self.inner.keys(prefix))
+    }
 }
 
 /// What the daemon needs to build a workflow's host for one call.
@@ -161,6 +229,52 @@ impl Registry {
             })
             .map(|(spec, _)| spec.clone())
             .collect()
+    }
+
+    /// Whether a spawn with `labels` would call a spawn hook: some workflow
+    /// may stamp a key the spawn has no value for. A cheap check before
+    /// the host reads the cwd's real path and git facts.
+    pub fn stamps(&self, labels: &Labels) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.manifest.stamp_keys().any(|k| !labels.contains_key(k)))
+    }
+
+    /// The labels the workflows' spawn hooks add to `spawn` (ADR 0144),
+    /// in the workflows' order: only keys of their `stamp:` capabilities,
+    /// never one the spawn (or an earlier workflow) already gives. A
+    /// workflow without `stamp:` is not called. `storage_for` gives a
+    /// workflow's storage; a hook's error is handed to `on_error` with the
+    /// workflow's id, and that workflow adds nothing.
+    pub async fn spawn_labels<S: Storage>(
+        &self,
+        spawn: &SpawnContext,
+        storage_for: impl Fn(&WorkflowInfo) -> S,
+        mut on_error: impl FnMut(&str, ActionError),
+    ) -> Labels {
+        let mut out = Labels::new();
+        for e in &self.entries {
+            let wanted = |k: &str| !spawn.labels.contains_key(k) && !out.contains_key(k);
+            if !e.manifest.stamp_keys().any(wanted) {
+                continue;
+            }
+            let storage = storage_for(&e.info);
+            let hook_storage = HookStorage {
+                inner: &storage,
+                allowed: e.manifest.allows_storage(),
+            };
+            match e.workflow.spawn_labels(&hook_storage, spawn).await {
+                Ok(labels) => {
+                    let keep: Vec<_> = labels
+                        .into_iter()
+                        .filter(|(k, v)| !v.is_empty() && e.manifest.allows_stamp(k) && wanted(k))
+                        .collect();
+                    out.extend(keep);
+                }
+                Err(err) => on_error(&e.info.id, err),
+            }
+        }
+        out
     }
 
     /// Runs `req` on the host `make_host` builds for the action's workflow
@@ -486,5 +600,161 @@ mod tests {
             .unwrap_err();
         assert_eq!(e, ActionError::Cancelled);
         assert!(fake.calls().is_empty());
+    }
+
+    /// A spawn hook for tests: answers `labels`, after trying `storage`.
+    struct Stamper {
+        id: &'static str,
+        caps: &'static [&'static str],
+        labels: &'static [(&'static str, &'static str)],
+        fail: bool,
+        called: Mutex<Vec<SpawnContext>>,
+        storage: Mutex<Vec<String>>,
+    }
+
+    fn stamper(id: &'static str, caps: &'static [&'static str]) -> Stamper {
+        Stamper {
+            id,
+            caps,
+            labels: &[("project", "p")],
+            fail: false,
+            called: Mutex::new(Vec::new()),
+            storage: Mutex::new(Vec::new()),
+        }
+    }
+
+    impl Workflow for Stamper {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn manifest(&self) -> Result<Manifest, String> {
+            Manifest::parse(self.caps)
+        }
+        fn actions(&self) -> Vec<ActionSpec> {
+            Vec::new()
+        }
+        fn run<'a>(
+            &'a self,
+            _host: &'a dyn Host,
+            _call: ActionCall,
+        ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
+            Box::pin(async { Err(ActionError::invalid("no actions")) })
+        }
+        fn spawn_labels<'a>(
+            &'a self,
+            storage: &'a dyn Storage,
+            spawn: &'a SpawnContext,
+        ) -> BoxFuture<'a, HostResult<Labels>> {
+            Box::pin(async move {
+                self.called.lock().unwrap().push(spawn.clone());
+                let got = storage.get("k").await;
+                let put = storage.put("k", b"x".to_vec()).await;
+                self.storage.lock().unwrap().push(format!(
+                    "get {:?} put {:?}",
+                    got.is_ok(),
+                    put.is_ok()
+                ));
+                if self.fail {
+                    return Err(ActionError::failed("broken"));
+                }
+                Ok(self
+                    .labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect())
+            })
+        }
+    }
+
+    fn spawn_ctx(labels: &[(&str, &str)]) -> SpawnContext {
+        SpawnContext {
+            cwd: "/dev/p".into(),
+            main_checkout: "/dev/p".into(),
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    async fn stamped(r: &Registry, ctx: &SpawnContext) -> (Labels, Vec<String>) {
+        let store = crate::fake::FakeStorage::default();
+        let mut errors = Vec::new();
+        let labels = r
+            .spawn_labels(ctx, |_| &store, |id, e| errors.push(format!("{id}: {e}")))
+            .await;
+        assert!(store.0.lock().unwrap().is_empty(), "a hook never writes");
+        (labels, errors)
+    }
+
+    #[tokio::test]
+    async fn a_spawn_hook_adds_only_its_stamp_keys() {
+        let mut w = stamper("s", &["storage:own", "stamp:project"]);
+        w.labels = &[("project", "p"), ("other", "x"), ("fleet.parent", "1")];
+        let w = Arc::new(w);
+        let r = Registry::new(vec![w.clone()]).unwrap();
+        let ctx = spawn_ctx(&[("name", "a")]);
+        assert!(r.stamps(&ctx.labels));
+        let (labels, errors) = stamped(&r, &ctx).await;
+        assert_eq!(labels, Labels::from([("project".into(), "p".into())]));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(*w.called.lock().unwrap(), [ctx]);
+        assert_eq!(*w.storage.lock().unwrap(), ["get true put false"]);
+    }
+
+    #[tokio::test]
+    async fn a_workflow_without_stamp_cannot_add_the_key() {
+        // Declares storage and a label prefix, but no `stamp:project`.
+        let w = Arc::new(stamper("s", &["storage:own", "labels:project."]));
+        let r = Registry::new(vec![w.clone(), Arc::new(echo())]).unwrap();
+        let ctx = spawn_ctx(&[]);
+        assert!(!r.stamps(&ctx.labels));
+        let (labels, _) = stamped(&r, &ctx).await;
+        assert!(labels.is_empty(), "{labels:?}");
+        assert!(w.called.lock().unwrap().is_empty(), "not even called");
+        // A `stamp:` of another key does not cover `project` either.
+        let w = Arc::new(stamper("s", &["stamp:team"]));
+        let r = Registry::new(vec![w.clone()]).unwrap();
+        let (labels, _) = stamped(&r, &ctx).await;
+        assert!(labels.is_empty(), "{labels:?}");
+        assert_eq!(w.called.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_given_label_is_never_overwritten_and_the_hook_is_skipped() {
+        let w = Arc::new(stamper("s", &["storage:own", "stamp:project"]));
+        let r = Registry::new(vec![w.clone()]).unwrap();
+        let ctx = spawn_ctx(&[("project", "mine")]);
+        assert!(!r.stamps(&ctx.labels));
+        let (labels, _) = stamped(&r, &ctx).await;
+        assert!(labels.is_empty());
+        assert!(w.called.lock().unwrap().is_empty());
+        // The first workflow's key stands; a later one does not replace it.
+        let mut second = stamper("t", &["stamp:project"]);
+        second.labels = &[("project", "q")];
+        let r = Registry::new(vec![
+            Arc::new(stamper("s", &["stamp:project"])),
+            Arc::new(second),
+        ])
+        .unwrap();
+        let (labels, _) = stamped(&r, &spawn_ctx(&[])).await;
+        assert_eq!(labels.get("project").map(String::as_str), Some("p"));
+    }
+
+    #[tokio::test]
+    async fn a_hook_without_storage_own_cannot_read_and_its_error_adds_nothing() {
+        let w = Arc::new(stamper("s", &["stamp:project"]));
+        let r = Registry::new(vec![w.clone()]).unwrap();
+        let (labels, errors) = stamped(&r, &spawn_ctx(&[])).await;
+        assert_eq!(labels.len(), 1);
+        assert!(errors.is_empty());
+        assert_eq!(*w.storage.lock().unwrap(), ["get false put false"]);
+        let mut broken = stamper("s", &["storage:own", "stamp:project"]);
+        broken.fail = true;
+        let r = Registry::new(vec![Arc::new(broken)]).unwrap();
+        let (labels, errors) = stamped(&r, &spawn_ctx(&[])).await;
+        assert!(labels.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("s: "), "{errors:?}");
     }
 }

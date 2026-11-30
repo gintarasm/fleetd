@@ -16,6 +16,28 @@ pub enum Capability {
     Labels(String),
     /// `storage:own`: the workflow's own key-value storage.
     StorageOwn,
+    /// `stamp:<key>`: the spawn hook may add label `key` (exactly that
+    /// key, not a prefix) to the user's spawns (ADR 0144).
+    Stamp(String),
+}
+
+/// Most bytes in a stamped label key (the node's label key limit).
+pub const MAX_STAMP_KEY: usize = 64;
+
+/// Whether `key` may be stamped: a plain label key (letters, digits, `-`,
+/// `_`, `.`), not a prefix (no trailing `.`), never the core's `fleet.`
+/// keys or `name`.
+pub fn valid_stamp_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_STAMP_KEY
+        && !key.starts_with('.')
+        && !key.ends_with('.')
+        && !key.contains("..")
+        && !key.starts_with("fleet.")
+        && key != "name"
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Whether `prefix` may be an owned label prefix: the node's rule
@@ -59,6 +81,12 @@ impl Capability {
                 return bad();
             }
             return Ok(Capability::FsRead(prefix.into()));
+        }
+        if let Some(key) = s.strip_prefix("stamp:") {
+            if !valid_stamp_key(key) {
+                return bad();
+            }
+            return Ok(Capability::Stamp(key.into()));
         }
         if let Some(prefix) = s.strip_prefix("labels:") {
             if !valid_label_prefix(prefix) {
@@ -141,6 +169,19 @@ impl Manifest {
     /// Whether the workflow may write label `key`.
     pub fn allows_label(&self, key: &str) -> bool {
         self.owned_prefix().is_some_and(|p| key.starts_with(p))
+    }
+
+    /// The label keys its spawn hook may add (its `stamp:` capabilities).
+    pub fn stamp_keys(&self) -> impl Iterator<Item = &str> {
+        self.capabilities.iter().filter_map(|c| match c {
+            Capability::Stamp(k) => Some(k.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Whether its spawn hook may add label `key` (ADR 0144).
+    pub fn allows_stamp(&self, key: &str) -> bool {
+        self.stamp_keys().any(|k| k == key)
     }
 }
 
@@ -236,5 +277,32 @@ mod tests {
         let none = manifest(&[]);
         assert!(!none.allows_spawn() && !none.allows_storage());
         assert!(!none.allows_label("git.repo"));
+    }
+
+    #[test]
+    fn stamp_names_exactly_one_key() {
+        assert_eq!(
+            Capability::parse("stamp:project"),
+            Ok(Capability::Stamp("project".into()))
+        );
+        for bad in [
+            "stamp:",
+            "stamp:fleet.parent",
+            "stamp:name",
+            "stamp:git.",
+            "stamp:a b",
+            "stamp:.x",
+            "stamp:a..b",
+        ] {
+            assert!(Capability::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Capability::parse(&format!("stamp:{}", "k".repeat(65))).is_err());
+        let m = manifest(&["storage:own", "stamp:project", "stamp:team"]);
+        assert!(m.allows_stamp("project") && m.allows_stamp("team"));
+        assert!(!m.allows_stamp("projects"), "a key, not a prefix");
+        assert!(!m.allows_stamp("proj"));
+        assert_eq!(m.stamp_keys().collect::<Vec<_>>(), ["project", "team"]);
+        assert!(!manifest(&["labels:project."]).allows_stamp("project"));
+        assert!(!manifest(&[]).allows_stamp("project"));
     }
 }
