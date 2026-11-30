@@ -352,7 +352,7 @@ impl Workspace {
                 }
             });
             let events = cx.subscribe_in(&view, window, move |this, _, event, window, cx| {
-                this.pane_event(pane, *event, window, cx);
+                this.pane_event(pane, event.clone(), window, cx);
             });
             self.pane_focus
                 .insert(pane, (view.entity_id(), handle, [focus, events]));
@@ -438,7 +438,9 @@ impl Workspace {
             }
             PaneEvent::Kill => self.kill_in_pane(pane, window, cx),
             PaneEvent::Remove => self.app.read(cx).remove_in_pane(pane, cx),
-            PaneEvent::ContextMenu { on_grid } => self.open_pane_menu(pane, on_grid, cx),
+            PaneEvent::ContextMenu { on_grid, link } => {
+                self.open_pane_menu(pane, on_grid, link, cx)
+            }
             PaneEvent::ShowChanges => {
                 if let Some(agent) = self.app.read(cx).layout().agent(pane) {
                     self.show_changes(agent, window, cx);

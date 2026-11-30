@@ -168,6 +168,14 @@ pub fn group_menu(current: GroupBy) -> Vec<(GroupBy, bool)> {
 /// while the agent does not take the mouse).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaneMenuItem {
+    /// The right-clicked URL, in the browser.
+    OpenLink,
+    /// The right-clicked file, in the editor.
+    OpenFile,
+    CopyLink,
+    CopyPath,
+    /// The right-clicked file, selected in a Finder window.
+    RevealInFinder,
     Copy,
     Paste,
     SelectAll,
@@ -201,6 +209,11 @@ impl PaneMenuItem {
     pub fn title(self, subject: Subject) -> String {
         let what = subject.title();
         match self {
+            PaneMenuItem::OpenLink => "Open Link".to_owned(),
+            PaneMenuItem::OpenFile => "Open File".to_owned(),
+            PaneMenuItem::CopyLink => "Copy Link".to_owned(),
+            PaneMenuItem::CopyPath => "Copy Path".to_owned(),
+            PaneMenuItem::RevealInFinder => "Reveal in Finder".to_owned(),
             PaneMenuItem::Copy => "Copy".to_owned(),
             PaneMenuItem::Paste => "Paste".to_owned(),
             PaneMenuItem::SelectAll => "Select All".to_owned(),
@@ -245,7 +258,12 @@ impl PaneMenuItem {
             PaneMenuItem::Close => cmd("w"),
             PaneMenuItem::SaveOutput => cmd_shift("s"),
             PaneMenuItem::ShowChanges => cmd_shift("c"),
-            PaneMenuItem::Rename
+            PaneMenuItem::OpenLink
+            | PaneMenuItem::OpenFile
+            | PaneMenuItem::CopyLink
+            | PaneMenuItem::CopyPath
+            | PaneMenuItem::RevealInFinder
+            | PaneMenuItem::Rename
             | PaneMenuItem::EditLabels
             | PaneMenuItem::Duplicate
             | PaneMenuItem::SaveAsRole
@@ -256,11 +274,34 @@ impl PaneMenuItem {
     }
 }
 
+impl PaneMenuItem {
+    /// It acts on the link right-clicked (ADR 0151).
+    pub fn is_link(self) -> bool {
+        matches!(
+            self,
+            PaneMenuItem::OpenLink
+                | PaneMenuItem::OpenFile
+                | PaneMenuItem::CopyLink
+                | PaneMenuItem::CopyPath
+                | PaneMenuItem::RevealInFinder
+        )
+    }
+}
+
+/// What kind of link a right-click on the grid was on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuLink {
+    Url,
+    File,
+}
+
 /// What a pane's menu depends on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PaneMenuState {
     /// Copy and Paste are offered (a right-click on the grid).
     pub on_grid: bool,
+    /// The grid was right-clicked on a link: its items lead the menu.
+    pub link: Option<MenuLink>,
     /// Some text is selected (Copy is enabled).
     pub has_selection: bool,
     /// The view can scroll from the keyboard: not the alternate screen,
@@ -286,6 +327,19 @@ pub struct PaneMenuState {
 pub fn pane_menu(s: PaneMenuState) -> Vec<MenuEntry<(PaneMenuItem, bool)>> {
     let mut out = Vec::new();
     if s.on_grid {
+        let link: &[PaneMenuItem] = match s.link {
+            Some(MenuLink::Url) => &[PaneMenuItem::OpenLink, PaneMenuItem::CopyLink],
+            Some(MenuLink::File) => &[
+                PaneMenuItem::OpenFile,
+                PaneMenuItem::CopyPath,
+                PaneMenuItem::RevealInFinder,
+            ],
+            None => &[],
+        };
+        if !link.is_empty() {
+            out.extend(link.iter().map(|&i| MenuEntry::Item((i, true))));
+            out.push(MenuEntry::Separator);
+        }
         out.push(MenuEntry::Item((PaneMenuItem::Copy, s.has_selection)));
         out.push(MenuEntry::Item((PaneMenuItem::Paste, true)));
         out.push(MenuEntry::Item((PaneMenuItem::SelectAll, true)));
@@ -367,9 +421,10 @@ mod tests {
         );
     }
     use super::{
-        GroupBy, MenuEntry, PaneMenuItem as P, PaneMenuState, RowMenuItem as R, group_menu,
-        pane_menu, row_menu,
+        GroupBy, MenuEntry, MenuLink, PaneMenuItem as P, PaneMenuState, RowMenuItem as R,
+        group_menu, pane_menu, row_menu,
     };
+    use crate::core::status::Subject;
 
     #[test]
     fn the_group_menu_checks_the_current_grouping() {
@@ -467,6 +522,7 @@ mod tests {
         );
         let grid = PaneMenuState {
             on_grid: true,
+            link: None,
             has_selection: false,
             can_scroll: true,
             scrolled: false,
@@ -534,8 +590,69 @@ mod tests {
     }
 
     #[test]
+    fn link_items_lead_the_grid_menu_only_with_a_link() {
+        let grid = PaneMenuState {
+            on_grid: true,
+            ..Default::default()
+        };
+        assert_eq!(pane_menu(grid)[0], MenuEntry::Item((P::Copy, false)));
+        let url = PaneMenuState {
+            link: Some(MenuLink::Url),
+            ..grid
+        };
+        assert_eq!(
+            pane_menu(url)[..3],
+            [
+                MenuEntry::Item((P::OpenLink, true)),
+                MenuEntry::Item((P::CopyLink, true)),
+                MenuEntry::Separator
+            ]
+        );
+        let file = PaneMenuState {
+            link: Some(MenuLink::File),
+            ..grid
+        };
+        assert_eq!(
+            pane_menu(file)[..4],
+            [
+                MenuEntry::Item((P::OpenFile, true)),
+                MenuEntry::Item((P::CopyPath, true)),
+                MenuEntry::Item((P::RevealInFinder, true)),
+                MenuEntry::Separator
+            ]
+        );
+        // The header's menu never has them.
+        let header = PaneMenuState {
+            on_grid: false,
+            ..url
+        };
+        assert!(!items(&pane_menu(header)).iter().any(|(i, _)| i.is_link()));
+        let titles = [
+            P::OpenLink,
+            P::OpenFile,
+            P::CopyLink,
+            P::CopyPath,
+            P::RevealInFinder,
+        ]
+        .map(|i| i.title(Subject::Agent));
+        assert_eq!(
+            titles,
+            [
+                "Open Link",
+                "Open File",
+                "Copy Link",
+                "Copy Path",
+                "Reveal in Finder"
+            ]
+        );
+        assert!(P::Copy.title(Subject::Agent) == "Copy" && !P::Copy.is_link());
+    }
+
+    #[test]
     fn menus_never_start_or_end_with_a_separator_or_double_one() {
-        let states = (0..1024u16).map(|bits| PaneMenuState {
+        let links = [None, Some(MenuLink::Url), Some(MenuLink::File)];
+        let states = (0..3072u16).map(|bits| PaneMenuState {
+            link: links[usize::from(bits >> 10)],
             on_grid: bits & 1 != 0,
             has_selection: bits & 2 != 0,
             can_split: bits & 4 != 0,
