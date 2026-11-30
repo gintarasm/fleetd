@@ -7,7 +7,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     Action, Animation, AnimationExt, AnyElement, App, AppContext, BoxShadow, Context, Div,
     ElementId, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, point, px,
+    Render, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    point, px,
 };
 
 use super::icons;
@@ -415,6 +416,214 @@ impl RedrawTimer {
             let _ = this.update(cx, |_, cx| cx.notify());
         });
         self.0 = Some((due, task));
+    }
+}
+
+/// The label column of a settings row, the same in every Settings section
+/// (ADR 0163).
+pub const SETTING_LABEL_WIDTH: f32 = 160.0;
+
+/// One row of a settings group (ADR 0163): its label on the left; on the
+/// right the control, with its hint and then any notes (an error, a
+/// permission state) under it. Drawn with the debug selector
+/// `settings-row-<id>`.
+#[derive(IntoElement)]
+pub struct SettingRow {
+    id: SharedString,
+    label: SharedString,
+    control: AnyElement,
+    hint: Option<SharedString>,
+    notes: Vec<AnyElement>,
+    theme: Theme,
+}
+
+/// A settings row labelled `label` holding `control`.
+pub fn setting_row(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    control: impl IntoElement,
+    theme: &Theme,
+) -> SettingRow {
+    SettingRow {
+        id: id.into(),
+        label: label.into(),
+        control: control.into_any_element(),
+        hint: None,
+        notes: Vec::new(),
+        theme: *theme,
+    }
+}
+
+impl SettingRow {
+    /// What the control does, in grey under it.
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// A hint only when there is one.
+    pub fn maybe_hint(mut self, hint: Option<impl Into<SharedString>>) -> Self {
+        self.hint = hint.map(Into::into);
+        self
+    }
+
+    /// A line under the control (and its hint), e.g. why a value was not
+    /// applied.
+    pub fn note(mut self, note: impl IntoElement) -> Self {
+        self.notes.push(note.into_any_element());
+        self
+    }
+
+    /// A note only when there is one.
+    pub fn maybe_note(self, note: Option<impl IntoElement>) -> Self {
+        match note {
+            Some(n) => self.note(n),
+            None => self,
+        }
+    }
+}
+
+impl RenderOnce for SettingRow {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let id = self.id.clone();
+        let line = px(chrome::CONTROL_HEIGHT);
+        div()
+            .debug_selector(move || format!("settings-row-{id}"))
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(space::MD))
+            .child(
+                div()
+                    .w(px(SETTING_LABEL_WIDTH))
+                    .flex_none()
+                    .min_h(line)
+                    .flex()
+                    .items_center()
+                    .child(self.label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::XXS))
+                    .child(
+                        div()
+                            .min_h(line)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(self.control),
+                    )
+                    .children(self.hint.map(|h| {
+                        div()
+                            .type_style(text::SUBHEADLINE)
+                            .text_color(self.theme.tertiary)
+                            .child(h)
+                    }))
+                    .children(self.notes),
+            )
+    }
+}
+
+/// A group of settings (ADR 0163): a small-caps header, its rows in an
+/// inset box with a line between them, and a footer under the box. Any
+/// element can be a row (a role, a shortcut), not only a [`SettingRow`].
+/// Drawn with the debug selector `settings-group-<id>`.
+#[derive(IntoElement)]
+pub struct SettingGroup {
+    id: SharedString,
+    title: Option<SharedString>,
+    rows: Vec<AnyElement>,
+    footer: Vec<AnyElement>,
+    theme: Theme,
+}
+
+pub fn setting_group(id: impl Into<SharedString>, theme: &Theme) -> SettingGroup {
+    SettingGroup {
+        id: id.into(),
+        title: None,
+        rows: Vec::new(),
+        footer: Vec::new(),
+        theme: *theme,
+    }
+}
+
+impl SettingGroup {
+    /// The header over the box, drawn in small capitals.
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn row(mut self, row: impl IntoElement) -> Self {
+        self.rows.push(row.into_any_element());
+        self
+    }
+
+    pub fn rows(mut self, rows: impl IntoIterator<Item = impl IntoElement>) -> Self {
+        self.rows
+            .extend(rows.into_iter().map(IntoElement::into_any_element));
+        self
+    }
+
+    /// Grey text under the box: what the whole group does.
+    pub fn footer(mut self, text_: impl Into<SharedString>) -> Self {
+        let line = div()
+            .type_style(text::SUBHEADLINE)
+            .text_color(self.theme.tertiary)
+            .child(text_.into());
+        self.footer.push(line.into_any_element());
+        self
+    }
+
+    /// Anything under the box (a button, an error).
+    pub fn below(mut self, el: impl IntoElement) -> Self {
+        self.footer.push(el.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for SettingGroup {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let theme = self.theme;
+        let id = self.id.clone();
+        let rows = self.rows.into_iter().enumerate().map(|(i, row)| {
+            div()
+                .px(px(space::MD))
+                .py(px(space::SM))
+                .when(i > 0, |r| r.border_t_1().border_color(theme.separator))
+                .child(row)
+        });
+        div()
+            .debug_selector(move || format!("settings-group-{id}"))
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .children(self.title.map(|t| {
+                div()
+                    .px(px(space::XS))
+                    .type_style(text::SECTION)
+                    .text_color(theme.secondary)
+                    .child(SharedString::from(t.to_uppercase()))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(radius::LG))
+                    .border_1()
+                    .border_color(theme.separator)
+                    .bg(theme.field)
+                    .children(rows),
+            )
+            .children(
+                self.footer
+                    .into_iter()
+                    .map(|f| div().px(px(space::XS)).child(f)),
+            )
     }
 }
 
