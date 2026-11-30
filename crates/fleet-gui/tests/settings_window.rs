@@ -374,7 +374,8 @@ fn tab_reaches_the_switches_and_space_toggles_them(cx: &mut TestAppContext) {
     // Return does not click a switch.
     press(cx, &s, "enter");
     assert!(!config(cx, &s).confirm_kill);
-    press(cx, &s, "tab space");
+    // Confirm before killing's Reset to default, now off its default.
+    press(cx, &s, "tab tab space");
     assert!(config(cx, &s).notifications);
 }
 
@@ -965,4 +966,267 @@ fn open_config_opens_the_file_in_the_editor(cx: &mut TestAppContext) {
         &["zed".to_owned(), path]
     );
     assert!(load_config(dir.path()).is_ok());
+}
+
+/// `selector` is drawn. Only a positive check: gpui 0.2.2 keeps a frame's
+/// debug bounds after the element is gone, so absence is asserted on the
+/// state instead.
+fn drawn(cx: &mut TestAppContext, s: &Setup, selector: &'static str) -> bool {
+    let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+    vcx.run_until_parked();
+    vcx.debug_bounds(selector).is_some()
+}
+
+/// Reset to default (#259): ↺ shows only off the default; it removes the
+/// key from `[gui]`, keeps the comments, and the default applies live.
+#[gpui::test]
+fn reset_removes_the_key_and_restores_the_default_live(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "# mine\n[gui]\n# big text\nfont_size = 15 # big\nblur = 20\neditor = \"zed\"\n",
+    )
+    .unwrap();
+    let s = setup(cx, dir.path(), load_config(dir.path()).unwrap());
+    show(cx, &s, "settings-section-Terminal");
+    let view = s.settings.root(cx).unwrap();
+    let shows_reset =
+        |cx: &mut TestAppContext, key: &str| view.read_with(cx, |w, cx| w.shows_reset(key, cx));
+    assert!(drawn(cx, &s, "reset-font_size"));
+    assert!(shows_reset(cx, "font_size"));
+    assert!(!shows_reset(cx, "font_family"), "at its default");
+    click(cx, &s, "reset-font_size");
+    assert_eq!(config(cx, &s).font_size, 13.0);
+    let pane = s.app.read_with(cx, |a, _| a.focused());
+    let size = s.app.read_with(cx, |a, cx| {
+        a.pane_view(pane).expect("pane").read(cx).font_size()
+    });
+    assert_eq!(size, 13.0, "the open pane follows at once");
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(!text.contains("font_size"), "{text}");
+    assert!(text.contains("# mine"), "{text}");
+    assert!(text.contains("# big text"), "{text}");
+    assert!(text.contains("blur = 20"), "{text}");
+    assert!(!shows_reset(cx, "font_size"), "back at its default");
+
+    // A field shows the default text.
+    show(cx, &s, "settings-section-Agents");
+    click(cx, &s, "reset-editor");
+    assert_eq!(config(cx, &s).editor, "");
+    let shown = view.read_with(cx, |w, cx| w.field_text(TextSetting::Editor, cx));
+    assert_eq!(shown, "");
+    assert_eq!(load_config(dir.path()).unwrap().blur, 20.0);
+    assert!(
+        !std::fs::read_to_string(dir.path().join("config.toml"))
+            .unwrap()
+            .contains("editor")
+    );
+}
+
+/// Escape in a field with unsaved text puts the saved text back and
+/// writes nothing, not even when the field then loses focus (#259).
+#[gpui::test]
+fn escape_in_a_dirty_field_reverts_and_writes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Agents");
+    let view = s.settings.root(cx).unwrap();
+    let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+    vcx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |w, cx| {
+            w.focus_field(TextSetting::DefaultCommand, window, cx);
+            w.set_field_text(TextSetting::DefaultCommand, "codex 'open".into(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let shown = view.read_with(&vcx, |w, cx| w.field_text(TextSetting::DefaultCommand, cx));
+    assert_eq!(shown, "claude");
+    // Focus leaves the field: its commit changes nothing.
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| w.focus_field(TextSetting::Editor, window, cx));
+    });
+    vcx.run_until_parked();
+    assert!(!dir.path().join("config.toml").exists());
+    assert_eq!(config(cx, &s).default_command, ["claude"]);
+    assert_eq!(
+        view.read_with(cx, |w, _| w.saved_mark()),
+        None,
+        "nothing was saved"
+    );
+}
+
+/// A field that applies a new value shows ✓ Saved beside it for a moment;
+/// a commit that changed nothing (a click elsewhere) shows nothing (#259).
+#[gpui::test]
+fn a_field_shows_saved_briefly_after_it_applies(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Agents");
+    let view = s.settings.root(cx).unwrap();
+    view.update(cx, |w, cx| w.commit(TextSetting::Editor, cx));
+    assert_eq!(view.read_with(cx, |w, _| w.saved_mark()), None);
+    view.update(cx, |w, cx| {
+        w.set_field_text(TextSetting::Editor, "zed".into(), cx);
+        w.commit(TextSetting::Editor, cx);
+    });
+    assert_eq!(
+        view.read_with(cx, |w, _| w.saved_mark()),
+        Some(TextSetting::Editor)
+    );
+    assert!(drawn(cx, &s, "saved-Editor"));
+    cx.executor()
+        .advance_clock(fleet_gui::app::settings_saved_for());
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |w, _| w.saved_mark()), None);
+}
+
+/// A switch or pill that cannot be saved says why on its own row, not
+/// under the pane (#259).
+#[gpui::test]
+fn switch_and_pill_errors_show_on_their_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    // A file that does not parse cannot be written back.
+    std::fs::write(dir.path().join("config.toml"), "[gui\n").unwrap();
+    click(cx, &s, "switch-confirm-kill");
+    let view = s.settings.root(cx).unwrap();
+    let error = |cx: &mut TestAppContext, key: &'static str| {
+        view.read_with(cx, |w, _| w.row_error(key).map(str::to_owned))
+    };
+    assert!(error(cx, "confirm_kill").is_some());
+    assert!(config(cx, &s).confirm_kill, "not applied");
+    assert!(drawn(cx, &s, "settings-row-error-confirm_kill"));
+    assert_eq!(
+        view.read_with(cx, |w, _| w.error().map(str::to_owned)),
+        None
+    );
+    show(cx, &s, "settings-section-Appearance");
+    click(cx, &s, "theme-Dark");
+    assert!(error(cx, "theme").is_some());
+    assert!(drawn(cx, &s, "settings-row-error-theme"));
+    assert_eq!(error(cx, "confirm_kill"), None, "one error at a time");
+    std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+    click(cx, &s, "theme-Dark");
+    assert_eq!(error(cx, "theme"), None);
+}
+
+/// Every disabled Appearance control says why, by the system flags (#259):
+/// Reduce Transparency turns off Glass, Blur and Opacity; before macOS 26
+/// Glass is off; glass over the whole window turns Blur off while Window
+/// opacity stays on and says it sets the panes under the glass (#270).
+#[gpui::test]
+fn disabled_controls_say_why(cx: &mut TestAppContext) {
+    use fleet_gui::core::settings::{
+        GLASS_BLUR_NOTE, GLASS_OPACITY_HINT, NO_GLASS_NOTE, REDUCE_TRANSPARENCY_NOTE, SystemFlags,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[gui]\nglass = \"window\"\n",
+    )
+    .unwrap();
+    let s = setup(cx, dir.path(), load_config(dir.path()).unwrap());
+    show(cx, &s, "settings-section-Appearance");
+    let view = s.settings.root(cx).unwrap();
+    let set = |cx: &mut TestAppContext, flags: SystemFlags| {
+        view.update(cx, |w, cx| w.set_system_flags(flags, cx));
+    };
+    let reason = |cx: &mut TestAppContext, control: &'static str| {
+        view.read_with(cx, |w, cx| w.off_reason(control, cx))
+    };
+    let modern = SystemFlags {
+        glass_available: true,
+        ..SystemFlags::default()
+    };
+
+    // Reduce Transparency: all three off, each saying so.
+    set(
+        cx,
+        SystemFlags {
+            reduce_transparency: true,
+            ..modern
+        },
+    );
+    for control in ["glass", "blur", "opacity"] {
+        assert_eq!(reason(cx, control), Some(REDUCE_TRANSPARENCY_NOTE));
+    }
+    assert!(drawn(cx, &s, "settings-hint-blur"));
+    assert!(drawn(cx, &s, "settings-hint-opacity"));
+    click_slider(cx, &s, "blur-slider", 1.0);
+    click_slider(cx, &s, "opacity-slider", 1.0);
+    click(cx, &s, "glass-Off");
+    let c = config(cx, &s);
+    assert_eq!((c.blur, c.window_opacity), (40.0, 0.84), "off: no change");
+    assert_eq!(c.glass, GlassChoice::Window);
+
+    // Before macOS 26: Glass is off; the blur is used, so Blur is on.
+    set(cx, SystemFlags::default());
+    assert_eq!(reason(cx, "glass"), Some(NO_GLASS_NOTE));
+    assert_eq!(reason(cx, "blur"), None);
+    click(cx, &s, "glass-Off");
+    assert_eq!(config(cx, &s).glass, GlassChoice::Window);
+    click_slider(cx, &s, "blur-slider", 1.0);
+    assert_eq!(config(cx, &s).blur, 80.0);
+
+    // Glass over the window: Blur off; Opacity on, with what it sets.
+    set(cx, modern);
+    assert_eq!(reason(cx, "glass"), None);
+    assert_eq!(reason(cx, "blur"), Some(GLASS_BLUR_NOTE));
+    assert_eq!(reason(cx, "opacity"), None);
+    assert_eq!(
+        view.read_with(cx, |w, cx| w.opacity_hint(cx)),
+        Some(GLASS_OPACITY_HINT)
+    );
+    assert!(drawn(cx, &s, "settings-hint-opacity"));
+    click_slider(cx, &s, "blur-slider", 0.0);
+    assert_eq!(config(cx, &s).blur, 80.0, "Blur is off");
+    click_slider(cx, &s, "opacity-slider", 1.0);
+    assert_eq!(config(cx, &s).window_opacity, 1.0, "Opacity stays on");
+    click(cx, &s, "glass-Off");
+    assert_eq!(config(cx, &s).glass, GlassChoice::Off);
+    assert_eq!(reason(cx, "blur"), None);
+}
+
+/// A click on any field focuses it and typing goes into it: the window's
+/// own mouse-down (which ends editing elsewhere) does not take the focus
+/// back (#259, as #276 did for the Keys filter).
+#[gpui::test]
+fn a_click_focuses_each_field_and_typing_goes_in(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    let view = s.settings.root(cx).unwrap();
+    for (section, which, selector) in [
+        (
+            "settings-section-Terminal",
+            TextSetting::FontFamily,
+            "field-FontFamily",
+        ),
+        (
+            "settings-section-Agents",
+            TextSetting::DefaultCommand,
+            "field-DefaultCommand",
+        ),
+        (
+            "settings-section-Agents",
+            TextSetting::DefaultDir,
+            "field-DefaultDir",
+        ),
+        (
+            "settings-section-Agents",
+            TextSetting::Editor,
+            "field-Editor",
+        ),
+    ] {
+        show(cx, &s, section);
+        click(cx, &s, selector);
+        let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+        vcx.update(|window, _| window.activate_window());
+        vcx.simulate_input("x");
+        vcx.run_until_parked();
+        let text = view.read_with(&vcx, |w, cx| w.field_text(which, cx));
+        assert!(text.ends_with('x'), "{which:?}: {text:?}");
+    }
 }
