@@ -133,20 +133,21 @@ pub fn glass_tint(tokens: &Tokens, backdrop: Backdrop) -> Rgba {
     }
 }
 
-/// The pane cards' alpha over window glass (ADR 0161): from
-/// `GLASS_CARD_MIN` at the lowest Window opacity setting up to opaque at
-/// the highest, so the glass shows through the terminal and the setting
-/// still means "how much the window hides the desktop".
+/// The pane cards' alpha over window glass (ADR 0161, 0174): none up to
+/// the default Window opacity, so the glass shows through the terminal
+/// exactly as through the sidebar (which has no fill of its own there),
+/// then eased in (quadratic) up to opaque at the highest setting, for
+/// those who want more solid panes.
 pub fn glass_card_alpha(window_opacity: f32) -> f32 {
-    use super::settings::{OPACITY_MAX, OPACITY_MIN};
-    let o = window_opacity.clamp(OPACITY_MIN, OPACITY_MAX);
-    let t = (o - OPACITY_MIN) / (OPACITY_MAX - OPACITY_MIN);
-    GLASS_CARD_MIN + (1.0 - GLASS_CARD_MIN) * t
+    use super::settings::{DEFAULT_OPACITY, OPACITY_MAX};
+    let o = window_opacity.clamp(DEFAULT_OPACITY, OPACITY_MAX);
+    let t = (o - DEFAULT_OPACITY) / (OPACITY_MAX - DEFAULT_OPACITY);
+    GLASS_CARD_FLOOR + (1.0 - GLASS_CARD_FLOOR) * t * t
 }
 
-/// The card alpha at the lowest Window opacity setting: the lowest that
-/// keeps text on a card at WCAG AA over a white or a black desktop.
-pub const GLASS_CARD_MIN: f32 = 0.62;
+/// The card alpha over window glass at and below the default Window
+/// opacity: the sidebar's fill there, none (#290).
+pub const GLASS_CARD_FLOOR: f32 = 0.0;
 
 /// The theme's tokens (already at `[gui] window_opacity`) for the window's
 /// backdrop: opaque under Reduce Transparency, translucent cards over
@@ -409,11 +410,25 @@ mod tests {
     }
 
     #[test]
+    fn at_the_default_the_glass_card_is_as_clear_as_the_sidebar() {
+        use crate::core::settings::{DEFAULT_OPACITY, OPACITY_MIN};
+        // #290: under window glass the sidebar has no fill of its own
+        // (`Backdrop::tint`), so the cards have none either.
+        assert!(!Backdrop::GlassWindow.tint().chrome);
+        assert_eq!(glass_card_alpha(DEFAULT_OPACITY), GLASS_CARD_FLOOR);
+        assert_eq!(GLASS_CARD_FLOOR, 0.0);
+        // Below the default too: the setting only ever adds fill.
+        assert_eq!(glass_card_alpha(OPACITY_MIN), GLASS_CARD_FLOOR);
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let t = tokens_for(appearance, Backdrop::GlassWindow, DEFAULT_OPACITY);
+            assert_eq!(t.card.a, 0.0, "{appearance:?}");
+        }
+    }
+
+    #[test]
     fn the_glass_card_alpha_follows_the_opacity_setting() {
         use crate::core::settings::{DEFAULT_OPACITY, OPACITY_MAX, OPACITY_MIN};
-        let d = glass_card_alpha(DEFAULT_OPACITY);
-        assert!((0.6..=0.76).contains(&d), "default {d}");
-        assert_eq!(glass_card_alpha(OPACITY_MAX), 1.0);
+        assert_eq!(glass_card_alpha(OPACITY_MAX), 1.0, "the maximum is opaque");
         let mut last = 0.0;
         let mut o = OPACITY_MIN;
         while o <= OPACITY_MAX + 1e-6 {
@@ -422,45 +437,74 @@ mod tests {
             last = a;
             o += 0.02;
         }
+        // Eased in: half way up the range the cards are still mostly
+        // clear, so a step above the default keeps most of the glass.
+        let mid = glass_card_alpha((DEFAULT_OPACITY + OPACITY_MAX) / 2.0);
+        assert!(mid > 0.0 && mid < 0.5, "mid {mid}");
         // Out-of-range settings are clamped like the window tint.
-        assert_eq!(glass_card_alpha(0.0), glass_card_alpha(OPACITY_MIN));
+        assert_eq!(glass_card_alpha(0.0), GLASS_CARD_FLOOR);
         assert_eq!(glass_card_alpha(2.0), 1.0);
     }
 
+    /// The desktops the contrast model puts behind the glass.
+    const DESKTOPS: [Rgba; 2] = [
+        Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 1.0,
+        },
+        Rgba {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 1.0,
+        },
+    ];
+
     #[test]
-    fn text_on_a_glass_card_stays_readable_over_any_desktop() {
+    fn text_on_a_glass_card_reads_at_least_as_well_as_the_sidebar() {
+        // #290 (ADR 0174): the glass is modelled as its tint over a plain
+        // white or black desktop. That model misses AppKit's own fill in
+        // the key window, so it cannot promise AA for anything on bare
+        // glass, the sidebar included. What it can promise is that the
+        // panes never read worse than the sidebar the owner accepts.
         use crate::core::settings::{OPACITY_MAX, OPACITY_MIN};
         use crate::core::theme::contrast;
-        let desktops = [
-            Rgba {
-                r: 255,
-                g: 255,
-                b: 255,
-                a: 1.0,
-            },
-            Rgba {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 1.0,
-            },
-        ];
         for appearance in [Appearance::Dark, Appearance::Light] {
             let mut o = OPACITY_MIN;
             while o <= OPACITY_MAX + 1e-6 {
                 let t = tokens_for(appearance, Backdrop::GlassWindow, o);
-                // The glass over the desktop (modelled as its tint over
-                // the plain desktop), then the card over the glass.
-                for desktop in desktops {
+                for desktop in DESKTOPS {
                     let glass = glass_tint(&t, Backdrop::GlassWindow).over(desktop);
                     let card = t.card.over(glass);
                     let fg = Rgba::from_palette(t.palette.fg, 1.0);
-                    let c = contrast(fg, card);
-                    assert!(c >= 4.5, "{appearance:?} at {o}: terminal text {c:.2}");
-                    let c = contrast(t.text, card);
-                    assert!(c >= 4.5, "{appearance:?} at {o}: text {c:.2}");
+                    for (name, ink) in [("terminal text", fg), ("text", t.text)] {
+                        // The same colour on the sidebar's bare glass. The
+                        // card may not make it worse, unless both read at
+                        // AA anyway (a dark card over a black desktop).
+                        let bar = contrast(ink, glass).min(4.5);
+                        let c = contrast(ink, card);
+                        assert!(c >= bar, "{appearance:?} at {o}: {name} {c:.2} < {bar:.2}");
+                    }
                 }
                 o += 0.02;
+            }
+        }
+    }
+
+    #[test]
+    fn at_the_maximum_glass_cards_keep_aa_over_any_desktop() {
+        use crate::core::settings::OPACITY_MAX;
+        use crate::core::theme::contrast;
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let t = tokens_for(appearance, Backdrop::GlassWindow, OPACITY_MAX);
+            for desktop in DESKTOPS {
+                let glass = glass_tint(&t, Backdrop::GlassWindow).over(desktop);
+                let card = t.card.over(glass);
+                let fg = Rgba::from_palette(t.palette.fg, 1.0);
+                assert!(contrast(fg, card) >= 4.5, "{appearance:?} terminal text");
+                assert!(contrast(t.text, card) >= 4.5, "{appearance:?} text");
             }
         }
     }
