@@ -2,6 +2,8 @@
 
 **Status:** accepted · 2026-11-30 (UI Improvements 3, issues #254 and #264)
 
+**Amended by:** [0174](0174-window-glass-clear-pane-cards.md): the cards have no fill up to the default Window opacity (as the sidebar), and the contrast test is a parity test with the sidebar.
+
 **Amends:** [0049](0049-gui-liquid-glass.md) (the glass tint under `window`, and the pane cards over window glass).
 
 ## Context
