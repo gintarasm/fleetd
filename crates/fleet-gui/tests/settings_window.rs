@@ -650,10 +650,11 @@ fn gui_config_fields() -> &'static [&'static str] {
 fn every_gui_config_field_has_a_control(cx: &mut TestAppContext) {
     const LEFT_OUT: [&str; 1] = ["presets"];
     // The field, the section that shows it, and its row.
-    const CONTROLS: [(&str, &str, &str); 19] = [
+    const CONTROLS: [(&str, &str, &str); 20] = [
         ("confirm_kill", "General", "confirm-kill"),
         ("notifications", "General", "notifications"),
         ("celebrate", "General", "celebrate"),
+        ("agent_clipboard", "General", "agent-clipboard"),
         ("focus_mode", "General", "focus-mode"),
         ("reduce_motion", "General", "motion"),
         ("theme", "Appearance", "theme"),

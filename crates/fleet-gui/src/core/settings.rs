@@ -263,6 +263,7 @@ pub enum Change {
     /// `[gui] agent_emoji`: agents are marked with their emoji, not their
     /// colour (ADR 0064).
     AgentEmoji(bool),
+    AgentClipboard(bool),
 }
 
 /// Rounds to two decimals, so repeated steps do not drift.
@@ -312,6 +313,7 @@ impl Change {
             Change::Glass(v) => set(&mut c.glass, v, "glass"),
             Change::Editor(v) => set(&mut c.editor, v.trim().to_owned(), "editor"),
             Change::AgentEmoji(v) => set(&mut c.agent_emoji, v, "agent_emoji"),
+            Change::AgentClipboard(v) => set(&mut c.agent_clipboard, v, "agent_clipboard"),
         }
     }
 }
@@ -349,6 +351,7 @@ fn value_of(c: &GuiConfig, key: &str) -> Option<toml_edit::Value> {
         "glass" => c.glass.as_str().into(),
         "editor" => c.editor.as_str().into(),
         "agent_emoji" => c.agent_emoji.into(),
+        "agent_clipboard" => c.agent_clipboard.into(),
         _ => return None,
     })
 }
