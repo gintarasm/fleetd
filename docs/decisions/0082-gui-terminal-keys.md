@@ -24,6 +24,6 @@ A terminal pane could only be scrolled back with the trackpad (⇧PageUp went to
 ## Consequences
 
 - Select All covers loaded history only (up to the cap); older lines are on the node, in `fleet history`.
-- As with any selection that touches the grid, output from the agent drops it: in a pane whose agent is printing, ⌘A then ⌘C must come before the next output.
+- ~~As with any selection that touches the grid, output from the agent drops it: in a pane whose agent is printing, ⌘A then ⌘C must come before the next output.~~ Superseded by [0150](0150-selection-survives-output.md): output keeps a selection unless it changes the selected text.
 - No new work on the render path: everything runs on the key press.
 - "Clear to here" from the context menu (clear history above a clicked line) is not done.
