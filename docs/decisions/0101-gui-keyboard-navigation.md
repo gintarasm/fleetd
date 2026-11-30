@@ -1,6 +1,6 @@
 # 0101 — GUI: keyboard navigation in sheets and Settings
 
-**Status:** accepted · 2026-11-23 (issue #140)
+**Status:** accepted · 2026-11-23 (issue #140) · amended by [0163](0163-gui-settings-layout.md): the Settings sections are a sidebar (one stop; ↑ ↓, ⌘[ ⌘]), no longer a segmented control.
 
 Builds on the sheets ([0031](0031-native-look.md)) and the Settings window ([0044](0044-gui-settings-window.md)).
 

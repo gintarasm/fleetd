@@ -188,12 +188,19 @@ impl<'de> Deserialize<'de> for OptionAsMeta {
     }
 }
 
-/// A section of the Settings window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A section of the Settings window, in its sidebar's order (ADR 0163).
+/// Saved by name in `gui-state.toml` as the last one shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Section {
+    /// The app's behaviour: kill confirmation, notifications, motion.
     #[default]
+    General,
+    /// The window's look.
     Appearance,
-    Behaviour,
+    /// The panes' font, cursor and keyboard.
+    Terminal,
+    /// What new agents start with.
     Agents,
     /// The roles the daemon lists, read-only (ADR 0135).
     Roles,
@@ -203,9 +210,10 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
+        Section::General,
         Section::Appearance,
-        Section::Behaviour,
+        Section::Terminal,
         Section::Agents,
         Section::Roles,
         Section::Projects,
@@ -214,13 +222,20 @@ impl Section {
 
     pub fn title(self) -> &'static str {
         match self {
+            Section::General => "General",
             Section::Appearance => "Appearance",
-            Section::Behaviour => "Behaviour",
+            Section::Terminal => "Terminal",
             Section::Agents => "Agents",
             Section::Roles => "Roles",
             Section::Projects => "Projects",
             Section::Keys => "Keys",
         }
+    }
+
+    /// The section `step` places from this one in the sidebar, stopping
+    /// at either end (↑ / ↓ and ⌘[ / ⌘]).
+    pub fn step(self, step: i32) -> Section {
+        super::keyboard_nav::step_choice(&Section::ALL, self, step).unwrap_or(self)
     }
 }
 

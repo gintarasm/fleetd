@@ -1,13 +1,15 @@
-//! Message lines in the graph view (ADRs 0089, 0106): routes them (once
-//! per layout or pair-set change, [`RouteCache`]), groups them into a few
-//! paths per frame, tracks what the pointer is over, and draws the hovered
-//! line's tooltip and the legend. Kept out of `graph_view.rs`, which only
-//! calls in.
+//! Message lines in the graph view (ADRs 0089, 0106, 0164): routes them
+//! (once per layout or pair-set change, [`RouteCache`]), groups them into a
+//! few paths per frame, tracks what the pointer is over, and draws the
+//! count badges, the hovered line's tooltip and the legend. Kept out of
+//! `graph_view.rs`, which only calls in.
 //!
-//! Hovering a line highlights it and both its cards and shows who wrote to
-//! whom, what and when; a click on it selects the sender. Hovering a card
-//! dims the lines that do not touch it. A card always wins over a line
-//! ([`hover_at`]), so line hover and card hover never overlap.
+//! A pair is one line: a parent↔child pair lights its tree edge, any other
+//! pair has a curve. Hovering a line (lit edge or curve) highlights it and
+//! both its cards and shows who wrote to whom, what and when; a click on it
+//! selects the newest message's sender. Hovering a card dims the lines that
+//! do not touch it. A card always wins over a line ([`hover_at`]), so line
+//! hover and card hover never overlap.
 
 use gpui::{
     AnyElement, BorderStyle, Bounds, Hsla, InteractiveElement, IntoElement, ParentElement,
@@ -18,7 +20,7 @@ use super::theme::{Theme, Typography};
 use crate::core::graph_layout::{GraphLayout, Viewport};
 use crate::core::layout::Rect;
 use crate::core::message_lines::{
-    self, Edge, HIT_PX, Hover, Pair, RouteCache, STEPS, hover_at, in_view, recent_pairs,
+    self, Edge, HIT_PX, Hover, Pair, RouteCache, STEPS, Shape, hover_at, in_view, recent_pairs,
 };
 use crate::core::style::{radius, space, text};
 
@@ -26,6 +28,13 @@ use crate::core::style::{radius, space, text};
 const DIM: f32 = 0.12;
 /// Around a hovered line's cards, in world units.
 const RING: f32 = 3.0;
+/// Stroke widths in world units: a curve is thinner than a tree edge (1.5);
+/// a lit edge is a little wider, so it covers the grey edge under it.
+const CURVE_W: f32 = 1.25;
+const LIT_W: f32 = 2.0;
+const HOVER_W: f32 = 2.5;
+/// The count badge's height, in world units.
+const BADGE_H: f32 = 14.0;
 /// The tooltip's offset from the pointer, in screen pixels.
 const TIP_OFFSET: (f32, f32) = (12.0, 16.0);
 
@@ -50,19 +59,31 @@ struct Group {
     width: f32,
 }
 
+/// A pair's count, on its line.
+struct Badge {
+    key: (u64, u64),
+    /// Its centre, area coordinates.
+    at: (f32, f32),
+    count: usize,
+    opacity: f32,
+}
+
 /// One frame's lines in area coordinates, ready for the canvas.
 pub(super) struct LinePaint {
     /// A handful: one `paint_path` each.
     groups: Vec<Group>,
     /// The hovered line's two cards.
     rings: Vec<Rect>,
+    badges: Vec<Badge>,
+    zoom: f32,
 }
 
 impl GraphLines {
     /// The lines to paint this frame: recent pairs between cards the
     /// layout has (`generation` changes with the layout), culled to `view`
-    /// (world), one path per fade step, plus a dimmed one while a card is
-    /// hovered and a bright one for the hovered line.
+    /// (world), one path per fade step and shape, plus a dimmed one while a
+    /// card is hovered and a bright one for the hovered line; and their
+    /// count badges.
     pub fn prepare(
         &mut self,
         generation: usize,
@@ -74,32 +95,48 @@ impl GraphLines {
     ) -> LinePaint {
         self.pairs = recent_pairs(edges, now_ms, &|id| layout.card(id).is_some());
         let routes = self.cache.get(generation, layout, &self.pairs);
-        if let Some(Hover::Line { from, to }) = self.hover
-            && !routes.iter().any(|r| (r.from, r.to) == (from, to))
+        if let Some(Hover::Line { a, b }) = self.hover
+            && !routes.iter().any(|r| r.key() == (a, b))
         {
             // Its line expired.
             self.hover = None;
         }
-        // Fade steps, then dimmed, then the hovered line on top.
-        let mut groups: Vec<Vec<Polyline>> = vec![Vec::new(); STEPS + 2];
+        // Per shape: fade steps, then dimmed; then the hovered line on top.
+        let mut groups: Vec<Vec<Polyline>> = vec![Vec::new(); 2 * (STEPS + 1) + 1];
+        let hovered = 2 * (STEPS + 1);
+        let mut badges = Vec::new();
         for r in in_view(routes, view) {
-            let Some(pair) = self.pairs.iter().find(|p| (p.from, p.to) == (r.from, r.to)) else {
+            let Some(pair) = self.pairs.iter().find(|p| p.key() == r.key()) else {
                 continue;
             };
-            let group = match self.hover {
-                Some(Hover::Line { from, to }) if (from, to) == (r.from, r.to) => STEPS + 1,
-                Some(Hover::Card(c)) if c != r.from && c != r.to => STEPS,
-                _ => pair.step,
+            let shape = match r.shape {
+                Shape::Curve => 0,
+                Shape::LitEdge => STEPS + 1,
+            };
+            let (group, opacity) = match self.hover {
+                Some(Hover::Line { a, b }) if (a, b) == r.key() => (hovered, 1.0),
+                Some(Hover::Card(c)) if c != r.a && c != r.b => (shape + STEPS, DIM),
+                _ => (shape + pair.step, message_lines::opacity_of(pair.step)),
             };
             let screen = |p: &(f32, f32)| vp.to_screen(*p);
             groups[group].push(r.points.iter().map(screen).collect());
-            for b in &r.barbs {
-                groups[group].push(b.iter().map(screen).collect());
+            for (arrow, on) in r.arrows.iter().zip([pair.to_a, pair.to_b]) {
+                if on {
+                    for b in arrow {
+                        groups[group].push(b.iter().map(screen).collect());
+                    }
+                }
             }
+            badges.push(Badge {
+                key: r.key(),
+                at: vp.to_screen(r.badge),
+                count: pair.count,
+                opacity,
+            });
         }
         let mut rings = Vec::new();
-        if let Some(Hover::Line { from, to }) = self.hover {
-            for id in [from, to] {
+        if let Some(Hover::Line { a, b }) = self.hover {
+            for id in [a, b] {
                 if let Some(c) = layout.card(id) {
                     let r = &c.rect;
                     rings.push(vp.rect_to_screen(&Rect {
@@ -118,13 +155,21 @@ impl GraphLines {
             width,
         };
         let mut out = Vec::new();
-        for (step, g) in groups.iter_mut().enumerate().take(STEPS).rev() {
-            out.push(group(g, message_lines::opacity_of(step), 1.25));
+        for (shape, width) in [(0, CURVE_W), (STEPS + 1, LIT_W)] {
+            out.push(group(&mut groups[shape + STEPS], DIM, width));
+            for step in (0..STEPS).rev() {
+                let opacity = message_lines::opacity_of(step);
+                out.push(group(&mut groups[shape + step], opacity, width));
+            }
         }
-        out.push(group(&mut groups[STEPS], DIM, 1.25));
-        out.push(group(&mut groups[STEPS + 1], 1.0, 2.25));
+        out.push(group(&mut groups[hovered], 1.0, HOVER_W));
         out.retain(|g| !g.lines.is_empty());
-        LinePaint { groups: out, rings }
+        LinePaint {
+            groups: out,
+            rings,
+            badges,
+            zoom: vp.zoom,
+        }
     }
 
     /// The pointer moved to `at` (area coordinates). True when what it is
@@ -149,12 +194,19 @@ impl GraphLines {
         self.hover.take().is_some() && !self.cache.routes().is_empty()
     }
 
-    /// The hovered line: `(sender, recipient)`.
+    /// The hovered line's pair: `(a, b)`, `a < b`.
     pub fn hovered_line(&self) -> Option<(u64, u64)> {
         match self.hover {
-            Some(Hover::Line { from, to }) => Some((from, to)),
+            Some(Hover::Line { a, b }) => Some((a, b)),
             _ => None,
         }
+    }
+
+    /// The sender of the hovered line's newest message (a click selects
+    /// it).
+    pub fn hovered_sender(&self) -> Option<u64> {
+        let key = self.hovered_line()?;
+        self.pairs.iter().find(|p| p.key() == key).map(|p| p.from)
     }
 
     /// The hovered line's tooltip, near the pointer.
@@ -164,12 +216,12 @@ impl GraphLines {
         now_ms: i64,
         theme: &Theme,
     ) -> Option<AnyElement> {
-        let (from, to) = self.hovered_line()?;
-        let pair = self.pairs.iter().find(|p| (p.from, p.to) == (from, to))?;
-        let label = message_lines::tooltip(&name(from), &name(to), pair, now_ms);
+        let (a, b) = self.hovered_line()?;
+        let pair = self.pairs.iter().find(|p| p.key() == (a, b))?;
+        let label = message_lines::tooltip(name, pair, now_ms);
         Some(
             div()
-                .debug_selector(move || format!("graph-line-tip-{from}-{to}"))
+                .debug_selector(move || format!("graph-line-tip-{a}-{b}"))
                 .absolute()
                 .left(px(self.anchor.0 + TIP_OFFSET.0))
                 .top(px(self.anchor.1 + TIP_OFFSET.1))
@@ -190,6 +242,39 @@ impl GraphLines {
 }
 
 impl LinePaint {
+    /// The count badges: small accent pills on the lines, above the cards.
+    pub fn badges(&self, theme: &Theme) -> Vec<AnyElement> {
+        let z = self.zoom;
+        let (h, size) = (BADGE_H * z, text::CAPTION.size * 0.85 * z);
+        self.badges
+            .iter()
+            .map(|b| {
+                let (a, bb) = b.key;
+                let label = SharedString::from(b.count.to_string());
+                let w = h.max(size * 0.62 * label.len() as f32 + h * 0.6);
+                div()
+                    .debug_selector(move || format!("graph-line-badge-{a}-{bb}"))
+                    .absolute()
+                    .left(px(b.at.0 - w / 2.0))
+                    .top(px(b.at.1 - h / 2.0))
+                    .w(px(w))
+                    .h(px(h))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(h / 2.0))
+                    .bg(theme.accent)
+                    .opacity(b.opacity)
+                    .text_size(px(size))
+                    .line_height(px(h))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.on_accent)
+                    .child(label)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     /// Paints the lines and the hovered line's card rings; `o` is the
     /// area's origin, `z` the zoom. A few `paint_path` calls.
     pub fn paint(&self, o: Point<Pixels>, z: f32, colour: Hsla, window: &mut Window) {
