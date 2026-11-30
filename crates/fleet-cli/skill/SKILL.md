@@ -169,8 +169,8 @@ is the protocol all roles share:
 - **One purpose.** If your task needs another kind of work (a review, log
   analysis, CI watching, a spec), find its role with `fleet role list` and
   spawn it instead of doing it yourself. Pick the model at spawn with
-  `fleet spawn --role <r> --model <m> [--var k=v] "<task>"` (`--model` needs
-  a fleetd with #277; on an older one leave it out).
+  `fleet spawn --role <r> --model <m> [--var k=v] "<task>"`; the model must
+  be one the role lists (`fleet role show <r>`), and the first is the default.
 - **Result.** Every role ends the same way: `fleet report done "<one line>"`,
   then `fleet message parent "<verdict>; <where>"`. The verdict is one of
   `approve`, `changes: N`, `cause: …` or `PR: <url>`; where is the full
