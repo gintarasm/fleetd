@@ -216,10 +216,12 @@ pub fn bind_keys(cx: &mut App) {
         // the pane lets these through to the program.
         KeyBinding::new("shift-pageup", ScrollPageUp, Some(TERMINAL_CONTEXT)),
         KeyBinding::new("shift-pagedown", ScrollPageDown, Some(TERMINAL_CONTEXT)),
-        KeyBinding::new("cmd-up", ScrollToTop, Some(TERMINAL_CONTEXT)),
+        // ⌘↑ and ⌘↓ last, so they are the ones shown (not every keyboard
+        // has Home and End).
         KeyBinding::new("cmd-home", ScrollToTop, Some(TERMINAL_CONTEXT)),
-        KeyBinding::new("cmd-down", ScrollToBottom, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("cmd-up", ScrollToTop, Some(TERMINAL_CONTEXT)),
         KeyBinding::new("cmd-end", ScrollToBottom, Some(TERMINAL_CONTEXT)),
+        KeyBinding::new("cmd-down", ScrollToBottom, Some(TERMINAL_CONTEXT)),
         // The pane's history and grid; a text field's own ⌘A wins inside it.
         KeyBinding::new("cmd-a", SelectAll, Some(TERMINAL_CONTEXT)),
         // This view's history only; the agent and the node keep theirs.
@@ -287,6 +289,25 @@ pub fn shortcut(action: &dyn Action, cx: &App) -> Option<String> {
     let binding = keymap.bindings_for_action(action).last()?;
     let strokes: Vec<String> = binding.keystrokes().iter().map(|k| k.unparse()).collect();
     Some(shortcuts::key_glyphs(&strokes.join(" ")))
+}
+
+/// [`shortcut`] for the actions named `name` (`fleet::SplitDown`): one
+/// action's keys, or the first's and the last's of actions that differ by
+/// their data only (`SelectTab`: `⌥⌘1 – ⌥⌘9`). `None` when none is bound.
+pub fn shortcuts_named(name: &str, cx: &App) -> Option<String> {
+    let mut actions: Vec<Box<dyn Action>> = Vec::new();
+    for binding in cx.key_bindings().borrow().bindings() {
+        let action = binding.action();
+        if action.name() == name && !actions.iter().any(|a| a.partial_eq(action)) {
+            actions.push(action.boxed_clone());
+        }
+    }
+    let first = shortcut(actions.first()?.as_ref(), cx)?;
+    match actions.as_slice() {
+        [_] => Some(first),
+        [.., last] => Some(format!("{first} – {}", shortcut(last.as_ref(), cx)?)),
+        [] => None,
+    }
 }
 
 /// The key a keystroke encodes; `None` for cmd-keys (app shortcuts) and

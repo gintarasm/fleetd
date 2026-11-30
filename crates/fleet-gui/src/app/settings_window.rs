@@ -20,7 +20,7 @@ use super::controls::{
     ButtonKind, SettingRow, button, error_text, focus_ring, move_focus, return_is_not_a_click,
     setting_group, setting_row, tab_stop,
 };
-use super::keymap::ClosePane;
+use super::keymap::{self, ClosePane};
 use super::native;
 use super::status_item::set_accessory;
 use super::text_field::TextField;
@@ -30,9 +30,9 @@ use crate::core::glass::GlassChoice;
 use crate::core::keyboard_nav::{Axis, arrow_step, step_choice};
 use crate::core::roles::{Group, PRESETS_NOTE, Role, source_name};
 use crate::core::settings::{
-    BLUR_MAX, BLUR_MIN, BLUR_STEP, Change, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP,
+    BLUR_MAX, BLUR_MIN, BLUR_STEP, Change, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, KeyGroup,
     MotionChoice, OPACITY_MAX, OPACITY_MIN, OPACITY_STEP, OptionAsMeta, SHORTCUTS, Section,
-    ThemeChoice, key_label, parse_command_line,
+    ShortcutRow, ThemeChoice, parse_command_line,
 };
 use crate::core::state::SavedFrame;
 use crate::core::style::{chrome, radius, space, text};
@@ -45,6 +45,8 @@ const MIN_SIZE: (f32, f32) = (680.0, 480.0);
 const SIDEBAR_WIDTH: f32 = 160.0;
 /// The widest a text field in a row grows.
 const FIELD_MAX_WIDTH: f32 = 320.0;
+/// How far ↑ and ↓ scroll the Keys list: about a row.
+const KEYS_LINE: f32 = 32.0;
 
 /// The open Settings window, if any.
 struct SettingsGlobal(WindowHandle<SettingsWindow>);
@@ -159,6 +161,10 @@ pub struct SettingsWindow {
     pub(crate) font_family: Entity<TextField>,
     pub(crate) command: Entity<TextField>,
     pub(crate) folder: Entity<TextField>,
+    /// Settings › Keys' filter.
+    keys_filter: Entity<TextField>,
+    /// The Keys list: one Tab stop, scrolled by the arrow keys.
+    keys_focus: FocusHandle,
     /// Settings › Roles lists the roles from this folder (its project
     /// roles), one of `roles_dirs`.
     pub(crate) roles_dir: String,
@@ -207,7 +213,11 @@ impl SettingsWindow {
         let folder = cx.new(|cx| {
             TextField::new(c.default_dir.clone(), "The most recent folder", cx).tab_stop()
         });
-        let mut subs = vec![cx.observe(&app, |_, _, cx| cx.notify())];
+        let keys_filter = cx.new(|cx| TextField::new(String::new(), "Filter", cx).tab_stop());
+        let mut subs = vec![
+            cx.observe(&app, |_, _, cx| cx.notify()),
+            cx.observe(&keys_filter, |_, _, cx| cx.notify()),
+        ];
         for (field, which) in [&font_family, &command, &folder]
             .into_iter()
             .zip(TEXT_SETTINGS)
@@ -232,6 +242,8 @@ impl SettingsWindow {
             font_family,
             command,
             folder,
+            keys_filter,
+            keys_focus: cx.focus_handle().tab_stop(true),
             roles_dir,
             roles_dirs,
             error: None,
@@ -663,7 +675,7 @@ impl SettingsWindow {
             Section::Agents => self.agents(theme, cx),
             Section::Roles => self.roles(theme, cx),
             Section::Projects => self.projects_section(theme, cx),
-            Section::Keys => self.keys(theme),
+            Section::Keys => self.keys(theme, cx),
         }
     }
 
@@ -1090,30 +1102,120 @@ impl SettingsWindow {
         ]
     }
 
-    fn keys(&self, theme: &Theme) -> Vec<AnyElement> {
-        let rows = SHORTCUTS.iter().enumerate().map(|(i, s)| {
-            div()
-                .id(("shortcut", i))
-                .flex()
-                .flex_row()
-                .justify_between()
-                .gap(px(space::MD))
-                .type_style(text::CALLOUT)
-                .child(s.what)
-                .child(
-                    div()
-                        .text_color(theme.secondary)
-                        .child(SharedString::from(key_label(s.keys))),
-                )
-        });
+    /// The shortcuts the Keys filter keeps, each with its keys.
+    pub fn shown_shortcuts(&self, cx: &App) -> Vec<(&'static ShortcutRow, String)> {
+        let query = self.keys_filter.read(cx).text();
+        SHORTCUTS
+            .iter()
+            .filter_map(|s| {
+                let keys = keymap::shortcuts_named(s.action, cx).unwrap_or_default();
+                s.matches(&keys, query).then_some((s, keys))
+            })
+            .collect()
+    }
+
+    /// Settings › Keys (#260): the filter, then the shortcuts it keeps, by
+    /// group, with their keys as the keymap has them.
+    fn keys(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let shown = self.shown_shortcuts(cx);
+        let ring = focus_ring(theme);
+        let mut list = div()
+            .id("keys-list")
+            .debug_selector(|| "keys-list".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(space::LG))
+            .rounded(px(radius::MD))
+            .track_focus(&self.keys_focus)
+            .focus(move |s| s.shadow(vec![ring]))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if !ev.keystroke.modifiers.modified() && this.scroll_keys(&ev.keystroke.key) {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }));
+        for group in KeyGroup::ALL {
+            let rows: Vec<Div> = shown
+                .iter()
+                .filter(|(s, _)| s.group == group)
+                .map(|(s, keys)| shortcut_line(s.action, s.what, keys.clone(), theme))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let title = group.title();
+            list = list.child(
+                div()
+                    .debug_selector(move || format!("keys-group-{title}"))
+                    .child(
+                        setting_group(format!("keys-{title}"), theme)
+                            .title(title)
+                            .rows(rows),
+                    ),
+            );
+        }
+        if shown.is_empty() {
+            list = list.child(
+                dim_line("No shortcuts match", theme).debug_selector(|| "keys-none".to_owned()),
+            );
+        }
         vec![
-            setting_group("keys", theme)
-                .title("Shortcuts")
-                .rows(rows)
-                .footer("Shortcuts cannot be changed yet.")
+            div()
+                .debug_selector(|| "keys-filter".to_owned())
+                .w_full()
+                .max_w(px(FIELD_MAX_WIDTH))
+                // The window takes the focus on a click it gets: not one
+                // on the field.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.keys_filter.clone())
+                .into_any_element(),
+            list.into_any_element(),
+            div()
+                .type_style(text::SUBHEADLINE)
+                .text_color(theme.tertiary)
+                .child("Shortcuts cannot be changed yet.")
                 .into_any_element(),
         ]
     }
+
+    /// Scrolls the pane for `key` pressed on the Keys list; false for a
+    /// key that does not scroll.
+    fn scroll_keys(&self, key: &str) -> bool {
+        let max = self.scroll.max_offset().height;
+        let page = self.scroll.bounds().size.height - px(KEYS_LINE);
+        let offset = self.scroll.offset();
+        // The offset goes from zero at the top down to `-max`.
+        let y = match key {
+            "up" => offset.y + px(KEYS_LINE),
+            "down" => offset.y - px(KEYS_LINE),
+            "pageup" => offset.y + page,
+            "pagedown" => offset.y - page,
+            "home" => px(0.),
+            "end" => -max,
+            _ => return false,
+        };
+        self.scroll
+            .set_offset(point(offset.x, y.min(px(0.)).max(-max)));
+        true
+    }
+}
+
+/// One shortcut in Settings › Keys: what it does, and its keys.
+fn shortcut_line(action: &'static str, what: &'static str, keys: String, theme: &Theme) -> Div {
+    div()
+        .debug_selector(move || format!("shortcut-{action}"))
+        .flex()
+        .flex_row()
+        .justify_between()
+        .gap(px(space::MD))
+        .type_style(text::CALLOUT)
+        .child(what)
+        .child(
+            div()
+                .flex_none()
+                .text_color(theme.secondary)
+                .child(SharedString::from(keys)),
+        )
 }
 
 impl Render for SettingsWindow {
@@ -1343,18 +1445,62 @@ fn role_row(i: usize, r: &Role, theme: &Theme) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Keystroke, TestAppContext};
+    use gpui::TestAppContext;
 
-    use crate::app::keymap::bind_keys;
+    use crate::app::keymap::{self, TERMINAL_CONTEXT, WORKSPACE_CONTEXT, bind_keys};
     use crate::core::settings::SHORTCUTS;
+
+    /// Context-free (and workspace and terminal) actions Settings › Keys
+    /// leaves out, on purpose.
+    const UNLISTED: &[&str] = &[];
 
     #[gpui::test]
     fn every_listed_shortcut_is_bound(cx: &mut TestAppContext) {
         cx.update(bind_keys);
         for s in SHORTCUTS {
-            let ks = Keystroke::parse(s.keys).unwrap();
-            let bound = cx.update(|cx| cx.all_bindings_for_input(&[ks]));
-            assert!(!bound.is_empty(), "{} ({}) is not bound", s.keys, s.what);
+            let keys = cx.update(|cx| keymap::shortcuts_named(s.action, cx));
+            assert!(keys.is_some(), "{} ({}) is not bound", s.action, s.what);
         }
+    }
+
+    /// The reverse (#260): what the app binds, Settings › Keys lists.
+    #[gpui::test]
+    fn every_binding_is_listed(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let bound: Vec<(&str, Option<String>)> = cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            keymap
+                .bindings()
+                .map(|b| (b.action().name(), b.predicate().map(|p| p.to_string())))
+                .collect()
+        });
+        let mut missing: Vec<&str> = bound
+            .iter()
+            .filter(|(_, context)| {
+                matches!(
+                    context.as_deref(),
+                    None | Some(WORKSPACE_CONTEXT | TERMINAL_CONTEXT)
+                )
+            })
+            .map(|(name, _)| *name)
+            .filter(|name| !UNLISTED.contains(name))
+            .filter(|name| !SHORTCUTS.iter().any(|s| s.action == *name))
+            .collect();
+        missing.dedup();
+        assert!(missing.is_empty(), "not in SHORTCUTS: {missing:?}");
+    }
+
+    #[gpui::test]
+    fn listed_keys_are_the_keymaps(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let keys =
+            |name: &str, cx: &mut TestAppContext| cx.update(|cx| keymap::shortcuts_named(name, cx));
+        assert_eq!(keys("fleet::SplitDown", cx).as_deref(), Some("⇧⌘D"));
+        assert_eq!(keys("fleet::ScrollToTop", cx).as_deref(), Some("⌘↑"));
+        assert_eq!(keys("fleet::ScrollToBottom", cx).as_deref(), Some("⌘↓"));
+        // One row for the actions that differ by a number only.
+        assert_eq!(keys("fleet::SelectTab", cx).as_deref(), Some("⌥⌘1 – ⌥⌘9"));
+        assert_eq!(keys("fleet::Nothing", cx), None);
     }
 }

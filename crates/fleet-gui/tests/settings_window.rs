@@ -590,3 +590,85 @@ fn roles_section_lists_roles_with_their_load_errors(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("role-error-0").is_none());
     assert!(vcx.debug_bounds("role-row-2").is_some());
 }
+
+/// Settings › Keys (#260): typing in the filter narrows the list, and a
+/// group with nothing left goes.
+#[gpui::test]
+fn typing_in_the_keys_filter_narrows_the_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    cx.update(fleet_gui::app::bind_keys);
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Keys");
+    click(cx, &s, "keys-filter");
+    let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+    vcx.run_until_parked();
+    // (`debug_bounds` keeps what earlier frames drew, so what has gone is
+    // asked of the window.)
+    let all = shown_actions(&mut vcx, &s);
+    assert!(all.contains(&"fleet::SplitDown") && all.contains(&"fleet::NewTab"));
+    assert!(vcx.debug_bounds("shortcut-fleet::SplitDown").is_some());
+    assert!(vcx.debug_bounds("keys-group-Tabs").is_some());
+    assert!(vcx.debug_bounds("keys-none").is_none());
+    vcx.simulate_input("split");
+    vcx.run_until_parked();
+    assert_eq!(
+        shown_actions(&mut vcx, &s),
+        ["fleet::SplitRight", "fleet::SplitDown"]
+    );
+    // By its keys too.
+    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_input("⇧⌘d");
+    vcx.run_until_parked();
+    assert_eq!(shown_actions(&mut vcx, &s), ["fleet::SplitDown"]);
+    assert!(vcx.debug_bounds("keys-none").is_none());
+    vcx.simulate_input("zzz");
+    vcx.run_until_parked();
+    assert!(shown_actions(&mut vcx, &s).is_empty());
+    assert!(vcx.debug_bounds("keys-none").is_some());
+}
+
+/// The actions of the shortcuts Settings › Keys lists now.
+fn shown_actions(vcx: &mut VisualTestContext, s: &Setup) -> Vec<&'static str> {
+    let rows = s.settings.read_with(vcx, |w, cx| w.shown_shortcuts(cx));
+    rows.unwrap().iter().map(|(row, _)| row.action).collect()
+}
+
+/// The Keys list is reached with Tab, past the filter, and scrolls with
+/// the arrow, page, Home and End keys (#260).
+#[gpui::test]
+fn the_keys_list_is_scrolled_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    cx.update(fleet_gui::app::bind_keys);
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Keys");
+    let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+    vcx.run_until_parked();
+    // The click focused the window: sidebar, filter, then the list.
+    vcx.simulate_keystrokes("tab tab");
+    vcx.simulate_input("split");
+    vcx.run_until_parked();
+    assert_eq!(
+        shown_actions(&mut vcx, &s),
+        ["fleet::SplitRight", "fleet::SplitDown"],
+        "the second stop is the filter"
+    );
+    vcx.simulate_keystrokes("cmd-a backspace tab");
+    vcx.run_until_parked();
+    let top = |vcx: &mut VisualTestContext| vcx.debug_bounds("keys-list").expect("the list").top();
+    let start = top(&mut vcx);
+    let press = |vcx: &mut VisualTestContext, key: &str| {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        top(vcx)
+    };
+    let down = press(&mut vcx, "down");
+    assert!(down < start, "↓ scrolls: {start:?} -> {down:?}");
+    assert_eq!(press(&mut vcx, "up"), start);
+    let page = press(&mut vcx, "pagedown");
+    assert!(page < down, "Page Down goes further: {down:?} -> {page:?}");
+    let end = press(&mut vcx, "end");
+    assert!(end < page);
+    assert_eq!(press(&mut vcx, "down"), end, "it stops at the end");
+    assert_eq!(press(&mut vcx, "home"), start);
+    assert_eq!(press(&mut vcx, "up"), start, "and at the top");
+}
