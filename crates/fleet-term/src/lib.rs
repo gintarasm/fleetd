@@ -98,9 +98,11 @@ impl Dimensions for Size {
 /// codes only); a client's query reply is masked to these.
 pub const KITTY_SUPPORTED_FLAGS: u8 = 0b1;
 
-/// State only a client terminal has: the palette that answers colour queries.
+/// State only a client terminal has: the palette that answers colour
+/// queries, and the text of the newest OSC 52 clipboard store (ADR 0168).
 struct ClientState {
     palette: Mutex<Palette>,
+    clipboard: Mutex<Option<String>>,
 }
 
 /// Collects the bytes alacritty wants written back to the PTY, and the window
@@ -111,7 +113,9 @@ struct ClientState {
 /// can carry the flags, and the node must not tell an agent that the (unknown)
 /// client terminal supports the protocol. A client listener (see
 /// [`Terminal::new_client`]) keeps the kitty reply, masked to
-/// [`KITTY_SUPPORTED_FLAGS`], and answers OSC 4/10/11/12 from its palette.
+/// [`KITTY_SUPPORTED_FLAGS`], answers OSC 4/10/11/12 from its palette and
+/// queues OSC 52 clipboard stores for the GUI (ADR 0168); the node ignores
+/// them. An OSC 52 load (clipboard read) is never answered on either.
 #[derive(Clone, Default)]
 struct Replies {
     buf: Arc<Mutex<Vec<u8>>>,
@@ -169,6 +173,14 @@ impl EventListener for Replies {
                 *self.title.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Event::Bell => self.bell.store(true, Ordering::Relaxed),
+            Event::ClipboardStore(_, text) => {
+                if let Some(client) = &self.client {
+                    *client.clipboard.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+                }
+            }
+            // Reading the clipboard would hand an agent whatever you copied
+            // last (ADR 0168): never answered.
+            Event::ClipboardLoad(..) => {}
             _ => {}
         }
     }
@@ -219,6 +231,7 @@ impl Terminal {
         let replies = Replies {
             client: Some(Arc::new(ClientState {
                 palette: Mutex::new(palette),
+                clipboard: Mutex::new(None),
             })),
             ..Replies::default()
         };
@@ -315,6 +328,17 @@ impl Terminal {
     /// Whether a BEL arrived since the last call (clears it).
     pub fn take_bell(&self) -> bool {
         self.replies.bell.swap(false, Ordering::Relaxed)
+    }
+
+    /// The text of the newest OSC 52 clipboard store since the last call
+    /// (clears it); always `None` on a node terminal ([`Terminal::new`]).
+    pub fn take_clipboard(&self) -> Option<String> {
+        let client = self.replies.client.as_ref()?;
+        client
+            .clipboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Feeds raw PTY output through the VT parser.
@@ -991,6 +1015,36 @@ mod tests {
         // BEL ending an OSC string is a terminator, not a bell.
         t.feed(b"\x1b]2;title\x07");
         assert!(!t.take_bell());
+    }
+
+    #[test]
+    fn client_terminal_queues_an_osc52_store_once() {
+        let mut t = Terminal::new_client(80, 24, palette());
+        assert_eq!(t.take_clipboard(), None);
+        // "hello" and "wörld" in base64; `p` (primary) counts too.
+        t.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(t.take_clipboard().as_deref(), Some("hello"));
+        assert_eq!(t.take_clipboard(), None);
+        t.feed(b"\x1b]52;c;Zmlyc3Q=\x1b\\\x1b]52;p;d8O2cmxk\x1b\\");
+        // The newest one wins.
+        assert_eq!(t.take_clipboard().as_deref(), Some("wörld"));
+        assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn node_terminal_ignores_osc52() {
+        let mut t = Terminal::new(80, 24);
+        t.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(t.take_clipboard(), None);
+        assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn an_osc52_load_query_gets_no_reply() {
+        let mut t = Terminal::new_client(80, 24, palette());
+        t.feed(b"\x1b]52;c;?\x07\x1b]52;p;?\x1b\\");
+        assert!(t.take_replies().is_empty());
+        assert_eq!(t.take_clipboard(), None);
     }
 
     #[test]

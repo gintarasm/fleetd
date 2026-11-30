@@ -99,6 +99,9 @@ pub struct GuiConfig {
     /// palette's one-click commands (ADR 0084). Unset: the agents found
     /// on `PATH`; an empty list: none.
     pub presets: Option<Vec<Preset>>,
+    /// Agents may copy text to the clipboard with OSC 52; each copy shows
+    /// a notice naming the agent (ADR 0168). Reading it is never allowed.
+    pub agent_clipboard: bool,
 }
 
 impl Default for GuiConfig {
@@ -123,6 +126,7 @@ impl Default for GuiConfig {
             editor: String::new(),
             agent_emoji: false,
             presets: None,
+            agent_clipboard: true,
         }
     }
 }
@@ -294,6 +298,14 @@ mod tests {
         assert_eq!(c.font_size, 14.0);
         write(dir.path(), "[gui]\npresets = []\n");
         assert_eq!(load_config(dir.path()).unwrap().presets, Some(vec![]));
+    }
+
+    #[test]
+    fn agent_clipboard_is_on_unless_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_config(dir.path()).unwrap().agent_clipboard);
+        write(dir.path(), "[gui]\nagent_clipboard = false\n");
+        assert!(!load_config(dir.path()).unwrap().agent_clipboard);
     }
 
     #[test]
