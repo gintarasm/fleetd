@@ -48,6 +48,7 @@ mod peek;
 mod projects;
 mod remove_exited;
 mod restart;
+mod reveal;
 mod roles;
 mod send;
 mod sheets;

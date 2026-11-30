@@ -99,8 +99,7 @@ impl Workspace {
                     self.watch_message_lines(cx);
                     self.close_graph_panel(window, cx);
                 }
-                self.show_agent(id, window, cx);
-                cx.notify();
+                self.reveal_in_project(id, window, cx);
             }
         }
     }
@@ -213,7 +212,7 @@ impl Workspace {
                     .iter()
                     .find_map(|g| g.agents.first().map(|r| r.info.id));
                 if let Some(id) = first {
-                    self.show_agent(id, window, cx);
+                    self.reveal_in_project(id, window, cx);
                 }
                 cx.stop_propagation();
             }
@@ -364,7 +363,7 @@ impl Workspace {
     }
 
     /// A click on a sidebar row: ⌘ or ⇧ held picks rows (ADR 0083);
-    /// a plain click shows the agent in the focused pane.
+    /// a plain click reveals the agent (ADR 0165).
     pub(crate) fn row_click(
         &mut self,
         agent_id: u64,
@@ -386,7 +385,9 @@ impl Workspace {
             .row_selection
             .click(agent_id, cmd, shift, &order, current)
         {
-            RowClick::Show => self.show_agent(agent_id, window, cx),
+            RowClick::Show => {
+                self.reveal_in_project(agent_id, window, cx);
+            }
             RowClick::Selected => cx.notify(),
         }
     }
