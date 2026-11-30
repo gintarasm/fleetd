@@ -1132,6 +1132,40 @@ fn shows_line(view: &Entity<PaneView>, cx: &mut VisualTestContext, line: u64) ->
     })
 }
 
+/// A resize while find is open (the find bar itself can resize the
+/// grid) dirties the grid after render has run: the scan goes on anyway,
+/// so the count does not stay "+" until the next output.
+#[gpui::test]
+fn find_finishes_after_the_grid_is_resized(cx: &mut TestAppContext) {
+    // 50 matching lines; the primary resizes its grid with the pane
+    // (ADR 0022).
+    let mut model = blank_model();
+    model.on_attached(&AttachOk {
+        agent_id: 1,
+        cols: 80,
+        rows: 24,
+        primary: true,
+        history_tail: (0..50)
+            .map(|i| format!("a needle {i}").into_bytes().into())
+            .collect(),
+        ..Default::default()
+    });
+    let (view, _sink, cx) = pane(cx, model);
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.find_label()).as_deref(),
+        Some("50 of 50")
+    );
+    cx.simulate_resize(size(px(700.), px(500.)));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.find_label()).as_deref(),
+        Some("50 of 50")
+    );
+}
+
 #[gpui::test]
 fn cmd_f_finds_in_history_and_steps_through_matches(cx: &mut TestAppContext) {
     let (view, sink, cx) = pane(cx, model_with_needles());

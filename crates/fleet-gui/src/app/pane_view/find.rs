@@ -79,7 +79,7 @@ impl PaneView {
     /// Scans what is left to scan in steps on the background executor, each
     /// under the model lock, redrawing as matches come in. Nothing here
     /// runs while drawing.
-    pub(super) fn continue_search(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn continue_search(&mut self, cx: &mut Context<Self>) {
         if self.find_task.is_some() || !self.model().find_pending() {
             return;
         }

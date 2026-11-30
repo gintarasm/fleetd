@@ -1236,10 +1236,18 @@ impl AppState {
                         continue;
                     };
                     layout |= self.adopt_shown_agent(pane, &view, cx);
-                    let (agent, title, rang) = {
+                    let (agent, title, rang, copied) = {
                         let mut model = lock(view.read(cx).model_handle());
-                        (model.agent_id(), model.title(), model.take_bell())
+                        (
+                            model.agent_id(),
+                            model.title(),
+                            model.take_bell(),
+                            model.take_clipboard(),
+                        )
                     };
+                    if let Some(text) = copied {
+                        self.agent_copied(agent, text, cx);
+                    }
                     if rang {
                         view.update(cx, |v, cx| v.flash(cx));
                         if let Some(id) = agent
@@ -2233,6 +2241,32 @@ impl AppState {
         if !ids.is_empty() {
             self.session.forget(ids);
         }
+    }
+
+    /// An agent's OSC 52 copy (ADR 0168): onto the clipboard with a notice
+    /// naming the agent, so none changes it unseen; dropped when
+    /// `[gui] agent_clipboard` is off.
+    fn agent_copied(&mut self, agent: Option<u64>, text: String, cx: &mut Context<Self>) {
+        if !self.config.agent_clipboard {
+            return;
+        }
+        let name = agent.map_or_else(
+            || "An agent".to_owned(),
+            |id| {
+                self.agents
+                    .iter()
+                    .find(|r| r.info.id == id)
+                    .map_or_else(|| format!("Agent {id}"), |r| display_name(&r.info))
+            },
+        );
+        let chars = text.chars().count();
+        let unit = if chars == 1 {
+            "character"
+        } else {
+            "characters"
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.show_notice(format!("{name} copied {chars} {unit} to the clipboard"), cx);
     }
 
     /// Shows `text` in the neutral toast, until dismissed.

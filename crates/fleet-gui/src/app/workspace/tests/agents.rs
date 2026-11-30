@@ -312,6 +312,54 @@ fn a_bell_marks_the_agent_until_its_pane_is_seen(cx: &mut TestAppContext) {
     assert_eq!(marked(&mut s), (false, Some(AgentStatus::Idle), 0));
 }
 
+/// Issue #220: an agent's OSC 52 copy lands on the clipboard with a
+/// notice naming the agent; with `agent_clipboard = false` it is dropped.
+#[gpui::test]
+fn an_osc52_copy_writes_the_clipboard_and_names_the_agent(cx: &mut TestAppContext) {
+    for on in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let config = GuiConfig {
+            agent_clipboard: on,
+            ..GuiConfig::default()
+        };
+        let mut s = setup_with(cx, &fake, dir.path(), config);
+        let mut agent = row(1, "/w", 1);
+        agent.info.labels.insert("name".into(), "builder".into());
+        agents(&mut s, &fake, vec![agent]);
+        s.app.update(s.cx, |a, cx| a.show_agent(1, cx));
+        fake.model(PaneId(1))
+            .lock()
+            .unwrap()
+            .on_attached(&AttachOk {
+                agent_id: 1,
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            });
+        s.cx.run_until_parked();
+        s.cx.write_to_clipboard(ClipboardItem::new_string("mine".into()));
+        // "hello" in base64.
+        fake.model(PaneId(1))
+            .lock()
+            .unwrap()
+            .on_output(b"\x1b]52;c;aGVsbG8=\x07");
+        s.ui.try_send(UiEvent::PaneChanged(PaneId(1))).unwrap();
+        s.cx.run_until_parked();
+        let clip = s.cx.read_from_clipboard().and_then(|c| c.text());
+        let notice = s.app.read_with(s.cx, |a, _| a.notice().map(str::to_owned));
+        if on {
+            assert_eq!(clip.as_deref(), Some("hello"));
+            let notice = notice.expect("a notice");
+            assert!(notice.contains("builder"), "{notice}");
+            assert!(notice.contains("clipboard"), "{notice}");
+        } else {
+            assert_eq!(clip.as_deref(), Some("mine"));
+            assert_eq!(notice, None);
+        }
+    }
+}
+
 /// Issue #33: each agent's colour, from its id, marks its row and its
 /// pane header; shells get one too.
 #[gpui::test]
