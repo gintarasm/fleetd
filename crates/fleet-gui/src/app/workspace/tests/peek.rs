@@ -1,7 +1,7 @@
 use super::*;
 
 fn peeked(s: &mut Setup<'_>) -> Option<u64> {
-    s.ws.read_with(s.cx, |w, cx| w.peek().map(|p| p.read(cx).agent()))
+    s.ws.read_with(s.cx, |w, cx| w.peek().map(|p| p.read(cx).agent(cx)))
 }
 
 #[gpui::test]
@@ -105,4 +105,81 @@ fn resting_on_a_graph_card_peeks(cx: &mut TestAppContext) {
     s.cx.run_until_parked();
     assert_eq!(peeked(&mut s), None);
     assert!(s.cx.debug_bounds("graph-card-2").is_some());
+}
+
+/// Issue #244: the peek follows its agent's restart onto the successor,
+/// on the same connection, and closes when its agent is removed.
+#[gpui::test]
+fn the_peek_follows_a_restart_and_closes_on_removal(cx: &mut TestAppContext) {
+    use crate::core::peek::PEEK_PANE;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![ended(2, "/w", 2, AgentState::Exited)]);
+    s.ws.update_in(s.cx, |w, window, cx| w.open_peek(2, window, cx));
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), Some(2));
+
+    // Restarted as 9: the list no longer has 2, and does not have 9 yet.
+    *fake.agents.lock().unwrap() = Vec::new();
+    s.ui.try_send(UiEvent::AgentRemoved {
+        agent_id: 2,
+        replaced_by: Some(9),
+    })
+    .unwrap();
+    s.ui.try_send(UiEvent::AgentsChanged).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), Some(9));
+    let app_peek = s.app.read_with(s.cx, |a, _| a.peek().map(|(id, _)| id));
+    assert_eq!(app_peek, Some(9));
+    assert_eq!(fake.calls().last(), Some(&Call::Attach(PEEK_PANE, 9)));
+    agents(&mut s, &fake, vec![row(9, "/w", 3)]);
+    assert_eq!(peeked(&mut s), Some(9));
+
+    // Removed: the peek closes, and its connection with it.
+    *fake.agents.lock().unwrap() = Vec::new();
+    s.ui.try_send(UiEvent::AgentRemoved {
+        agent_id: 9,
+        replaced_by: None,
+    })
+    .unwrap();
+    s.ui.try_send(UiEvent::AgentsChanged).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), None);
+    let app_peek = s.app.read_with(s.cx, |a, _| a.peek().map(|(id, _)| id));
+    assert_eq!(app_peek, None);
+    assert_eq!(fake.calls().last(), Some(&Call::Close(PEEK_PANE)));
+}
+
+/// The palette's and the Agent menu's Peek (#230): the selected row,
+/// else the focused pane's agent; offered only with one of them.
+#[gpui::test]
+fn peek_command_peeks_at_the_selected_row_else_the_focused_agent(cx: &mut TestAppContext) {
+    use crate::app::keymap::PeekFocused;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![row(1, "/w", 1), row(2, "/w", 2)]);
+    let can_peek = |s: &mut Setup<'_>| s.ws.read_with(s.cx, |w, cx| w.palette_state(cx).can_peek);
+    assert!(!can_peek(&mut s));
+    s.cx.dispatch_action(PeekFocused);
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), None, "nothing to peek at");
+
+    s.app.update(s.cx, |a, cx| a.show_agent(1, cx));
+    s.cx.run_until_parked();
+    assert!(can_peek(&mut s));
+    s.cx.dispatch_action(PeekFocused);
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), Some(1), "the focused pane's agent");
+    s.cx.simulate_keystrokes("escape");
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), None);
+
+    let at = center(&mut s, "tab-2");
+    s.cx.simulate_click(at, Modifiers::command());
+    s.cx.run_until_parked();
+    s.cx.dispatch_action(PeekFocused);
+    s.cx.run_until_parked();
+    assert_eq!(peeked(&mut s), Some(2), "the selected row first");
 }

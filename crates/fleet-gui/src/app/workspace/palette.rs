@@ -117,6 +117,7 @@ impl Workspace {
         let view = app.pane_view(pane).map(|v| v.read(cx));
         let agent = app.layout().agent(pane);
         let bulk = self.bulk_targets(cx);
+        let (expanded_groups, collapsed_groups) = self.group_counts(cx);
         PaletteState {
             panes: app.layout().panes().len(),
             tabs: app.tabs().len(),
@@ -131,6 +132,11 @@ impl Workspace {
             can_archive: agent.is_some_and(|id| self.offers_archive(id, cx)),
             has_actions: !app.actions().all().is_empty(),
             has_projects: app.offers_projects(),
+            can_peek: self.peek_target(cx).is_some(),
+            group_by: app.group_by(),
+            status_filter: self.status_filter,
+            expanded_groups,
+            collapsed_groups,
         }
     }
 

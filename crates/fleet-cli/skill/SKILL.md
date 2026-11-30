@@ -147,8 +147,29 @@ fleet role show --agent $FLEET_AGENT_ID
   itself). Touch one you did not spawn only if your task calls for it. An
   overseer never approves spawns, answers questions or changes labels,
   `spawnable_by` still binds it, and its broadcasts stay in its subtree.
+  A project overseer (`manages = "project"`, see "Projects") is narrower.
 - Do not edit `~/.fleet/roles/` (the user's). Project roles in
   `<repo>/.fleet/roles/` are repository files, changed by PR like code.
+
+## Projects
+
+A **project** is a name and folders, kept by the user; agents only read them:
+
+```sh
+fleet action run projects.ls
+fleet ls --project NAME --json
+```
+
+`fleet ls --project` (and `fleet tree --project`) keeps the agents you can see
+that are in it: by `project` label, else by folder or the repo's main checkout.
+If you have a project, your children inherit its `project` label, even outside
+its folders.
+
+- **`manages = "project"`** makes a root agent a project overseer: besides its
+  descendants, it may act on the agents whose `project` label equals its own,
+  as an overseer does above. Not the user's root shells, itself or another
+  overseer outside its descendants. With no `project` label it has only its
+  descendants.
 
 ## Work in parallel: worktrees
 

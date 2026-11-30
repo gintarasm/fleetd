@@ -92,11 +92,11 @@ fn a_question_is_answered_from_the_row_the_header_and_the_sheet(cx: &mut TestApp
         s.ws.read_with(s.cx, |w, _| w.answer_sheet().cloned())
             .expect("answer sheet open");
     // Nothing typed: refused, still open.
-    s.cx.simulate_keystrokes("enter");
+    s.cx.simulate_keystrokes("cmd-enter");
     assert!(sheet.read_with(s.cx, |sh, _| sh.error.clone()).is_some());
     let field = sheet.read_with(s.cx, |sh, _| sh.reply.clone());
     field.update(s.cx, |f, cx| f.set_text("something else".into(), cx));
-    s.cx.simulate_keystrokes("enter");
+    s.cx.simulate_keystrokes("cmd-enter");
     assert!(
         fake.calls()
             .contains(&Call::Answer(3, 9, "something else".into()))
@@ -255,10 +255,14 @@ fn edit_labels_from_row_and_pane_menus(cx: &mut TestAppContext) {
     assert_eq!(label_rows(&mut s), ["role=coder", "team=core"]);
 }
 
-/// A click on a label chip filters the sidebar by it; a second click
-/// clears it.
+fn chip_query(s: &mut Setup<'_>) -> String {
+    s.ws.read_with(s.cx, |w, cx| w.filter_field.read(cx).text().to_owned())
+}
+
+/// A plain click on a label chip is the row's click: it shows the agent
+/// and leaves the filter alone (ADR 0162).
 #[gpui::test]
-fn a_label_chip_filters_the_sidebar(cx: &mut TestAppContext) {
+fn a_click_on_a_label_chip_shows_the_agent(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
     let mut s = setup(cx, &fake, dir.path());
@@ -271,17 +275,120 @@ fn a_label_chip_filters_the_sidebar(cx: &mut TestAppContext) {
         ],
     );
     click(&mut s, "tab-1-chip-role");
-    let query = |s: &mut Setup<'_>| {
-        s.ws.read_with(s.cx, |w, cx| w.filter_field.read(cx).text().to_owned())
+    assert_eq!(chip_query(&mut s), "");
+    let pane = focused(&mut s);
+    assert_eq!(shown(&mut s, pane), Some(1));
+}
+
+/// ⌥-click on a label chip filters the sidebar by it; a second ⌥-click
+/// clears it. The click is not the row's.
+#[gpui::test]
+fn an_option_click_on_a_label_chip_filters_the_sidebar(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(
+        &mut s,
+        &fake,
+        vec![
+            named(1, "otter", &[("role", "reviewer")]),
+            named(2, "falcon", &[("role", "coder")]),
+        ],
+    );
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::none()
     };
-    assert_eq!(query(&mut s), "role=reviewer");
+    let at = center(&mut s, "tab-1-chip-role");
+    s.cx.simulate_click(at, alt);
+    s.cx.run_until_parked();
+    assert_eq!(chip_query(&mut s), "role=reviewer");
     assert_eq!(tabs_drawn(&mut s), [1], "filtered out");
-    // The chip's click is not the row's: no pane shows the agent.
     let pane = focused(&mut s);
     assert_eq!(shown(&mut s, pane), None);
-    click(&mut s, "tab-1-chip-role");
-    assert_eq!(query(&mut s), "");
+    let at = center(&mut s, "tab-1-chip-role");
+    s.cx.simulate_click(at, alt);
+    s.cx.run_until_parked();
+    assert_eq!(chip_query(&mut s), "");
     let mut all = tabs_drawn(&mut s);
     all.sort();
     assert_eq!(all, [1, 2]);
+}
+
+/// The Answer field is a text box (#233): Return adds a line, ⌘Return
+/// sends.
+#[gpui::test]
+fn the_answer_box_keeps_lines_and_cmd_return_sends(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![asking(3, 9)]);
+    click(&mut s, "row-reply-3");
+    s.cx.simulate_input("rebase");
+    s.cx.simulate_keystrokes("enter");
+    s.cx.simulate_input("then test");
+    assert!(s.ws.read_with(s.cx, |w, _| w.answer_sheet().is_some()));
+    s.cx.simulate_keystrokes("cmd-enter");
+    assert!(
+        fake.calls()
+            .contains(&Call::Answer(3, 9, "rebase\nthen test".into()))
+    );
+    assert!(s.ws.read_with(s.cx, |w, _| w.answer_sheet().is_none()));
+}
+
+/// The chip's menu: Filter by toggles the filter as ⌥-click does; Copy
+/// puts `key=value` on the clipboard.
+#[gpui::test]
+fn a_chips_menu_filters_and_copies(cx: &mut TestAppContext) {
+    use crate::core::labels::{ChipMenuItem, ChipTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![named(1, "otter", &[("team", "core")])]);
+    let target = ChipTarget::Label {
+        key: "team".into(),
+        value: "core".into(),
+    };
+    let pick = |s: &mut Setup<'_>, item: ChipMenuItem| {
+        let target = target.clone();
+        s.ws.update(s.cx, |w, cx| w.chip_menu_pick(&target, item, cx));
+        s.cx.run_until_parked();
+    };
+    pick(&mut s, ChipMenuItem::Filter);
+    assert_eq!(chip_query(&mut s), "team=core");
+    pick(&mut s, ChipMenuItem::Filter);
+    assert_eq!(chip_query(&mut s), "");
+    pick(&mut s, ChipMenuItem::Copy);
+    let copied = s.cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some("team=core"));
+}
+
+/// Many labels stay on one line of chips, ending in "+N".
+#[gpui::test]
+fn many_label_chips_stay_on_one_line(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    let pairs: Vec<(String, String)> = (0..10)
+        .map(|i| (format!("key{i}"), format!("value{i}")))
+        .collect();
+    let labels: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    agents(&mut s, &fake, vec![named(1, "otter", &labels)]);
+    s.cx.run_until_parked();
+    let drawn: Vec<_> = pairs
+        .iter()
+        .filter_map(|(k, _)| {
+            s.cx.debug_bounds(Box::leak(format!("tab-1-chip-{k}").into_boxed_str()))
+        })
+        .collect();
+    assert!(!drawn.is_empty() && drawn.len() < 10, "{}", drawn.len());
+    // One line: every chip at the same top.
+    assert!(drawn.iter().all(|b| b.origin.y == drawn[0].origin.y));
+    let more = s.cx.debug_bounds("tab-1-chip-more").expect("a +N chip");
+    assert_eq!(more.origin.y, drawn[0].origin.y);
+    let exact: &'static str = Box::leak(format!("tab-1-chip-more-{}", 10 - drawn.len()).into());
+    assert!(s.cx.debug_bounds(exact).is_some(), "{exact}");
 }

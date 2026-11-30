@@ -17,7 +17,7 @@ use super::layout::MAX_PANES;
 use super::picker::PickerItem;
 use super::roles::Role;
 use super::session::AgentRow;
-use super::sidebar::{program_name, tilde};
+use super::sidebar::{GroupBy, StatusFilter, program_name, tilde};
 use super::tabs::MAX_TABS;
 
 /// A window action the palette offers. Named after the action it
@@ -101,6 +101,20 @@ pub enum Command {
     NewProject,
     /// Settings › Projects.
     EditProjects,
+    /// Peek at the sidebar's selected agent, else the focused pane's
+    /// (ADR 0103).
+    PeekFocused,
+    /// The sidebar's grouping (ADR 0085); the current one is not offered.
+    GroupByFolder,
+    GroupByRepo,
+    /// The sidebar's status filter; the current one is not offered.
+    ShowAll,
+    ShowNeedsYou,
+    ShowRunning,
+    ShowExited,
+    /// Collapse or expand every sidebar group.
+    CollapseAllGroups,
+    ExpandAllGroups,
     Quit,
 }
 
@@ -136,6 +150,17 @@ pub struct PaletteState {
     pub has_actions: bool,
     /// The daemon has the projects workflow (Switch Project…).
     pub has_projects: bool,
+    /// A sidebar row is selected or the focused pane shows an agent
+    /// (Peek).
+    pub can_peek: bool,
+    /// What the sidebar groups by now (the other Group By is offered).
+    pub group_by: GroupBy,
+    /// The sidebar's status filter now (the others are offered).
+    pub status_filter: StatusFilter,
+    /// Sidebar groups shown expanded (Collapse All Groups).
+    pub expanded_groups: usize,
+    /// Sidebar groups shown collapsed (Expand All Groups).
+    pub collapsed_groups: usize,
 }
 
 impl Command {
@@ -214,6 +239,15 @@ impl Command {
         Command::SwitchProject,
         Command::NewProject,
         Command::EditProjects,
+        Command::PeekFocused,
+        Command::GroupByFolder,
+        Command::GroupByRepo,
+        Command::ShowAll,
+        Command::ShowNeedsYou,
+        Command::ShowRunning,
+        Command::ShowExited,
+        Command::CollapseAllGroups,
+        Command::ExpandAllGroups,
         Command::Quit,
     ];
 
@@ -286,6 +320,15 @@ impl Command {
             Command::SwitchProject => "Switch Project…",
             Command::NewProject => "New Project…",
             Command::EditProjects => "Edit Projects…",
+            Command::PeekFocused => "Peek at Agent",
+            Command::GroupByFolder => GroupBy::Folder.title(),
+            Command::GroupByRepo => GroupBy::Repo.title(),
+            Command::ShowAll => "Show All Agents",
+            Command::ShowNeedsYou => "Show Agents That Need You",
+            Command::ShowRunning => "Show Running Agents",
+            Command::ShowExited => "Show Exited Agents",
+            Command::CollapseAllGroups => "Collapse All Groups",
+            Command::ExpandAllGroups => "Expand All Groups",
         };
         title.to_owned()
     }
@@ -342,6 +385,13 @@ impl Command {
             Command::ArchiveWorktree => "git worktree remove delete clean",
             Command::SwitchProject => "project workspace repo all",
             Command::NewProject | Command::EditProjects => "project folders repos settings",
+            Command::PeekFocused => "quick look preview popover glance",
+            Command::GroupByFolder | Command::GroupByRepo => "sidebar group repository git folder",
+            Command::ShowAll
+            | Command::ShowNeedsYou
+            | Command::ShowRunning
+            | Command::ShowExited => "sidebar filter status waiting attention ended",
+            Command::CollapseAllGroups | Command::ExpandAllGroups => "sidebar groups fold unfold",
             _ => "",
         }
     }
@@ -389,6 +439,15 @@ impl Command {
             Command::ArchiveWorktree => s.can_archive,
             Command::RunAction => s.has_actions,
             Command::SwitchProject | Command::NewProject | Command::EditProjects => s.has_projects,
+            Command::PeekFocused => s.can_peek,
+            Command::GroupByFolder => s.group_by != GroupBy::Folder,
+            Command::GroupByRepo => s.group_by != GroupBy::Repo,
+            Command::ShowAll => s.status_filter != StatusFilter::All,
+            Command::ShowNeedsYou => s.status_filter != StatusFilter::NeedsYou,
+            Command::ShowRunning => s.status_filter != StatusFilter::Running,
+            Command::ShowExited => s.status_filter != StatusFilter::Exited,
+            Command::CollapseAllGroups => s.expanded_groups > 0,
+            Command::ExpandAllGroups => s.collapsed_groups > 0,
             _ => true,
         }
     }
@@ -732,7 +791,67 @@ mod tests {
             can_archive: true,
             has_actions: true,
             has_projects: true,
+            can_peek: true,
+            group_by: GroupBy::Folder,
+            status_filter: StatusFilter::All,
+            expanded_groups: 1,
+            collapsed_groups: 1,
         }
+    }
+
+    /// Group By and the status filters leave out the current choice.
+    #[test]
+    fn sidebar_choices_leave_out_the_current_one() {
+        let folder = shown(&everything());
+        assert!(!folder.contains(&Command::GroupByFolder));
+        assert!(folder.contains(&Command::GroupByRepo));
+        let repo = shown(&PaletteState {
+            group_by: GroupBy::Repo,
+            ..everything()
+        });
+        assert!(repo.contains(&Command::GroupByFolder));
+        assert!(!repo.contains(&Command::GroupByRepo));
+        let filters = [
+            (StatusFilter::All, Command::ShowAll),
+            (StatusFilter::NeedsYou, Command::ShowNeedsYou),
+            (StatusFilter::Running, Command::ShowRunning),
+            (StatusFilter::Exited, Command::ShowExited),
+        ];
+        for (current, hidden) in filters {
+            let listed = shown(&PaletteState {
+                status_filter: current,
+                ..everything()
+            });
+            for (_, c) in filters {
+                assert_eq!(listed.contains(&c), c != hidden, "{current:?}: {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn peek_needs_a_target() {
+        let none = PaletteState {
+            can_peek: false,
+            ..everything()
+        };
+        assert!(!shown(&none).contains(&Command::PeekFocused));
+        assert!(shown(&everything()).contains(&Command::PeekFocused));
+    }
+
+    #[test]
+    fn collapse_and_expand_all_need_a_group_to_change() {
+        let all_collapsed = shown(&PaletteState {
+            expanded_groups: 0,
+            ..everything()
+        });
+        assert!(!all_collapsed.contains(&Command::CollapseAllGroups));
+        assert!(all_collapsed.contains(&Command::ExpandAllGroups));
+        let all_expanded = shown(&PaletteState {
+            collapsed_groups: 0,
+            ..everything()
+        });
+        assert!(all_expanded.contains(&Command::CollapseAllGroups));
+        assert!(!all_expanded.contains(&Command::ExpandAllGroups));
     }
 
     #[test]
@@ -803,12 +922,19 @@ mod tests {
             &[],
             home(),
         );
-        // At the tab limit with three panes: all but New Tab and Focus
-        // Pane 4.
+        // At the tab limit with three panes, grouped by folder and
+        // showing all: all but New Tab, Focus Pane 4, Group by Folder and
+        // Show All Agents.
         let listed: Vec<_> = items.iter().map(|(e, _)| e.clone()).collect();
+        let hidden = [
+            Command::NewTab,
+            Command::FocusPane4,
+            Command::GroupByFolder,
+            Command::ShowAll,
+        ];
         let expected: Vec<_> = Command::ALL
             .iter()
-            .filter(|&&c| c != Command::NewTab && c != Command::FocusPane4)
+            .filter(|c| !hidden.contains(c))
             .map(|&c| Entry::Command(c))
             .collect();
         assert_eq!(listed, expected);

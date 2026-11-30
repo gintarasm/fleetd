@@ -215,7 +215,7 @@ fn sheet_presets_prompt_and_recent_commands(cx: &mut TestAppContext) {
     let fake = Arc::new(Fake::default());
     let mut s = setup_with(cx, &fake, dir.path(), presets_config());
     s.cx.simulate_keystrokes("cmd-n");
-    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/fleetd");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/usr");
     click(&mut s, "role-1");
     assert_eq!(
         sheet_text(&mut s, |sh| sh.command.clone()),
@@ -230,7 +230,7 @@ fn sheet_presets_prompt_and_recent_commands(cx: &mut TestAppContext) {
     );
     let name = sheet_text(&mut s, |sh| sh.name.clone());
     assert!(name.starts_with("sigterm-"), "{name}");
-    s.cx.simulate_keystrokes("enter");
+    s.cx.simulate_keystrokes("cmd-enter");
     let req = last_spawn(&fake);
     assert_eq!(req.program, "claude");
     assert_eq!(req.args, ["--model", "opus", "fix the SIGTERM race"]);

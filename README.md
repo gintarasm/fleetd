@@ -154,6 +154,8 @@ fleet label 1 project=fleetd role=reviewer   # set
 fleet label 1 --rm role                      # remove
 ```
 
+The `project` label also decides which [project](#projects) an agent belongs to.
+
 At most 64 labels per agent, keys up to 64 bytes, values up to 256 bytes. Keys starting with `fleet.` are reserved. Labels of exited agents can still be changed.
 
 ### Read an agent's screen and history
@@ -412,7 +414,7 @@ fleet spawn --role coder --var issue=212 "also update the README"
 - The file name is the role name.
 - **Precedence** on a name clash: user, then preset, then built-in, then project. A repository can add roles but never replace one of yours. The loser is listed as `(shadowed by …)`.
 - A file with a mistake, an unknown key included, is listed with its error and cannot be spawned. It still takes its name.
-- **Project roles** are ordinary repository files, changed by pull request like code. Anyone who can edit the repository, agents included, can edit them, so treat them as you would a script in it. They cannot set `manages = "fleet"`. `~/.fleet/roles/` is yours: agents are not meant to edit it.
+- **Project roles** are ordinary repository files, changed by pull request like code. Anyone who can edit the repository, agents included, can edit them, so treat them as you would a script in it. They cannot set `manages = "project"` or `"fleet"`. `~/.fleet/roles/` is yours: agents are not meant to edit it.
 - **Presets are now roles.** `[[gui.presets]]` is deprecated but still works: the daemon reads each one as a role named after its `name` ("Claude (continue)" becomes `claude-continue`). Move them to `~/.fleet/roles/`. A `presets` key in `[gui]`, `presets = []` included, turns the built-ins off. A preset with an unknown key, or a `name` or `fleet.*` label, is now a load error.
 
 #### A role file
@@ -428,7 +430,7 @@ fleet spawn --role coder --var issue=212 "also update the README"
 | `name` | the agent's name; may use the vars, and `{n}` for the first free number (`reviewer-{n}`) |
 | `vars` | names that must be given at spawn; `{var}` in the instructions and in `name` is replaced, and any other `{…}` stays as written |
 | `spawnable_by` | `"any"` (default), or a list of `"user"` and role names |
-| `manages` | `"descendants"` (default) or `"fleet"` |
+| `manages` | `"descendants"` (default), `"project"` ([project overseers](#project-overseers)) or `"fleet"` |
 
 For example, an overseer that only you can start, with its brief in `~/.fleet/roles/overseer.md`:
 
@@ -474,7 +476,7 @@ fleet spawn --role coder --var issue=212 --worktree --base origin/main "also upd
 - **Instructions** reach `claude` and `omp` through `--append-system-prompt`, and `codex` through `-c developer_instructions=…`. Any other program gets them as its first argument, followed by the task prompt.
 - **`fleet.role`:** the agent gets the reserved label `fleet.role=<name>`. Nobody can change it, and the agent's own children do not inherit it. This includes built-in and preset roles; a plain `fleet spawn -- <command>` sets none. The daemon also stores a snapshot of what the agent was started with.
 - **Reading it back:** `fleet role show --agent <id>` shows the snapshot. An agent may do this for the agents in its scope, and for itself with `--agent $FLEET_AGENT_ID` (by id only; [0136](docs/decisions/0136-an-agent-reads-its-own-role.md)).
-- **Restart** uses the role's current definition with the same vars and prompt. If the role was deleted, no longer loads, or its vars changed, the agent restarts from the snapshot and `fleet restart` prints a note saying why. A restart never switches an agent between a user and a project role of the same name, or gives it `manages = "fleet"` that it did not have.
+- **Restart** uses the role's current definition with the same vars and prompt. If the role was deleted, no longer loads, or its vars changed, the agent restarts from the snapshot and `fleet restart` prints a note saying why. A restart never switches an agent between a user and a project role of the same name, or widens what it manages (descendants, then its project, then the fleet). A role agent restarted by another agent always comes back with `descendants`.
 - Quotas and [spawn approval](#quotas-and-spawn-approval) apply to agents' role spawns as to any other.
 - Exit codes: 0, 1 unknown role, 2 usage or other error (a load error, a missing var), 3 forbidden. `fleet role list` exits 0 even when a role has an error.
 
@@ -482,6 +484,7 @@ fleet spawn --role coder --var issue=212 --worktree --base origin/main "also upd
 
 - **`spawnable_by`** is checked at every spawn and restart. `"user"` is you; any other entry is a role name and matches agents started from that role. A list without `"user"` refuses you too, and an agent with no role passes only `"any"`. In a user role, a name matches only agents whose own role is not a project role, so a repository's `overseer` cannot stand in for yours. A refusal is `forbidden: role x is spawnable only by …` (exit 3).
 - **`manages = "fleet"`** makes an overseer: its agent may act on **every agent on its daemon** (list, screen, history, attach, send, message by id, wait, kill, restart and remove), except your root shells (terminals you opened in the GUI) and itself. It still cannot change labels, approve spawns, answer your questions, read the daemon's log, restart the daemon, use `fleet node` or `fleet search`, use `fleet wt prune` or `--force`, or write roles. Its broadcasts (`--children`, `--descendants`, `--label`) stay in its own subtree, and quotas apply to it as to any agent. Only a user role with `spawnable_by = ["user"]` may say it.
+- **`manages = "project"`** makes an overseer of one project only; see [Project overseers](#project-overseers).
 - This is not a sandbox: an agent runs as your user, with the limits described under [Agents that spawn agents](#agents-that-spawn-agents).
 
 In the GUI, roles appear in New agent, the split chooser, the command palette and Settings › Roles; see [Roles in the GUI](#roles-in-the-gui).
@@ -580,6 +583,77 @@ fleet logs -f              # then follow new lines until Ctrl-C
 - Credentials and secret grants: **TBD** (M7)
 - Setting environment variables for an agent from the CLI: **TBD** (the protocol supports it)
 
+## Projects
+
+A **project** is a name and 1–20 **folders**, usually repository roots, kept by the daemon's built-in `projects` workflow. The CLI, the GUI and agents all see the same list, so you can look at one project's agents at a time. (Not to be confused with *project roles*, the [role files](#where-roles-come-from) in a repository.) Design: the [spec](docs/superpowers/specs/2026-11-29-projects-design.md), [0140](docs/decisions/0140-projects-workflow.md)–[0143](docs/decisions/0143-gui-projects.md).
+
+```sh
+fleet project new rent-web ~/Developer/rent-web ~/Developer/rent-web-api
+fleet project ls                                  # NAME FOLDERS DEFAULT FORMERLY
+fleet project ls --json
+fleet project edit rent-web --default ~/Developer/rent-web-api
+fleet project edit rent-web --folder ~/Developer/rent-web --default "" --rename rent
+fleet project rm rent                             # deletes the record; agents and files stay
+fleet ls --project rent-web
+fleet tree --project rent-web                     # matching agents and their ancestors
+```
+
+- **Names:** 1–40 characters of `a-z`, `0-9` and `-`; `all` is reserved.
+- **Folders:** absolute or `~/…`, where `~` is the **daemon's** home (over ssh, the remote one). `fleet` also takes relative ones and resolves them against your current folder. They are stored as real paths (symlinks resolved). Two projects cannot share a folder or have one inside another's.
+- **`new`** takes `--default FOLDER`, the folder new agents start in; it must be one of the folders. Without it, the first is used.
+- **`edit`:** `--folder` (repeatable) **replaces** all the folders; if that drops the default, pass `--default` too. `--default ""` clears it. `--rename NAME` keeps the old name as an alias (`FORMERLY`), so agents labelled with it still belong.
+- `rm` can also be written `delete`. Changing projects is yours alone: agents can only list them (`fleet project ls`, or `fleet action run projects.ls`). The actions are `projects.ls`, `projects.new`, `projects.edit` and `projects.delete` (see [Actions](#actions-fleet-action)).
+
+### Which project an agent is in
+
+1. Its `project` label, if that names a project or a former name of one. A label naming no project puts the agent in none.
+2. Without the label, the project with a folder holding its working directory (compared by whole path components, so `~/dev/rent` does not hold `~/dev/rent-web`).
+3. Else the project with a folder holding the **main checkout** of its git repository, so worktrees anywhere belong to their repository's project.
+4. Else none.
+
+**The label is set at spawn and inherited.** When you start an agent (`fleet spawn`, `fleet spawn --role`, `fleet wt new`, or the GUI, restarts included) and neither you nor the role gives a `project` label, the client adds `project=<name>` by rules 2 and 3. An agent's children inherit its labels, so they stay in its project even when they work in another folder, and an agent cannot give them a different one. You can change the label with `fleet label`.
+
+**Known trade-off:** the label is set just *after* the spawn, once the daemon has resolved the folder, so an agent you start is unlabelled for about one round trip (in the GUI, up to a few seconds while it waits for git facts). If it spawns a child in that window, the child does not inherit the project. If setting the label fails, the agent is still placed by its folder ([0140](docs/decisions/0140-projects-workflow.md)).
+
+`fleet ls --project` and `fleet tree --project` apply the rules to each agent. The GUI places whole trees by their **root**.
+
+### In the GUI
+
+- **Picker:** the chip left of the tab strip shows the current view: **All** (every agent) or one project. Click it for a menu of All and the projects, then **New Project…** and **Edit Projects…**. `cmd-alt-p` opens the same list of views as a keyboard picker. The palette has **Switch Project…**, **Switch to Project <name>**, **Switch to All Projects**, **New Project…** and **Edit Projects…**.
+- **Tabs:** All and each project have their own tabs and split layouts, saved per target and restored as you left them. A project you have never opened starts with one empty pane. Switching never detaches or kills anything: panes you have opened stay attached while hidden.
+- **Filtered:** the sidebar, the graph, the split chooser's agent list and the running/exited counts show the current project. The palette's and `ctrl-tab`'s agents, Search All Agents, spawn approval requests and Clear exited always cover every agent.
+- **Badges:** the picker shows what *other* projects hold for you (`rent-web • 1 needs you`, or `3 need you` across several). Its menu shows each project's agents that need you and its ended agents you have not seen there since the app started (`rent-web — 1 needs you · 2 ended`).
+- **Notifications** still come from every project. Clicking a notification, an exit toast or an agent in the menu-bar menu, or pressing `cmd-j` (next agent that needs you), switches to that agent's project first; an agent in no project switches to All. In All, nothing switches.
+- **Starting agents:** in a project, New agent starts in its default folder (else its first), ahead of Settings › Agents' default folder, and offers the project's folders first; a role's own folder still wins. New terminal keeps the focused agent's folder first, then the project's.
+- **Settings › Projects** lists the projects, with **New Project…**, **Edit** and **Delete** (click again to confirm). The form takes a name, comma-separated folders (absolute or `~/…`) and **New agents in**.
+
+With a daemon that has no `projects` workflow, the picker is hidden.
+
+### Project overseers
+
+A role with `manages = "project"` makes an overseer of one project. For example:
+
+```toml
+# ~/.fleet/roles/lead.toml
+description       = "Oversees one project's agents"
+program           = ["claude"]
+instructions_text = "Brief and review the agents of your project. Never merge."
+name              = "lead-{n}"
+spawnable_by      = ["user"]
+manages           = "project"
+```
+
+```sh
+fleet spawn --role lead --cwd ~/Developer/rent-web      # in the project that holds the folder
+fleet spawn --role lead --label project=rent-web        # or name the project yourself
+```
+
+- **Reach:** its own descendants, plus every agent whose `project` **label** has exactly the same value as its own. An agent that is in the project only by its folder, with no label, is not reached. It never reaches your root shells, itself, or (outside its own descendants) another overseer: a root agent with `manages = "project"` or `"fleet"`. With no `project` label it reaches only its descendants. The value is its label *now*: relabelling the overseer or a target takes effect at its next request (an attach already open keeps streaming until detached).
+- **Who gets it:** only a root agent, one you started. The role must be a user role (`~/.fleet/roles/`) whose `spawnable_by` is not `"any"`.
+- **Limits:** as for a fleet overseer, it cannot change labels, approve spawns or answer your questions, its broadcasts stay in its subtree, and its spawns are its descendants (which inherit its project).
+
+**Compared with `manages = "fleet"`:** a fleet overseer reaches every agent on the daemon, whatever its project (except your root shells and itself), and its role must have exactly `spawnable_by = ["user"]`. A project overseer is limited to one label value, so you can run one per project. It is not a sandbox either.
+
 ## GUI
 
 `fleetd.app` is a native macOS app (gpui) and a protocol client like `fleet`: it never reads node files, never starts a daemon unless you click for it, and leaves agents running when it quits or crashes. Design: [0028](docs/decisions/0028-gui-client.md).
@@ -609,7 +683,7 @@ Not yet verified by hand: connecting to a remote host over ssh, the "Start fleet
 
 ### Layout and keys
 
-- **Sidebar:** one vertical tab per agent (status dot, title, time since start, last line), grouped by project label or working directory. Right-click a tab for Kill or Open in new split. Hovering a tab shows Stop for a running agent, Restart and Remove for an exited or lost one.
+- **Sidebar:** one vertical tab per agent (status dot, title, time since start, last line), grouped by project label or working directory. Right-click a tab for Kill or Open in new split. Hovering a tab shows Stop for a running agent, Restart and Remove for an exited or lost one. Label and role chips sit on one line, ending in **+N** when more do not fit; a click on a chip shows the agent like the rest of the row, ⌥-click (or the chip's right-click **Filter by**) filters the sidebar by it, and its right-click **Copy** copies `key=value`. Every icon-only button has a tooltip, with its key binding when it has one.
 - **Panes:** rounded cards, up to 4 splits, each with header buttons: Stop (the circled square; Restart and Remove once the agent ended; always on the focused pane, on hover on the others), split right, split down, maximize, close. Close (×) only detaches; only Kill kills. Kill asks first ("Kill agent 7 (claude, ~/fleetd)?"); its "Don't ask again" sets `confirm_kill = false`.
 
 | Key | Action |
@@ -621,6 +695,7 @@ Not yet verified by hand: connecting to a remote host over ssh, the "Start fleet
 | `cmd-alt-arrows` | move focus between panes |
 | `cmd-1` … `cmd-4` | focus pane 1 to 4 |
 | `cmd-n` | new agent |
+| `cmd-alt-p` | switch [project](#in-the-gui) |
 | `cmd-shift-m` | send text to agents |
 | `cmd-shift-c` | Show Changes: the focused agent's diff, in a split beside it |
 | `cmd-c` / `cmd-v` | copy / paste |
@@ -629,7 +704,7 @@ Not yet verified by hand: connecting to a remote host over ssh, the "Start fleet
 
 [Roles](#roles) replace the old presets. The list is the connected daemon's, so over ssh you see the remote host's roles. With a daemon too old for roles, the GUI falls back to its own `[[gui.presets]]` and the programs on `PATH`. Design: [0135](docs/decisions/0135-m4b-gui-roles.md).
 
-- **New agent** has a button per role. A selected role shows its command, a field for each var (all are needed to spawn), Prompt, Name, extra Labels, the folder and New worktree. **Edit as command** copies the command and labels into a plain spawn, with no role.
+- **New agent** has a button per role. A selected role shows its command, a field for each var (all are needed to spawn), Prompt, Name, extra Labels, the folder and New worktree. Prompt is a text box: Return adds a line and `cmd-return` spawns. A local folder must exist (`~` works); a remote one cannot start with `~`. **Edit as command** copies the command and labels into a plain spawn, with no role.
 - **Split chooser:** keys 4 to 9 are the first six usable roles. A role without vars starts at once; one with vars shows as `Coder…` and opens New agent.
 - **Palette:** "New <role>…" for each usable role, and **Save as Role…** for the focused pane's agent.
 - **Settings › Roles** lists the roles, read-only, by source, with load errors, and can reveal `~/.fleet/roles` in Finder (local daemon only).
@@ -643,7 +718,7 @@ For agents in a git checkout (and a daemon with the `git-worktree` workflow):
 - **Show Changes** (⇧⌘C; the sidebar, graph and pane menus; the palette's "Show Changes: <agent>"; an ended agent's summary) opens a read-only **diff pane** in a split beside the agent's terminal, or focuses the one it already has. The header shows the worktree and branch, what it is against, files changed and `+/−`, a refresh button and the base / uncommitted / committed choice; a file list on the left (↑/↓ or click to jump, space to collapse) and the unified diff on the right with line numbers. It refreshes on open, with ⌘R or the button, and when the agent turns waiting, done or ended; never on a timer. Huge diffs stay cheap: only the rows on screen are drawn, and files past the caps start collapsed and load on expand. Diff panes are not saved across a relaunch.
 - **New agent** with a folder in a git checkout has a **New worktree** checkbox (remembered per target) with Slug, Branch (placeholder `fleet/<slug>`) and Base (placeholder: the default branch). Spawn then runs `git-worktree.new-agent` instead of a plain spawn.
 - **Archive Worktree…** (the sidebar, graph and pane menus, for an ended agent in a worktree, and the palette) asks first. A refusal shows its reason with **Archive Anyway**, except when an agent is still running there.
-- **Run Action…** (palette) lists every action the daemon offers and renders a form from each one's parameters; results show as a toast, a new agent, or a pane (diff, table or text); a refusal offers "Run Anyway" where a retry makes sense.
+- **Run Action…** (palette) lists every action the daemon offers and renders a form from each one's parameters (a destructive one asks first; **Back** or Escape returns to the form); results show as a toast, a new agent, or a pane (diff, table or text); a refusal offers "Run Anyway" where a retry makes sense.
 
 ### Agent tree and graph
 
@@ -680,12 +755,12 @@ Agents that spawn agents (see [Agents that spawn agents](#agents-that-spawn-agen
 
 ### Questions and spawn requests
 
-- **Questions.** An agent that asked with `fleet report waiting --question …` is "needs you". Its sidebar row and the strip under its pane header show the question with one button per choice (a click answers at once) and **Reply…**, which opens an Answer sheet with the question, the choices and a text field. A graph card shows the question in place of the last output line, with **Reply…**. The same answer is `fleet answer`. If the agent replaced the question meanwhile, your answer to the old one is refused.
+- **Questions.** An agent that asked with `fleet report waiting --question …` is "needs you". Its sidebar row and the strip under its pane header show the question with one button per choice (a click answers at once) and **Reply…**, which opens an Answer sheet with the question, the choices and a text box (Return adds a line, `cmd-return` sends). A graph card shows the question in place of the last output line, with **Reply…**. The same answer is `fleet answer`. If the agent replaced the question meanwhile, your answer to the old one is refused.
 - **Spawn requests.** With `[node] spawn_approval = true`, each waiting spawn is a card at the top of the sidebar (at the top right in the graph): "*name* (*id*) wants to start an agent", its command, folder and labels, and **Deny** / **Approve**. The same as `fleet pending`, `fleet approve` and `fleet deny`. There is no notification or countdown; `fleet pending` shows the time left. A daemon from before approval shows nothing here.
 
 ### Menu bar
 
-A status item is always present: Show fleetd, the running agents, New agent…, Switch fleetd…, Restart fleetd, Install agent skill and Quit. The app menu has Switch fleetd…, Install agent skill and Quit too. Closing the window keeps the app resident (the Dock icon hides); Show fleetd brings it back (not yet verified by hand, see above). **Quit only quits the GUI; agents keep running.**
+A status item is always present: Show fleetd, the running agents, New agent…, Switch fleetd…, Restart fleetd, Install agent skill and Quit. The app menu has Switch fleetd…, Install agent skill and Quit too. File, Edit, Agent, View and Window hold every app shortcut (new agent, terminal and tab, splits, close and reopen; restart, kill, rename, peek, Show Changes; the graph, Switch Project…, the sidebar's filter, status filters, grouping and Collapse/Expand All Groups; next and previous agent and the focus moves); the palette has all of these too. Closing the window keeps the app resident (the Dock icon hides); Show fleetd brings it back (not yet verified by hand, see above). **Quit only quits the GUI; agents keep running.**
 
 ### Configuration
 

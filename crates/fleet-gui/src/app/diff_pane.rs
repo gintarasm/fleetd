@@ -22,9 +22,9 @@ use gpui::{
 };
 
 use super::app_state::SessionApi;
-use super::controls::icon_button;
+use super::controls::{Tip, icon_button};
 use super::theme::{Theme, Typography, current as theme};
-use crate::core::diff::{DiffDoc, Row, RowKind, stat_text, table_lines, text_lines};
+use crate::core::diff::{DiffDoc, FileLoads, Row, RowKind, stat_text, table_lines, text_lines};
 use crate::core::icons::Icon;
 use crate::core::style::{radius, space, text};
 use crate::core::worktree::{AGAINST, DIFF, diff_params};
@@ -82,8 +82,13 @@ pub struct DiffPane {
     shown: Shown,
     /// A refresh is on its way (the old diff stays shown meanwhile).
     pub loading: bool,
-    /// Bumped by every request; a reply for an older one is dropped.
+    /// Bumped by every whole-diff request; a reply for an older one is
+    /// dropped.
     request: u64,
+    /// Bumped by every one-file request (an omitted file opened).
+    file_request: u64,
+    /// The one-file requests not yet answered (issue #231).
+    file_loads: FileLoads,
     /// How many diffs arrived (tests and the benchmark).
     pub loads: u64,
     session: Arc<dyn SessionApi>,
@@ -94,6 +99,10 @@ pub struct DiffPane {
     pub selected_file: usize,
     /// Selected rows: anchor and head (shown-row indices).
     selection: Option<(usize, usize)>,
+    /// The row the keys last scrolled to the top (hunk jumps, paging),
+    /// until the rows change or the wheel scrolls; else the top row is
+    /// read from the scroll offset.
+    cursor: Option<usize>,
     dragging: bool,
     font: Font,
     font_size: Pixels,
@@ -126,6 +135,8 @@ impl DiffPane {
             shown: Shown::Loading,
             loading: false,
             request: 0,
+            file_request: 0,
+            file_loads: FileLoads::default(),
             loads: 0,
             session,
             focus: cx.focus_handle(),
@@ -133,6 +144,7 @@ impl DiffPane {
             files_scroll: UniformListScrollHandle::new(),
             selected_file: 0,
             selection: None,
+            cursor: None,
             dragging: false,
             font,
             font_size,
@@ -154,7 +166,7 @@ impl DiffPane {
         let mut p = DiffPane::new(0, title, session, font, font_size, cx);
         p.call = Some(call);
         p.request += 1;
-        p.apply(None, Ok(result), cx);
+        p.apply(Ok(result), cx);
         p
     }
 
@@ -194,13 +206,15 @@ impl DiffPane {
 
     /// Asks for the diff again (the old one stays until the new arrives).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.request(None, cx);
+        self.request(cx);
     }
 
-    /// Shows the diff against `AGAINST[i]`.
+    /// Shows the diff against `AGAINST[i]`; files asked for under the old
+    /// one are dropped when they come.
     pub fn set_against(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < AGAINST.len() && i != self.against {
             self.against = i;
+            self.file_loads.clear();
             self.refresh(cx);
         }
     }
@@ -209,106 +223,136 @@ impl DiffPane {
     /// benchmark and tests).
     pub fn show_view(&mut self, view: &DiffView, cx: &mut Context<Self>) {
         self.request += 1;
-        self.apply(None, Ok(diff_result(view.clone())), cx);
+        self.apply(Ok(diff_result(view.clone())), cx);
     }
 
-    fn request(&mut self, file: Option<(usize, String)>, cx: &mut Context<Self>) {
+    /// Asks for the whole diff (or runs the view's call again).
+    fn request(&mut self, cx: &mut Context<Self>) {
         self.request += 1;
         let request = self.request;
-        if file.is_none() {
-            self.loading = true;
-        }
-        let call = match &self.call {
-            Some(call) if file.is_none() => call.clone(),
-            Some(_) => return,
-            None => RunAction {
-                name: DIFF.to_owned(),
-                params: diff_params(
-                    self.agent_id,
-                    AGAINST[self.against],
-                    file.as_ref().map(|(_, k)| k.as_str()),
-                ),
-                cwd: String::new(),
-            },
-        };
+        self.loading = true;
+        let call = self.call.clone().unwrap_or_else(|| RunAction {
+            name: DIFF.to_owned(),
+            params: diff_params(self.agent_id, AGAINST[self.against], None),
+            cwd: String::new(),
+        });
         let job = self.session.run_action(call);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { job() }).await;
             let _ = this.update(cx, |p, cx| {
-                // A file's hunks still fit a newer diff of the same files;
-                // a whole diff only if it is the newest asked for.
-                if file.is_none() && request != p.request {
-                    return;
+                if request == p.request {
+                    p.apply(result, cx);
                 }
-                p.apply(file.map(|(i, _)| i), result, cx);
             });
         })
         .detach();
     }
 
-    fn apply(
+    /// Asks for omitted file `key`'s hunks on their own. Its reply is
+    /// matched by key, and dropped unless it is the newest for that key
+    /// under the `against` shown (issue #231).
+    fn request_file(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.call.is_some() {
+            // A Run Action… view has no one-file call.
+            if let Shown::Diff(doc) = &mut self.shown {
+                doc.fail_file(&key, "too large to show in this view");
+            }
+            return;
+        }
+        self.file_request += 1;
+        let (id, against) = (self.file_request, self.against);
+        self.file_loads.ask(&key, id, against);
+        let job = self.session.run_action(RunAction {
+            name: DIFF.to_owned(),
+            params: diff_params(self.agent_id, AGAINST[against], Some(&key)),
+            cwd: String::new(),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update(cx, |p, cx| p.apply_file(&key, id, result, cx));
+        })
+        .detach();
+    }
+
+    /// A one-file reply: its hunks, or a note saying why there are none.
+    fn apply_file(
         &mut self,
-        file: Option<usize>,
+        key: &str,
+        id: u64,
         result: Result<ActionResult, String>,
         cx: &mut Context<Self>,
     ) {
+        if !self.file_loads.take(key, id, self.against) {
+            return;
+        }
+        let Shown::Diff(doc) = &mut self.shown else {
+            return;
+        };
+        let filled = match result.map(|r| r.outcome) {
+            Ok(Some(Outcome::View(fleet_proto::View {
+                kind: Some(view::Kind::Diff(v)),
+            }))) => match v.files.first() {
+                Some(f) => doc.fill_file(key, f),
+                None => doc.fail_file(key, "the diff has no such file"),
+            },
+            other => doc.fail_file(key, &why(other)),
+        };
+        if filled {
+            self.selection = None;
+            self.cursor = None;
+        }
+        cx.notify();
+    }
+
+    /// A whole-diff reply (or the view a call answered).
+    fn apply(&mut self, result: Result<ActionResult, String>, cx: &mut Context<Self>) {
         let view = match result.map(|r| r.outcome) {
             Ok(Some(Outcome::View(fleet_proto::View {
                 kind: Some(view::Kind::Diff(d)),
             }))) => Ok(d),
             Ok(Some(Outcome::View(fleet_proto::View {
                 kind: Some(view::Kind::Table(t)),
-            }))) if file.is_none() => {
+            }))) => {
                 self.show_text(t.title.clone(), table_lines(&t), cx);
                 return;
             }
             Ok(Some(Outcome::View(fleet_proto::View {
                 kind: Some(view::Kind::Text(t)),
-            }))) if file.is_none() => {
+            }))) => {
                 self.show_text(t.title.clone(), text_lines(&t.text), cx);
                 return;
             }
-            Ok(Some(Outcome::Data(d))) if file.is_none() => {
+            Ok(Some(Outcome::Data(d))) => {
                 self.show_text(String::new(), text_lines(&d.json), cx);
                 return;
             }
-            Ok(Some(Outcome::Refused(r))) => Err(r.reason),
-            Ok(Some(Outcome::Done(d))) => Err(d.message),
-            Ok(_) => Err("the diff action answered something else".to_owned()),
-            Err(e) => Err(e),
+            other => Err(why(other)),
         };
-        match (file, view) {
-            (Some(i), Ok(v)) => {
-                if let (Shown::Diff(doc), Some(f)) = (&mut self.shown, v.files.first()) {
-                    doc.replace_file(i, f);
-                }
-            }
-            (Some(_), Err(e)) => {
-                eprintln!("fleet-gui: cannot load the file's diff: {e}");
-            }
-            (None, Ok(v)) => {
+        self.loading = false;
+        self.loads += 1;
+        self.selection = None;
+        self.cursor = None;
+        match view {
+            Ok(v) => {
                 let mut doc = DiffDoc::new(&v);
-                // A refresh keeps what the user collapsed.
-                if let Shown::Diff(old) = &self.shown {
-                    for (i, f) in doc.files().to_vec().iter().enumerate() {
-                        let was = old.files().iter().find(|o| o.key == f.key);
-                        if was.is_some_and(|o| o.collapsed && !o.omitted) && !f.collapsed {
-                            doc.toggle(i);
-                        }
+                // A refresh keeps what the user collapsed, and opens the
+                // omitted files the user opened again.
+                let ask = match &self.shown {
+                    Shown::Diff(old) => doc.carry_over(old),
+                    _ => Vec::new(),
+                };
+                self.selected_file = self.selected_file.min(doc.files().len().saturating_sub(1));
+                self.shown = Shown::Diff(doc);
+                for key in ask {
+                    // One still on its way under this against fills it.
+                    if !self.file_loads.is_pending(&key, self.against) {
+                        self.request_file(key, cx);
                     }
                 }
-                self.selected_file = self.selected_file.min(doc.files().len().saturating_sub(1));
-                self.selection = None;
-                self.shown = Shown::Diff(doc);
-                self.loading = false;
-                self.loads += 1;
             }
-            (None, Err(e)) => {
-                self.shown = Shown::Failed(e);
-                self.loading = false;
-                self.loads += 1;
-            }
+            Err(e) => self.shown = Shown::Failed(e),
         }
         cx.notify();
     }
@@ -336,11 +380,113 @@ impl DiffPane {
             return;
         };
         self.selection = None;
+        self.cursor = None;
         if doc.toggle(i) {
             let key = doc.files()[i].key.clone();
-            self.request(Some((i, key)), cx);
+            self.request_file(key, cx);
         }
         cx.notify();
+    }
+
+    /// Collapses every file, or expands them all when all are collapsed
+    /// (⌥Space, ⌥-click on a file header).
+    pub fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        let Shown::Diff(doc) = &mut self.shown else {
+            return;
+        };
+        doc.toggle_all();
+        self.selection = None;
+        self.cursor = None;
+        if let Some(row) = self.doc().and_then(|d| d.header_row(self.selected_file)) {
+            self.scroll_to(row, cx);
+        }
+        cx.notify();
+    }
+
+    /// The row at the top of the list: where the keys last scrolled, else
+    /// read from the scroll offset.
+    pub fn top_row(&self) -> usize {
+        self.cursor.unwrap_or_else(|| self.offset_row())
+    }
+
+    /// The row the scroll offset puts at the top.
+    fn offset_row(&self) -> usize {
+        let row_h = self.row_height();
+        let offset = -self.scroll.0.borrow().base_handle.offset().y;
+        if row_h > px(0.) {
+            (offset / row_h).floor().max(0.0) as usize
+        } else {
+            0
+        }
+    }
+
+    /// Scrolls row `row` to the top (as far as the list goes).
+    fn scroll_to(&mut self, row: usize, cx: &mut Context<Self>) {
+        let n = self.row_count();
+        if n == 0 {
+            return;
+        }
+        let row = row.min(n - 1);
+        self.scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
+        self.cursor = Some(row);
+        if let Some(f) = self.doc().and_then(|d| d.file_at(row)) {
+            self.selected_file = f;
+            self.files_scroll.scroll_to_item(f, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    /// Scrolls the next (or previous) hunk header to the top (`n`/`p`,
+    /// ⌥↓/⌥↑).
+    pub fn jump_hunk(&mut self, next: bool, cx: &mut Context<Self>) {
+        let top = self.top_row();
+        let Some(doc) = self.doc() else { return };
+        let to = if next {
+            doc.next_hunk(top)
+        } else {
+            doc.prev_hunk(top)
+        };
+        if let Some(row) = to {
+            self.scroll_to(row, cx);
+        }
+    }
+
+    /// How many rows fit the viewport (at least one).
+    fn page_rows(&self) -> usize {
+        let h = self.scroll.0.borrow().base_handle.bounds().size.height;
+        let row_h = self.row_height();
+        if row_h > px(0.) {
+            ((h / row_h).floor() as usize).max(1)
+        } else {
+            1
+        }
+    }
+
+    /// Page Up / Page Down: a viewport up or down.
+    pub fn page(&mut self, down: bool, cx: &mut Context<Self>) {
+        let (top, page) = (self.top_row(), self.page_rows());
+        let row = if down {
+            top + page
+        } else {
+            top.saturating_sub(page)
+        };
+        self.scroll_to(row, cx);
+    }
+
+    /// Home / End: the first or last row.
+    pub fn scroll_edge(&mut self, end: bool, cx: &mut Context<Self>) {
+        let n = self.row_count();
+        if n == 0 {
+            return;
+        }
+        if end {
+            self.scroll
+                .scroll_to_item_strict(n - 1, ScrollStrategy::Bottom);
+            self.cursor = Some(n.saturating_sub(self.page_rows()));
+            cx.notify();
+        } else {
+            self.scroll_to(0, cx);
+        }
     }
 
     /// Selects file `i` and scrolls its header to the top.
@@ -351,6 +497,7 @@ impl DiffPane {
         }
         if let Some(row) = doc.header_row(i) {
             self.scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
+            self.cursor = Some(row);
         }
         self.files_scroll.scroll_to_item(i, ScrollStrategy::Center);
         self.selected_file = i;
@@ -372,8 +519,14 @@ impl DiffPane {
         }
     }
 
+    /// What ⌘C copies: the selection, else the hunk under the top row.
+    pub fn copy_text(&self) -> Option<String> {
+        self.selected_text()
+            .or_else(|| self.doc().and_then(|d| d.hunk_text(self.top_row())))
+    }
+
     fn copy(&mut self, _: &CopyDiff, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.selected_text() {
+        if let Some(text) = self.copy_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -392,22 +545,37 @@ impl DiffPane {
 
     fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
-        if m.platform || m.control || m.alt {
+        if m.platform || m.control || m.shift {
             return;
         }
-        let files = self.doc().map_or(0, |d| d.files().len());
-        if files == 0 {
-            return;
-        }
-        match ev.keystroke.key.as_str() {
-            "up" => self.select_file(self.selected_file.saturating_sub(1), cx),
-            "down" => self.select_file((self.selected_file + 1).min(files - 1), cx),
-            "space" => {
-                let i = self.selected_file;
-                self.toggle_file(i, cx);
-                self.select_file(i, cx);
+        let key = ev.keystroke.key.as_str();
+        // Paging works on any view; the rest on a diff with files.
+        match (key, m.alt) {
+            ("pagedown", false) => self.page(true, cx),
+            ("pageup", false) => self.page(false, cx),
+            ("home", false) => self.scroll_edge(false, cx),
+            ("end", false) => self.scroll_edge(true, cx),
+            _ => {
+                let files = self.doc().map_or(0, |d| d.files().len());
+                if files == 0 {
+                    return;
+                }
+                match (key, m.alt) {
+                    ("n", false) | ("down", true) => self.jump_hunk(true, cx),
+                    ("p", false) | ("up", true) => self.jump_hunk(false, cx),
+                    ("space", true) => self.toggle_all(cx),
+                    ("up", false) => self.select_file(self.selected_file.saturating_sub(1), cx),
+                    ("down", false) => {
+                        self.select_file((self.selected_file + 1).min(files - 1), cx)
+                    }
+                    ("space", false) => {
+                        let i = self.selected_file;
+                        self.toggle_file(i, cx);
+                        self.select_file(i, cx);
+                    }
+                    _ => return,
+                }
             }
-            _ => return,
         }
         cx.stop_propagation();
     }
@@ -423,7 +591,11 @@ impl DiffPane {
         if let Some(row) = self.doc().and_then(|d| d.row(i)).cloned() {
             if row.kind == RowKind::File && !ev.modifiers.shift {
                 self.selected_file = row.file;
-                self.toggle_file(row.file, cx);
+                if ev.modifiers.alt {
+                    self.toggle_all(cx);
+                } else {
+                    self.toggle_file(row.file, cx);
+                }
                 return;
             }
             self.selected_file = row.file;
@@ -572,13 +744,19 @@ impl DiffPane {
                 )
             })
             .child(
-                icon_button("diff-refresh", Icon::Restart, theme, true)
-                    .debug_selector(|| "diff-refresh".to_owned())
-                    .when(self.loading, |b| b.opacity(0.5))
-                    .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
+                icon_button(
+                    "diff-refresh",
+                    Icon::Restart,
+                    theme,
+                    true,
+                    Tip::keyed("Refresh", RefreshDiff),
+                )
+                .debug_selector(|| "diff-refresh".to_owned())
+                .when(self.loading, |b| b.opacity(0.5))
+                .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
             )
             .child(
-                icon_button("diff-close", Icon::Close, theme, true)
+                icon_button("diff-close", Icon::Close, theme, true, Tip::new("Close"))
                     .debug_selector(|| "diff-close".to_owned())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DiffPaneEvent::Close))),
             )
@@ -682,12 +860,7 @@ impl DiffPane {
         let count = doc.len();
         // The sticky header: the file of the top row, unless that row is
         // its own header.
-        let offset = -self.scroll.0.borrow().base_handle.offset().y;
-        let top = if row_h > px(0.) {
-            (offset / row_h).floor().max(0.0) as usize
-        } else {
-            0
-        };
+        let top = self.offset_row();
         let sticky = doc
             .file_at(top)
             .filter(|_| doc.row(top).is_some_and(|r| r.kind != RowKind::File))
@@ -737,7 +910,10 @@ impl DiffPane {
             .font(font)
             .text_size(font_size)
             .line_height(row_h)
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_scroll_wheel(cx.listener(|p, _, _, cx| {
+                p.cursor = None;
+                cx.notify();
+            }))
             .child(list)
             .children(sticky.map(|(f, row)| {
                 let collapsed = doc.files().get(f).is_some_and(|f| f.collapsed);
@@ -888,6 +1064,16 @@ fn row_element(
     }
 }
 
+/// Why a reply holds no view: the refusal, the message, or the error.
+fn why(r: Result<Option<Outcome>, String>) -> String {
+    match r {
+        Ok(Some(Outcome::Refused(r))) => r.reason,
+        Ok(Some(Outcome::Done(d))) => d.message,
+        Ok(_) => "the diff action answered something else".to_owned(),
+        Err(e) => e,
+    }
+}
+
 /// A `view` result holding `view`.
 pub fn diff_result(view: DiffView) -> ActionResult {
     ActionResult {
@@ -988,5 +1174,283 @@ impl Render for DiffPane {
             .bg(theme.card)
             .child(header)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, Mutex};
+
+    use fleet_proto::{FileDiff, FileStatus, Hunk, param_value::Value};
+    use fleet_term::Palette;
+    use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, font, px};
+
+    use super::*;
+    use crate::app::app_state::{ActionJob, SessionApi};
+    use crate::app::pane_view::InputSink;
+    use crate::core::diff::RowKind;
+    use crate::core::pane::PaneModel;
+    use crate::core::session::{AgentRow, PaneId};
+    use crate::core::spawn::SpawnRequest;
+
+    /// A session answering actions from a queue, in the order asked.
+    #[derive(Default)]
+    struct Fake {
+        calls: Mutex<Vec<RunAction>>,
+        answers: Mutex<VecDeque<Result<ActionResult, String>>>,
+    }
+
+    impl Fake {
+        fn answer(&self, r: Result<ActionResult, String>) {
+            self.answers.lock().unwrap().push_back(r);
+        }
+        fn calls(&self) -> Vec<RunAction> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl InputSink for Fake {
+        fn input(&self, _: PaneId, _: Vec<u8>) {}
+        fn resize(&self, _: PaneId, _: u16, _: u16) {}
+    }
+
+    impl SessionApi for Fake {
+        fn agents(&self) -> Vec<AgentRow> {
+            Vec::new()
+        }
+        fn spawn(&self, _: SpawnRequest, _: u16, _: u16, _: PaneId) -> Result<(), String> {
+            Ok(())
+        }
+        fn kill(&self, _: u64) {}
+        fn restart(&self, _: u64) {}
+        fn restart_in_pane(&self, _: PaneId, _: u64, _: u16, _: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn forget(&self, _: Vec<u64>) {}
+        fn rename(&self, _: u64, _: String) {}
+        fn clear_exited(&self) {}
+        fn replaced(&self) -> HashMap<u64, u64> {
+            HashMap::new()
+        }
+        fn open_pane(&self, _: PaneId, _: Option<u64>) -> Arc<Mutex<PaneModel>> {
+            unreachable!()
+        }
+        fn attach(&self, _: PaneId, _: u64) {}
+        fn close_pane(&self, _: PaneId) {}
+        fn set_palette(&self, _: Palette) {}
+        fn run_action(&self, call: RunAction) -> ActionJob {
+            self.calls.lock().unwrap().push(call);
+            let r = self
+                .answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err("nothing scripted".into()));
+            Box::new(move || r)
+        }
+    }
+
+    fn file(path: &str, body: Option<&str>) -> FileDiff {
+        FileDiff {
+            old_path: path.into(),
+            new_path: path.into(),
+            status: FileStatus::FileModified as i32,
+            hunks_omitted: body.is_none(),
+            hunks: body
+                .map(|b| {
+                    vec![Hunk {
+                        old_start: 1,
+                        old_lines: 1,
+                        new_start: 1,
+                        new_lines: 1,
+                        body: b.as_bytes().to_vec(),
+                        ..Default::default()
+                    }]
+                })
+                .unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    fn view_of(files: Vec<FileDiff>) -> DiffView {
+        DiffView {
+            files_changed: files.len() as u32,
+            files,
+            ..Default::default()
+        }
+    }
+
+    fn one(path: &str, body: &str) -> Result<ActionResult, String> {
+        Ok(diff_result(view_of(vec![file(path, Some(body))])))
+    }
+
+    fn pane(cx: &mut TestAppContext, fake: &Arc<Fake>) -> Entity<DiffPane> {
+        let session: Arc<dyn SessionApi> = fake.clone();
+        cx.new(|cx| DiffPane::new(1, "a".into(), session, font("Menlo"), px(13.), cx))
+    }
+
+    /// Each shown row as `(file key, text)`.
+    fn rows(p: &Entity<DiffPane>, cx: &mut TestAppContext) -> Vec<(String, String)> {
+        p.read_with(cx, |p, _| {
+            let d = p.doc().unwrap();
+            (0..d.len())
+                .map(|i| {
+                    let r = d.row(i).unwrap();
+                    (d.files()[r.file].key.clone(), r.text.clone())
+                })
+                .collect()
+        })
+    }
+
+    fn against(call: &RunAction) -> Option<Value> {
+        call.params.get("against").and_then(|v| v.value.clone())
+    }
+
+    #[gpui::test]
+    fn a_files_reply_after_a_refresh_that_inserted_an_earlier_file_lands_on_its_key(
+        cx: &mut TestAppContext,
+    ) {
+        let fake = Arc::new(Fake::default());
+        let p = pane(cx, &fake);
+        p.update(cx, |p, cx| {
+            p.show_view(&view_of(vec![file("b.rs", None)]), cx)
+        });
+        fake.answer(one("b.rs", "-old\n+new\n"));
+        p.update(cx, |p, cx| {
+            p.toggle_file(0, cx);
+            // The refresh's reply comes first: a.rs now sorts before b.rs.
+            let refreshed = view_of(vec![file("a.rs", Some("-x\n+y\n")), file("b.rs", None)]);
+            p.show_view(&refreshed, cx);
+        });
+        cx.run_until_parked();
+        let shown = rows(&p, cx);
+        assert_eq!(shown[0], ("a.rs".into(), "a.rs".into()));
+        assert_eq!(shown[2], ("a.rs".into(), "x".into()));
+        let b: Vec<_> = shown.iter().filter(|(k, _)| k == "b.rs").collect();
+        assert_eq!(b.len(), 4, "{shown:?}");
+        assert_eq!(b[3].1, "new");
+        // b.rs was still on its way: it is not asked for twice.
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_files_reply_under_the_old_against_is_dropped(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::default());
+        let p = pane(cx, &fake);
+        p.update(cx, |p, cx| {
+            p.show_view(&view_of(vec![file("b.rs", None)]), cx)
+        });
+        fake.answer(one("b.rs", "-base\n+base\n"));
+        fake.answer(Ok(diff_result(view_of(vec![file("b.rs", None)]))));
+        fake.answer(one("b.rs", "-uncommitted\n+uncommitted\n"));
+        p.update(cx, |p, cx| {
+            p.toggle_file(0, cx);
+            p.set_against(1, cx);
+        });
+        cx.run_until_parked();
+        let texts: Vec<_> = rows(&p, cx).into_iter().map(|(_, t)| t).collect();
+        assert!(texts.contains(&"uncommitted".to_owned()), "{texts:?}");
+        assert!(!texts.contains(&"base".to_owned()), "{texts:?}");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            against(&calls[2]),
+            Some(Value::String("uncommitted".into()))
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_load_shows_a_note_row(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::default());
+        let p = pane(cx, &fake);
+        p.update(cx, |p, cx| {
+            p.show_view(&view_of(vec![file("b.rs", None)]), cx)
+        });
+        fake.answer(Err("connection lost".into()));
+        p.update(cx, |p, cx| p.toggle_file(0, cx));
+        assert_eq!(rows(&p, cx)[1].1, "Loading\u{2026}");
+        cx.run_until_parked();
+        let (kind, text) = p.read_with(cx, |p, _| {
+            let r = p.doc().unwrap().row(1).unwrap();
+            (r.kind, r.text.clone())
+        });
+        assert_eq!(kind, RowKind::Note);
+        assert_eq!(text, "Cannot load this file: connection lost");
+    }
+
+    #[gpui::test]
+    fn an_opened_omitted_file_stays_open_after_a_refresh(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::default());
+        let p = pane(cx, &fake);
+        p.update(cx, |p, cx| {
+            p.show_view(&view_of(vec![file("b.rs", None)]), cx)
+        });
+        fake.answer(one("b.rs", "-1\n+2\n"));
+        p.update(cx, |p, cx| p.toggle_file(0, cx));
+        cx.run_until_parked();
+        assert_eq!(rows(&p, cx).len(), 4);
+        fake.answer(Ok(diff_result(view_of(vec![file("b.rs", None)]))));
+        fake.answer(one("b.rs", "-1\n+3\n"));
+        p.update(cx, |p, cx| p.refresh(cx));
+        cx.run_until_parked();
+        let texts: Vec<_> = rows(&p, cx).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(texts, ["b.rs", "@@ -1,1 +1,1 @@", "1", "3"]);
+        assert!(p.read_with(cx, |p, _| !p.doc().unwrap().files()[0].collapsed));
+    }
+
+    fn window(cx: &mut TestAppContext) -> (Entity<DiffPane>, &mut VisualTestContext) {
+        cx.update(bind_keys);
+        let fake = Arc::new(Fake::default());
+        let session: Arc<dyn SessionApi> = fake;
+        let (p, cx) = cx.add_window_view(|_, cx| {
+            DiffPane::new(1, "a".into(), session, font("Menlo"), px(13.), cx)
+        });
+        let two = view_of(vec![
+            file("a.rs", Some("-x\n+y\n")),
+            file("b.rs", Some("-p\n+q\n")),
+        ]);
+        p.update_in(cx, |p, window, cx| {
+            p.show_view(&two, cx);
+            window.focus(&p.focus);
+        });
+        cx.run_until_parked();
+        (p, cx)
+    }
+
+    #[gpui::test]
+    fn n_and_p_scroll_to_the_next_and_previous_hunk(cx: &mut TestAppContext) {
+        let (p, cx) = window(cx);
+        // a.rs: 0 header, 1 @@, 2-3; b.rs: 4 header, 5 @@, 6-7.
+        cx.simulate_keystrokes("n");
+        assert_eq!(p.read_with(cx, |p, _| p.top_row()), 1);
+        cx.simulate_keystrokes("n");
+        assert_eq!(
+            p.read_with(cx, |p, _| (p.top_row(), p.selected_file)),
+            (5, 1)
+        );
+        cx.simulate_keystrokes("p");
+        assert_eq!(p.read_with(cx, |p, _| p.top_row()), 1);
+        cx.simulate_keystrokes("alt-down");
+        assert_eq!(p.read_with(cx, |p, _| p.top_row()), 5);
+        cx.simulate_keystrokes("home");
+        assert_eq!(p.read_with(cx, |p, _| p.top_row()), 0);
+        // ⌘C with no selection copies the hunk under the top row.
+        cx.simulate_keystrokes("n n cmd-c");
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("@@ -1,1 +1,1 @@\n-p\n+q\n"));
+    }
+
+    #[gpui::test]
+    fn alt_space_collapses_and_expands_every_file(cx: &mut TestAppContext) {
+        let (p, cx) = window(cx);
+        cx.simulate_keystrokes("alt-space");
+        let collapsed = p.read_with(cx, |p, _| {
+            let d = p.doc().unwrap();
+            (d.len(), d.files().iter().all(|f| f.collapsed))
+        });
+        assert_eq!(collapsed, (2, true));
+        cx.simulate_keystrokes("alt-space");
+        assert_eq!(p.read_with(cx, |p, _| p.doc().unwrap().len()), 8);
     }
 }

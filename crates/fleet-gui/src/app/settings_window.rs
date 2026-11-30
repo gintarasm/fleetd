@@ -129,8 +129,11 @@ pub struct SettingsWindow {
     /// The folders Settings › Roles offers: the focused pane's agent's,
     /// then the recent ones.
     pub(crate) roles_dirs: Vec<String>,
-    /// Why the last change was not applied.
+    /// Why the last switch, choice or step was not applied.
     pub(crate) error: Option<String>,
+    /// Why each text field's text was not applied, by [`TextSetting`];
+    /// shown under it until that field applies (ADR 0152).
+    field_errors: [Option<String>; TEXT_SETTINGS.len()],
     /// Settings › Projects' open form, its fields, and what it says.
     pub(crate) projects: super::settings_projects::ProjectsPane,
     _subscriptions: Vec<Subscription>,
@@ -188,6 +191,7 @@ impl SettingsWindow {
             roles_dir,
             roles_dirs,
             error: None,
+            field_errors: Default::default(),
             projects: Default::default(),
             _subscriptions: subs,
         }
@@ -197,9 +201,27 @@ impl SettingsWindow {
         self.section
     }
 
-    /// Why the last change was not applied, if it was not.
+    /// Why the last switch, choice or step was not applied, if it was not.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Why `which`'s text was not applied, if it was not.
+    pub fn field_error(&self, which: TextSetting) -> Option<&str> {
+        self.field_errors[which as usize].as_deref()
+    }
+
+    /// `which`'s control with its error under it.
+    fn with_error(&self, which: TextSetting, control: Div, theme: &Theme) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(space::XXS))
+            .child(control)
+            .children(self.field_error(which).map(|e| {
+                error_text(SharedString::from(e.to_owned()), theme)
+                    .debug_selector(move || format!("settings-error-{which:?}"))
+            }))
     }
 
     fn field(&self, which: TextSetting) -> &Entity<TextField> {
@@ -257,24 +279,27 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Applies a text field's text (a command that does not parse is
-    /// shown, not applied).
+    /// Applies a text field's text. One that cannot be applied (a command
+    /// that does not parse, a file that cannot be written) stays in the
+    /// field, with why under it.
     pub fn commit(&mut self, which: TextSetting, cx: &mut Context<Self>) {
         let change = match which {
-            TextSetting::FontFamily => {
-                Change::FontFamily(self.font_family.read(cx).text().to_owned())
+            TextSetting::FontFamily => Ok(Change::FontFamily(self.field_text(which, cx))),
+            TextSetting::DefaultDir => Ok(Change::DefaultDir(self.field_text(which, cx))),
+            TextSetting::DefaultCommand => {
+                parse_command_line(&self.field_text(which, cx)).map(Change::DefaultCommand)
             }
-            TextSetting::DefaultDir => Change::DefaultDir(self.folder.read(cx).text().to_owned()),
-            TextSetting::DefaultCommand => match parse_command_line(self.command.read(cx).text()) {
-                Ok(words) => Change::DefaultCommand(words),
-                Err(e) => {
-                    self.error = Some(e);
-                    cx.notify();
-                    return;
-                }
-            },
         };
-        self.change(change, cx);
+        let result = change.and_then(|change| {
+            self.app
+                .update(cx, |a, cx| a.change_settings(vec![change], cx))
+        });
+        let applied = result.is_ok();
+        self.field_errors[which as usize] = result.err();
+        cx.notify();
+        if !applied {
+            return;
+        }
         // Show what was kept (trimmed, or the default family).
         let c = self.app.read(cx).config();
         let text = match which {
@@ -571,7 +596,11 @@ impl SettingsWindow {
             .child(setting_row(
                 "Terminal font",
                 Some("An installed family; Menlo when it is missing"),
-                div().w(px(220.)).child(self.font_family.clone()),
+                self.with_error(
+                    TextSetting::FontFamily,
+                    div().w(px(220.)).child(self.font_family.clone()),
+                    theme,
+                ),
                 theme,
             ))
             .child(setting_row("Font size", None, font_size, theme))
@@ -700,13 +729,17 @@ impl SettingsWindow {
             .child(setting_row(
                 "Default command",
                 Some("New agent (⌘N) starts with it; shell quoting applies"),
-                div().w(px(300.)).child(self.command.clone()),
+                self.with_error(
+                    TextSetting::DefaultCommand,
+                    div().w(px(300.)).child(self.command.clone()),
+                    theme,
+                ),
                 theme,
             ))
             .child(setting_row(
                 "Default folder",
                 Some("New agent's folder; empty: the most recent one"),
-                folder,
+                self.with_error(TextSetting::DefaultDir, folder, theme),
                 theme,
             ))
     }

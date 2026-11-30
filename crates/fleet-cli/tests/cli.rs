@@ -1025,8 +1025,15 @@ fn skill_print_has_frontmatter() {
     }
     assert_eq!(lines.len(), 2, "{front}");
     assert!(!body.trim().is_empty());
-    assert!(SKILL.lines().count() < 270);
-    for needle in ["$FLEET_AGENT_ID", "--lines"] {
+    assert!(SKILL.lines().count() < 290);
+    for needle in [
+        "$FLEET_AGENT_ID",
+        "--lines",
+        "projects.ls",
+        "fleet ls --project",
+        "manages = \"project\"",
+        "inherit its `project` label",
+    ] {
         assert!(SKILL.contains(needle), "skill lacks {needle}");
     }
 }
@@ -1107,6 +1114,8 @@ fn skill_examples_run() {
 
     let d = Daemon::start();
     let work = TempDir::new().unwrap();
+    // The project the `--project NAME` example lists.
+    d.ok(&["project", "new", "demo", work.path().to_str().unwrap()]);
     for example in &examples {
         // These need an agent's identity or block until something happens;
         // their own tests run them (`report`, `mailbox`, `lease`), and
@@ -1135,6 +1144,7 @@ fn skill_examples_run() {
                 "<id>" => id.clone(),
                 "DIR" => work.path().to_string_lossy().into_owned(),
                 "N" => "20".into(),
+                "NAME" => "demo".into(),
                 _ => w.clone(),
             });
         }

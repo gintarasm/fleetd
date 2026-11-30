@@ -5,7 +5,7 @@
 //! is [`TextEdit`]; this draws it and turns events into its commands.
 //!
 //! [`TextField::multiline`] makes a text box instead (the Send sheet's
-//! message, ADR 0083): Return types a line break, the text wraps at the
+//! message, ADR 0083; New agent's first task and Answer, ADR 0152): Return types a line break, the text wraps at the
 //! field's width, ↑/↓ move by row, ⌘←/⌘→ to the line's ends, and the
 //! box scrolls to keep the caret in view.
 
@@ -320,14 +320,14 @@ impl TextField {
         }
     }
 
-    /// Pastes the clipboard's first line (a one-line field), or all of
-    /// it (a text box).
+    /// Pastes the clipboard. A one-line field drops the copied text's
+    /// last line break and takes the others as spaces (ADR 0152).
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
             let pasted = if self.rows.is_some() {
                 text.as_str()
             } else {
-                text.lines().next().unwrap_or("")
+                text.trim_end_matches(['\r', '\n'])
             };
             self.edit.unmark();
             self.edit.insert(pasted);
@@ -993,6 +993,12 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A Return nothing handled arrives as text: in one line it types
+        // nothing, not the space a pasted line break becomes.
+        let bare_return = !text.is_empty() && text.chars().all(|c| matches!(c, '\r' | '\n'));
+        if bare_return && self.rows.is_none() && self.edit.marked().is_none() {
+            return;
+        }
         self.edit.replace_utf16(range, text);
         self.changed(cx);
     }
@@ -1078,9 +1084,11 @@ mod tests {
         assert_eq!(text(&view, cx), "");
         let clip = cx.read_from_clipboard().and_then(|c| c.text());
         assert_eq!(clip.as_deref(), Some("~/src"));
-        cx.write_to_clipboard(ClipboardItem::new_string("/tmp\nsecond".into()));
+        // One line: a run of breaks is one space, and the copied line's
+        // own end is dropped.
+        cx.write_to_clipboard(ClipboardItem::new_string("done.\r\n\nNext step\n".into()));
         cx.simulate_keystrokes("cmd-v");
-        assert_eq!(text(&view, cx), "/tmp", "one line only");
+        assert_eq!(text(&view, cx), "done. Next step");
         cx.simulate_keystrokes("cmd-z");
         assert_eq!(text(&view, cx), "");
         cx.simulate_keystrokes("cmd-z");

@@ -77,7 +77,7 @@ fn the_sheet_selects_a_role_and_sends_spawn_role(cx: &mut TestAppContext) {
     with_roles(&fake);
     let mut s = setup(cx, &fake, dir.path());
     s.cx.simulate_keystrokes("cmd-n");
-    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/fleetd");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/usr");
     s.cx.run_until_parked();
     // Buttons: the usable roles (not the broken one), with a note.
     assert!(drawn(&mut s, "role-errors"));
@@ -117,8 +117,8 @@ fn the_sheet_selects_a_role_and_sends_spawn_role(cx: &mut TestAppContext) {
     assert_eq!(req.role, "coder");
     assert_eq!(req.vars["issue"], "212");
     assert_eq!(req.prompt, "start with the tests");
-    assert_eq!(req.cwd, "/w/fleetd");
-    assert_eq!(req.from_dir, "/w/fleetd");
+    assert_eq!(req.cwd, "/usr");
+    assert_eq!(req.from_dir, "/usr");
     assert_eq!(req.name, "");
     // Not a plain spawn, and the sheet closed.
     assert!(!fake.calls().iter().any(|c| matches!(c, Call::Spawn { .. })));
@@ -132,13 +132,13 @@ fn edit_as_command_leaves_the_role_for_a_plain_spawn(cx: &mut TestAppContext) {
     with_roles(&fake);
     let mut s = setup(cx, &fake, dir.path());
     s.cx.simulate_keystrokes("cmd-n");
-    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/fleetd");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/usr");
     click(&mut s, "role-2");
     assert_eq!(selected_role(&mut s).as_deref(), Some("claude"));
     click(&mut s, "edit-as-command");
     assert_eq!(selected_role(&mut s), None);
     assert_eq!(sheet_text(&mut s, |sh| sh.command.clone()), "claude");
-    s.cx.simulate_keystrokes("enter");
+    s.cx.simulate_keystrokes("cmd-enter");
     let req = last_spawn(&fake);
     assert_eq!(req.program, "claude");
     assert!(!req.labels.contains_key("fleet.role"));
@@ -331,10 +331,10 @@ fn folder_still(s: &mut Setup<'_>) {
 /// `/w/a` has the project role coder; `/w/b` does not.
 fn two_folders(fake: &Fake) {
     let mut by_dir = fake.roles_by_dir.lock().unwrap();
-    by_dir.insert("/w/a".into(), fixture());
+    by_dir.insert("/usr".into(), fixture());
     let mut b = fixture();
     b.roles.retain(|r| r.spec.as_ref().unwrap().name != "coder");
-    by_dir.insert("/w/b".into(), b);
+    by_dir.insert("/usr/share".into(), b);
 }
 
 #[gpui::test]
@@ -343,7 +343,11 @@ fn each_view_shows_the_roles_of_its_own_folder(cx: &mut TestAppContext) {
     let fake = Arc::new(Fake::default());
     two_folders(&fake);
     let mut s = setup(cx, &fake, dir.path());
-    agents(&mut s, &fake, vec![row(7, "/w/a", 1), row(8, "/w/b", 2)]);
+    agents(
+        &mut s,
+        &fake,
+        vec![row(7, "/usr", 1), row(8, "/usr/share", 2)],
+    );
     // The palette on /w/a's agent lists coder.
     click(&mut s, "tab-7");
     s.cx.simulate_keystrokes("cmd-p");
@@ -375,12 +379,12 @@ fn each_view_shows_the_roles_of_its_own_folder(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(chooser_titles(&mut s)[3..], ["overseer", "Claude"]);
-    s.app.update(s.cx, |a, cx| a.fetch_roles("/w/a", cx));
+    s.app.update(s.cx, |a, cx| a.fetch_roles("/usr", cx));
     s.cx.run_until_parked();
     assert_eq!(chooser_titles(&mut s)[3..], ["overseer", "Claude"]);
     s.cx.simulate_keystrokes("escape");
 
-    // The palette's "New coder…" opens the sheet on /w/a, where the role
+    // The palette's "New coder…" opens the sheet on /usr, where the role
     // is, and spawns from there.
     click(&mut s, "tab-7");
     s.cx.simulate_keystrokes("cmd-p");
@@ -389,12 +393,12 @@ fn each_view_shows_the_roles_of_its_own_folder(cx: &mut TestAppContext) {
     s.cx.simulate_keystrokes("enter");
     s.cx.run_until_parked();
     assert_eq!(selected_role(&mut s).as_deref(), Some("coder"));
-    assert_eq!(sheet_text(&mut s, |sh| sh.dir.clone()), "/w/a");
+    assert_eq!(sheet_text(&mut s, |sh| sh.dir.clone()), "/usr");
     s.cx.simulate_input("5");
     s.cx.simulate_keystrokes("enter");
     let req = role_spawns(&fake).pop().expect("a role spawn");
     assert_eq!(req.role, "coder");
-    assert_eq!(req.from_dir, "/w/a");
+    assert_eq!(req.from_dir, "/usr");
 }
 
 #[gpui::test]
@@ -404,7 +408,7 @@ fn a_selected_role_survives_a_folder_without_it(cx: &mut TestAppContext) {
     two_folders(&fake);
     let mut s = setup(cx, &fake, dir.path());
     s.cx.simulate_keystrokes("cmd-n");
-    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/a");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/usr");
     folder_still(&mut s);
     click(&mut s, "role-1");
     assert_eq!(selected_role(&mut s).as_deref(), Some("coder"));
@@ -412,7 +416,7 @@ fn a_selected_role_survives_a_folder_without_it(cx: &mut TestAppContext) {
     assert!(can_spawn(&mut s));
     // Another folder (or a half-typed path) without the role: it stays,
     // its value too, but cannot be spawned from there.
-    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/b");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/usr/share");
     folder_still(&mut s);
     assert_eq!(selected_role(&mut s).as_deref(), Some("coder"));
     assert_eq!(unavailable(&mut s), Some(true));
@@ -421,7 +425,7 @@ fn a_selected_role_survives_a_folder_without_it(cx: &mut TestAppContext) {
     s.cx.simulate_keystrokes("enter");
     assert!(role_spawns(&fake).is_empty());
     // Back where it is listed: available again, the value kept.
-    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/w/a");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/usr");
     folder_still(&mut s);
     assert_eq!(unavailable(&mut s), Some(false));
     assert_eq!(

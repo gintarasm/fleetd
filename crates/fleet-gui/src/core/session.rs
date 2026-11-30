@@ -167,7 +167,13 @@ pub enum UiEvent {
     Connection(ConnState),
     /// Connecting failed (once per outage); moot once connected again.
     ConnectionError(String),
+    /// A failure to show in the error toast. It is about no pane: a spawn
+    /// or restart into a pane that failed is [`UiEvent::LaunchFailed`].
     Error(String),
+    /// The spawn or restart into `pane` failed (or was dropped unsent):
+    /// that pane stops saying "starting…", and `text` shows in the error
+    /// toast (issue #240).
+    LaunchFailed { pane: PaneId, text: String },
     /// A note to show as a toast: a role agent restarted from its snapshot
     /// (`Restarted.note`, the M4b spec §3).
     Notice(String),
@@ -594,7 +600,8 @@ impl Session {
 
     /// Spawns an agent attached to `pane`, on the pane's own connection, so
     /// the pane's grid answers its startup queries. The result arrives as
-    /// `SpawnedAttached` into that pane; a failure as [`UiEvent::Error`].
+    /// `SpawnedAttached` into that pane; a failure as
+    /// [`UiEvent::LaunchFailed`].
     pub fn spawn(
         &self,
         req: SpawnRequest,
@@ -642,7 +649,7 @@ impl Session {
 
     /// Restarts an exited agent at `cols`x`rows` on `pane`'s connection,
     /// attached: the pane shows the new agent once `Restarted` arrives; a
-    /// failure shows the old one again, with a [`UiEvent::Error`].
+    /// failure shows the old one again, with a [`UiEvent::LaunchFailed`].
     pub fn restart_in_pane(
         &self,
         pane: PaneId,

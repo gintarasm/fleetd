@@ -13,10 +13,13 @@ use gpui::{
 
 use super::{FLASH_MS, PaneEvent, PaneView, unix_ms};
 use crate::app::agent_mark::{self, agent_color};
-use crate::app::controls::{self, ButtonKind};
+use crate::app::controls::{self, ButtonKind, Tip};
 use crate::app::ended_view::ended_bar;
 use crate::app::icons;
-use crate::app::keymap::{FINDING, TERMINAL_CONTEXT};
+use crate::app::keymap::{
+    ClosePane, FINDING, FindNext, FindPrevious, KillPane, RemovePane, RestartPane, SplitDown,
+    SplitRight, TERMINAL_CONTEXT, ToggleMaximize,
+};
 use crate::app::native;
 use crate::app::question_view::{Click, question_block};
 use crate::app::status_dot::status_dot;
@@ -128,22 +131,40 @@ impl Render for PaneView {
             git,
             path,
         } = header_parts(chrome, title.as_deref());
-        let icon_button = |id: &'static str, icon: Icon, event: PaneEvent| {
-            controls::icon_button(id, icon, &theme, true)
+        // The keys act on the focused pane: only its buttons teach them.
+        let keyed = |label: &'static str, action: Box<dyn gpui::Action>| Tip {
+            label: label.into(),
+            action: chrome.focused.then_some(action),
+        };
+        let icon_button = |id: &'static str, icon: Icon, event: PaneEvent, tip: Tip| {
+            controls::icon_button(id, icon, &theme, true, tip)
                 .debug_selector(move || format!("pane-{}-{id}", chrome.number))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event)))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone())))
         };
         // Stop for a running agent, Restart and Remove for an ended one:
         // always on the focused pane, on hover on the others.
         let ended = chrome.agent_ended || restartable(chrome, state);
         let agent_buttons = match agent_buttons(chrome.has_agent, ended) {
             AgentButtons::None => Vec::new(),
-            AgentButtons::Stop => vec![("stop", Icon::Stop, PaneEvent::Kill)],
+            AgentButtons::Stop => vec![(
+                "stop",
+                Icon::Stop,
+                PaneEvent::Kill,
+                keyed("Stop agent…", Box::new(KillPane)),
+            )],
             // Restart once the pane holds the final screen (as ⌘R).
             AgentButtons::RestartRemove => restartable(chrome, state)
-                .then_some(("restart-agent", Icon::Restart, PaneEvent::Restart))
+                .then(|| {
+                    let tip = keyed("Restart agent", Box::new(RestartPane));
+                    ("restart-agent", Icon::Restart, PaneEvent::Restart, tip)
+                })
                 .into_iter()
-                .chain([("remove", Icon::Trash, PaneEvent::Remove)])
+                .chain([(
+                    "remove",
+                    Icon::Trash,
+                    PaneEvent::Remove,
+                    keyed("Remove agent", Box::new(RemovePane)),
+                )])
                 .collect(),
         };
         let agent_buttons = (!agent_buttons.is_empty()).then(|| {
@@ -151,8 +172,8 @@ impl Render for PaneView {
                 .flex()
                 .flex_row()
                 .flex_none()
-                .children(agent_buttons.into_iter().map(|(id, icon, event)| {
-                    icon_button(id, icon, event).when(!chrome.focused, |b| {
+                .children(agent_buttons.into_iter().map(|(id, icon, event, tip)| {
+                    icon_button(id, icon, event, tip).when(!chrome.focused, |b| {
                         b.invisible()
                             .group_hover(PANE_HEADER_GROUP, |s| s.visible())
                     })
@@ -179,7 +200,12 @@ impl Render for PaneView {
             .group(PANE_HEADER_GROUP)
             .on_mouse_down(
                 gpui::MouseButton::Right,
-                cx.listener(|_, _, _, cx| cx.emit(PaneEvent::ContextMenu { on_grid: false })),
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(PaneEvent::ContextMenu {
+                        on_grid: false,
+                        link: None,
+                    });
+                }),
             )
             .flex()
             .flex_row()
@@ -327,11 +353,13 @@ impl Render for PaneView {
                 "split-right",
                 Icon::SplitRight,
                 PaneEvent::SplitRight,
+                keyed("Split right", Box::new(SplitRight)),
             ))
             .child(icon_button(
                 "split-down",
                 Icon::SplitDown,
                 PaneEvent::SplitDown,
+                keyed("Split down", Box::new(SplitDown)),
             ))
             .child(icon_button(
                 "maximize",
@@ -341,8 +369,21 @@ impl Render for PaneView {
                     Icon::Maximize
                 },
                 PaneEvent::ToggleMaximize,
+                keyed(
+                    if chrome.maximized {
+                        "Restore pane"
+                    } else {
+                        "Maximize pane"
+                    },
+                    Box::new(ToggleMaximize),
+                ),
             ))
-            .child(icon_button("close", Icon::Close, PaneEvent::Close));
+            .child(icon_button(
+                "close",
+                Icon::Close,
+                PaneEvent::Close,
+                keyed("Close pane", Box::new(ClosePane)),
+            ));
         let mut grid = div()
             .relative()
             .flex_1()
@@ -355,8 +396,8 @@ impl Render for PaneView {
             let number = chrome.number;
             let label = self.find_label().unwrap_or_default();
             let case_on = self.find_case;
-            let step = |id: &'static str, icon: Icon, up: bool| {
-                controls::icon_button(id, icon, &theme, true)
+            let step = |id: &'static str, icon: Icon, up: bool, tip: Tip| {
+                controls::icon_button(id, icon, &theme, true, tip)
                     .debug_selector(move || format!("pane-{number}-{id}"))
                     .on_click(cx.listener(move |v, _, _, cx| v.step_find(up, cx)))
             };
@@ -404,14 +445,31 @@ impl Render for PaneView {
                         .cursor_pointer()
                         .hover(move |s| s.bg(theme.hover))
                         .child("Aa")
+                        .map(|b| controls::with_tip(b, Tip::new("Match case"), &theme))
                         .on_click(cx.listener(|v, _, _, cx| v.toggle_find_case(cx))),
                 )
-                .child(step("find-up", Icon::ChevronUp, true))
-                .child(step("find-down", Icon::ChevronDown, false))
+                .child(step(
+                    "find-up",
+                    Icon::ChevronUp,
+                    true,
+                    Tip::keyed("Previous match", FindPrevious),
+                ))
+                .child(step(
+                    "find-down",
+                    Icon::ChevronDown,
+                    false,
+                    Tip::keyed("Next match", FindNext),
+                ))
                 .child(
-                    controls::icon_button("find-close", Icon::Close, &theme, true)
-                        .debug_selector(move || format!("pane-{number}-find-close"))
-                        .on_click(cx.listener(|v, _, window, cx| v.close_find(window, cx))),
+                    controls::icon_button(
+                        "find-close",
+                        Icon::Close,
+                        &theme,
+                        true,
+                        Tip::new("Close find bar"),
+                    )
+                    .debug_selector(move || format!("pane-{number}-find-close"))
+                    .on_click(cx.listener(|v, _, window, cx| v.close_find(window, cx))),
                 )
         });
         let find_open = find_bar.is_some();
@@ -607,7 +665,7 @@ fn welcome(theme: &Theme, cx: &mut Context<PaneView>) -> impl IntoElement {
     let button = |id: &'static str, label: &'static str, kind, event: PaneEvent| {
         controls::button(id, label, theme, kind, true)
             .debug_selector(move || format!("welcome-{id}"))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(event)))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone())))
     };
     let new_agent = button(
         "new-agent",

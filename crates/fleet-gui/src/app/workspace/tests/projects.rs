@@ -88,8 +88,24 @@ fn named_view(p: &str) -> View {
     Some(p.to_owned())
 }
 
+/// [`LS`] and [`agents_in_projects`] with `/dev` moved under `root`,
+/// where the folders New agent spawns into exist.
+fn under(root: &str, path: &str) -> String {
+    path.replace("/dev/", &format!("{root}/"))
+}
+
 fn setup_projects<'a>(cx: &'a mut TestAppContext, fake: &Arc<Fake>, dir: &Path) -> Setup<'a> {
-    with_projects(fake, LS);
+    setup_projects_with(cx, fake, dir, LS)
+}
+
+/// As [`setup_projects`], with the projects `ls`.
+fn setup_projects_with<'a>(
+    cx: &'a mut TestAppContext,
+    fake: &Arc<Fake>,
+    dir: &Path,
+    ls: &str,
+) -> Setup<'a> {
+    with_projects(fake, ls);
     let mut s = setup(cx, fake, dir);
     connect(&mut s);
     list(&mut s, fake, agents_in_projects());
@@ -426,13 +442,15 @@ fn notification_click_switches_project_then_focuses_agent(cx: &mut TestAppContex
 fn new_agent_in_project_defaults_to_default_folder_and_stamps_label(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
-    let mut s = setup_projects(cx, &fake, dir.path());
+    let root = real_dir(dir.path(), "dev");
+    let api = real_dir(dir.path(), "dev/rent-api");
+    let mut s = setup_projects_with(cx, &fake, dir.path(), &under(&root, LS));
     switch(&mut s, named_view("rent"));
     s.cx.simulate_keystrokes("cmd-n");
-    assert_eq!(sheet_text(&mut s, |sh| sh.dir.clone()), "/dev/rent-api");
+    assert_eq!(sheet_text(&mut s, |sh| sh.dir.clone()), api);
     s.cx.simulate_keystrokes("enter");
     let req = last_spawn(&fake);
-    assert_eq!(req.cwd, "/dev/rent-api");
+    assert_eq!(req.cwd, api);
     assert!(!req.labels.contains_key("project"));
     // The spawn lands as agent 9, listed in the project's folder: it is
     // stamped once, after the spawn.
@@ -441,7 +459,7 @@ fn new_agent_in_project_defaults_to_default_folder_and_stamps_label(cx: &mut Tes
     s.ui.try_send(UiEvent::PaneChanged(pane)).unwrap();
     s.cx.run_until_parked();
     let mut rows = agents_in_projects();
-    rows.push(row(9, "/dev/rent-api", 9));
+    rows.push(row(9, &api, 9));
     list(&mut s, &fake, rows.clone());
     list(&mut s, &fake, rows);
     let stamps: Vec<_> = fake
@@ -873,14 +891,24 @@ fn a_role_spawn_is_stamped(cx: &mut TestAppContext) {
 fn a_duplicate_is_stamped(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
-    let mut s = setup_projects(cx, &fake, dir.path());
+    let root = real_dir(dir.path(), "dev");
+    let web = real_dir(dir.path(), "dev/rent/web");
+    let mut s = setup_projects_with(cx, &fake, dir.path(), &under(&root, LS));
+    let moved = || {
+        let mut rows = agents_in_projects();
+        for r in &mut rows {
+            r.info.cwd = under(&root, &r.info.cwd);
+        }
+        rows
+    };
+    list(&mut s, &fake, moved());
     pick_row(&mut s, 2, RowMenuItem::Duplicate);
     assert!(s.ws.read_with(s.cx, |w, _| w.sheet().is_some()));
     s.cx.simulate_keystrokes("enter");
     s.cx.run_until_parked();
-    assert_eq!(last_spawn(&fake).cwd, "/dev/rent/web");
-    let mut rows = agents_in_projects();
-    rows.push(row(32, "/dev/rent/web", 32));
+    assert_eq!(last_spawn(&fake).cwd, web);
+    let mut rows = moved();
+    rows.push(row(32, &web, 32));
     land(&mut s, &fake, 32, rows);
     assert_eq!(stamps(&fake), [(32, "rent".to_owned())]);
 }
