@@ -87,6 +87,14 @@ impl Backdrop {
         }
     }
 
+    /// How much of the window tint's alpha the glass panes take.
+    pub fn tint_share(self) -> f32 {
+        match self {
+            Backdrop::GlassWindow => GLASS_WINDOW_TINT_SHARE,
+            _ => GLASS_TINT_SHARE,
+        }
+    }
+
     /// Where gpui paints the theme's window tint: under glass it does not
     /// (the glass carries the tint), elsewhere it does.
     pub fn tint(self) -> Tint {
@@ -112,11 +120,48 @@ impl Backdrop {
 /// readable, so a full-strength tint would only turn it into a flat fill.
 pub const GLASS_TINT_SHARE: f32 = 0.5;
 
+/// The share for the one glass pane behind the whole window (ADR 0161).
+/// In the key window AppKit lays its own fill over the glass, and that
+/// fill under the full share read as the plain blur (#254).
+pub const GLASS_WINDOW_TINT_SHARE: f32 = 0.35;
+
 /// The glass panes' tint: the theme's window colour, lighter.
-pub fn glass_tint(tokens: &Tokens) -> Rgba {
+pub fn glass_tint(tokens: &Tokens, backdrop: Backdrop) -> Rgba {
     Rgba {
-        a: tokens.window.a * GLASS_TINT_SHARE,
+        a: tokens.window.a * backdrop.tint_share(),
         ..tokens.window
+    }
+}
+
+/// The pane cards' alpha over window glass (ADR 0161): from
+/// `GLASS_CARD_MIN` at the lowest Window opacity setting up to opaque at
+/// the highest, so the glass shows through the terminal and the setting
+/// still means "how much the window hides the desktop".
+pub fn glass_card_alpha(window_opacity: f32) -> f32 {
+    use super::settings::{OPACITY_MAX, OPACITY_MIN};
+    let o = window_opacity.clamp(OPACITY_MIN, OPACITY_MAX);
+    let t = (o - OPACITY_MIN) / (OPACITY_MAX - OPACITY_MIN);
+    GLASS_CARD_MIN + (1.0 - GLASS_CARD_MIN) * t
+}
+
+/// The card alpha at the lowest Window opacity setting: the lowest that
+/// keeps text on a card at WCAG AA over a white or a black desktop.
+pub const GLASS_CARD_MIN: f32 = 0.62;
+
+/// The theme's tokens (already at `[gui] window_opacity`) for the window's
+/// backdrop: opaque under Reduce Transparency, translucent cards over
+/// window glass, unchanged otherwise.
+pub fn backdrop_tokens(tokens: Tokens, backdrop: Backdrop, window_opacity: f32) -> Tokens {
+    match backdrop {
+        Backdrop::Opaque => tokens.opaque(),
+        Backdrop::GlassWindow => Tokens {
+            card: Rgba {
+                a: glass_card_alpha(window_opacity),
+                ..tokens.card
+            },
+            ..tokens
+        },
+        Backdrop::Blur | Backdrop::GlassChrome => tokens,
     }
 }
 
@@ -304,10 +349,119 @@ mod tests {
     fn the_glass_tint_is_the_window_colour_lighter() {
         for appearance in [Appearance::Dark, Appearance::Light] {
             let t = Tokens::for_appearance(appearance).with_window_opacity(0.9);
-            let g = glass_tint(&t);
-            assert_eq!((g.r, g.g, g.b), (t.window.r, t.window.g, t.window.b));
-            // The window's own alpha (each theme scales the setting).
-            assert!((g.a - t.window.a * GLASS_TINT_SHARE).abs() < 1e-6);
+            for backdrop in [Backdrop::GlassWindow, Backdrop::GlassChrome] {
+                let g = glass_tint(&t, backdrop);
+                assert_eq!((g.r, g.g, g.b), (t.window.r, t.window.g, t.window.b));
+                // The window's own alpha (each theme scales the setting).
+                assert!((g.a - t.window.a * backdrop.tint_share()).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn window_glass_takes_a_lighter_tint_than_chrome_glass() {
+        // #254: AppKit adds its own fill to glass in the key window; the
+        // full-window glass keeps less of our tint on top of it.
+        assert_eq!(Backdrop::GlassChrome.tint_share(), GLASS_TINT_SHARE);
+        assert!(Backdrop::GlassWindow.tint_share() < GLASS_TINT_SHARE);
+        assert!(Backdrop::GlassWindow.tint_share() > 0.0);
+    }
+
+    fn tokens_for(appearance: Appearance, backdrop: Backdrop, opacity: f32) -> Tokens {
+        let t = Tokens::for_appearance(appearance).with_window_opacity(opacity);
+        backdrop_tokens(t, backdrop, opacity)
+    }
+
+    #[test]
+    fn the_card_fill_follows_the_backdrop() {
+        use crate::core::settings::DEFAULT_OPACITY;
+        for (appearance, card) in [(Appearance::Dark, 0.97), (Appearance::Light, 0.98)] {
+            // Off and Sidebar and bar: today's nearly opaque card.
+            for b in [Backdrop::Blur, Backdrop::GlassChrome] {
+                let t = tokens_for(appearance, b, DEFAULT_OPACITY);
+                assert_eq!(t.card.a, card, "{appearance:?} {b:?}");
+                assert_eq!(
+                    t,
+                    Tokens::for_appearance(appearance).with_window_opacity(DEFAULT_OPACITY)
+                );
+            }
+            // Window glass: the card lets the glass through, by the
+            // Window opacity setting.
+            for opacity in [0.76, DEFAULT_OPACITY, 0.9, 1.0] {
+                let t = tokens_for(appearance, Backdrop::GlassWindow, opacity);
+                assert_eq!(
+                    t.card.a,
+                    glass_card_alpha(opacity),
+                    "{appearance:?} {opacity}"
+                );
+                let p = Tokens::for_appearance(appearance).palette.bg;
+                assert_eq!(
+                    (t.card.r, t.card.g, t.card.b),
+                    p,
+                    "still the terminal's background"
+                );
+            }
+            // Reduce Transparency: opaque.
+            let t = tokens_for(appearance, Backdrop::Opaque, DEFAULT_OPACITY);
+            assert_eq!(t.card.a, 1.0);
+            assert_eq!(t.window.a, 1.0);
+        }
+    }
+
+    #[test]
+    fn the_glass_card_alpha_follows_the_opacity_setting() {
+        use crate::core::settings::{DEFAULT_OPACITY, OPACITY_MAX, OPACITY_MIN};
+        let d = glass_card_alpha(DEFAULT_OPACITY);
+        assert!((0.6..=0.76).contains(&d), "default {d}");
+        assert_eq!(glass_card_alpha(OPACITY_MAX), 1.0);
+        let mut last = 0.0;
+        let mut o = OPACITY_MIN;
+        while o <= OPACITY_MAX + 1e-6 {
+            let a = glass_card_alpha(o);
+            assert!(a >= last && a <= 1.0, "{o} -> {a}");
+            last = a;
+            o += 0.02;
+        }
+        // Out-of-range settings are clamped like the window tint.
+        assert_eq!(glass_card_alpha(0.0), glass_card_alpha(OPACITY_MIN));
+        assert_eq!(glass_card_alpha(2.0), 1.0);
+    }
+
+    #[test]
+    fn text_on_a_glass_card_stays_readable_over_any_desktop() {
+        use crate::core::settings::{OPACITY_MAX, OPACITY_MIN};
+        use crate::core::theme::contrast;
+        let desktops = [
+            Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 1.0,
+            },
+            Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 1.0,
+            },
+        ];
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let mut o = OPACITY_MIN;
+            while o <= OPACITY_MAX + 1e-6 {
+                let t = tokens_for(appearance, Backdrop::GlassWindow, o);
+                // The glass over the desktop (modelled as its tint over
+                // the plain desktop), then the card over the glass.
+                for desktop in desktops {
+                    let glass = glass_tint(&t, Backdrop::GlassWindow).over(desktop);
+                    let card = t.card.over(glass);
+                    let fg = Rgba::from_palette(t.palette.fg, 1.0);
+                    let c = contrast(fg, card);
+                    assert!(c >= 4.5, "{appearance:?} at {o}: terminal text {c:.2}");
+                    let c = contrast(t.text, card);
+                    assert!(c >= 4.5, "{appearance:?} at {o}: text {c:.2}");
+                }
+                o += 0.02;
+            }
         }
     }
 }
