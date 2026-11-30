@@ -683,7 +683,7 @@ Not yet verified by hand: connecting to a remote host over ssh, the "Start fleet
 
 ### Layout and keys
 
-- **Sidebar:** one vertical tab per agent (status dot, title, time since start, last line), grouped by project label or working directory. Right-click a tab for Kill or Open in new split. Hovering a tab shows Stop for a running agent, Restart and Remove for an exited or lost one.
+- **Sidebar:** one vertical tab per agent (status dot, title, time since start, last line), grouped by project label or working directory. Right-click a tab for Kill or Open in new split. Hovering a tab shows Stop for a running agent, Restart and Remove for an exited or lost one. Label and role chips sit on one line, ending in **+N** when more do not fit; a click on a chip shows the agent like the rest of the row, ⌥-click (or the chip's right-click **Filter by**) filters the sidebar by it, and its right-click **Copy** copies `key=value`. Every icon-only button has a tooltip, with its key binding when it has one.
 - **Panes:** rounded cards, up to 4 splits, each with header buttons: Stop (the circled square; Restart and Remove once the agent ended; always on the focused pane, on hover on the others), split right, split down, maximize, close. Close (×) only detaches; only Kill kills. Kill asks first ("Kill agent 7 (claude, ~/fleetd)?"); its "Don't ask again" sets `confirm_kill = false`.
 
 | Key | Action |

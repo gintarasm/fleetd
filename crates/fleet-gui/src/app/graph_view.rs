@@ -24,7 +24,7 @@ use gpui::{
 };
 
 use super::app_state::AppState;
-use super::controls;
+use super::controls::{self, Tip, with_tip};
 use super::graph_lines::{self, GraphLines};
 use super::graph_panel::PanelSlot;
 use super::icons;
@@ -46,6 +46,7 @@ use crate::core::layout::Rect;
 use crate::core::peek::{HOVER_HOLD, HoverHold};
 use crate::core::session::AgentRow;
 use crate::core::sidebar::ended;
+use crate::core::status::status_tip;
 use crate::core::style::{chrome, radius, space, text};
 use crate::core::target::Target;
 use crate::core::zoom::Zoom;
@@ -533,7 +534,7 @@ impl GraphView {
         let line = |t: crate::core::style::TextStyle| (size(t.size), size(t.line_height));
         let (head, head_lh) = line(text::HEADLINE);
         let (cap, cap_lh) = line(text::CAPTION);
-        let dot = c.dot.map(|d| card_dot(d, z, theme));
+        let dot = c.dot.map(|d| card_dot(id, d, z, theme));
         let name_row = div()
             .flex()
             .flex_row()
@@ -627,6 +628,7 @@ impl GraphView {
                         .text_color(theme.on_accent)
                         .cursor_pointer()
                         .child("Reply…")
+                        .map(|d| with_tip(d, Tip::new("Answer its question"), theme))
                         // Not the card's click, which opens the agent.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -637,7 +639,8 @@ impl GraphView {
                 )
         });
         let hidden = c.hidden.map(|h| {
-            div()
+            let tip = Tip::keyed(format!("{h} hidden"), ToggleChildren);
+            with_tip(div().id(("graph-hidden", id)), tip, theme)
                 .absolute()
                 .right(size(space::SM))
                 .bottom(size(space::XS))
@@ -726,10 +729,14 @@ fn machine_title(target: &Target) -> String {
 }
 
 /// A status dot: hollow for an inferred status, solid for a reported one
-/// (M3-D).
-fn card_dot(d: CardDot, zoom: f32, theme: &Theme) -> gpui::Div {
+/// (M3-D). Its tooltip names the status.
+fn card_dot(id: u64, d: CardDot, zoom: f32, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let colour = dot_color(d.status, theme);
-    let dot = div().flex_none().size(px(8.0 * zoom)).rounded_full();
+    let tip = Tip::new(status_tip(d.status, d.fill));
+    let dot = with_tip(div().id(("graph-dot", id)), tip, theme)
+        .flex_none()
+        .size(px(8.0 * zoom))
+        .rounded_full();
     match d.fill {
         DotFill::Solid => dot.bg(colour),
         DotFill::Hollow if zoom >= 1.5 => dot.border_2().border_color(colour),

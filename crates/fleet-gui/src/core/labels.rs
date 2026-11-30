@@ -117,6 +117,81 @@ pub fn role_chip_filter(query: &str, role: &str) -> String {
     toggle_word(query, &format!("role:{role}"))
 }
 
+/// What a sidebar chip stands for (ADR 0162): one of the agent's labels,
+/// or its role (ADR 0135).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChipTarget {
+    Label { key: String, value: String },
+    Role(String),
+}
+
+impl ChipTarget {
+    /// The chip's filter word: `key=value`, or `role:<name>`.
+    pub fn word(&self) -> String {
+        match self {
+            ChipTarget::Label { key, value } => format!("{key}={value}"),
+            ChipTarget::Role(role) => format!("role:{role}"),
+        }
+    }
+
+    /// The sidebar filter after filtering by the chip: its word added, or
+    /// taken out if there ([`chip_filter`], [`role_chip_filter`]).
+    pub fn filter(&self, query: &str) -> String {
+        match self {
+            ChipTarget::Label { key, value } => chip_filter(query, key, value),
+            ChipTarget::Role(role) => role_chip_filter(query, role),
+        }
+    }
+
+    /// The chip's tooltip: its word, and how to filter by it.
+    pub fn tip(&self) -> String {
+        format!("{} — ⌥-click to filter", self.word())
+    }
+}
+
+/// A line of a chip's right-click menu (ADR 0162).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipMenuItem {
+    /// Toggle the chip's word in the sidebar filter (as ⌥-click).
+    Filter,
+    /// The chip's word to the clipboard.
+    Copy,
+}
+
+/// A chip's menu, in order.
+pub const CHIP_MENU: [ChipMenuItem; 2] = [ChipMenuItem::Filter, ChipMenuItem::Copy];
+
+impl ChipMenuItem {
+    pub fn title(self, target: &ChipTarget) -> String {
+        match self {
+            ChipMenuItem::Filter => format!("Filter by {}", target.word()),
+            ChipMenuItem::Copy => format!("Copy {}", target.word()),
+        }
+    }
+}
+
+/// Columns a chip takes beyond its text (its padding and the gap).
+pub const CHIP_PAD: usize = 2;
+
+/// How many chips of text lengths `lens` (in columns) are shown on one
+/// line of `budget` columns: all if they fit, else as many as fit beside
+/// a "+N" chip for the rest (ADR 0162).
+pub fn chips_that_fit(lens: &[usize], budget: usize) -> usize {
+    let cost = |l: usize| l + CHIP_PAD;
+    if lens.iter().map(|l| cost(*l)).sum::<usize>() <= budget {
+        return lens.len();
+    }
+    let mut used = 0;
+    for (i, l) in lens.iter().enumerate() {
+        let plus = cost(format!("+{}", lens.len() - i - 1).len());
+        if used + cost(*l) + plus > budget {
+            return i;
+        }
+        used += cost(*l);
+    }
+    lens.len()
+}
+
 /// `token` added to `query`'s words, or taken out if there (any case).
 fn toggle_word(query: &str, token: &str) -> String {
     let words: Vec<&str> = query.split_whitespace().collect();
@@ -138,6 +213,44 @@ fn toggle_word(query: &str, token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chip_names_its_word_filters_by_it_and_says_how() {
+        let label = ChipTarget::Label {
+            key: "team".into(),
+            value: "core".into(),
+        };
+        let role = ChipTarget::Role("coder".into());
+        assert_eq!(label.word(), "team=core");
+        assert_eq!(role.word(), "role:coder");
+        assert_eq!(label.filter("x"), "x team=core");
+        assert_eq!(label.filter("x team=core"), "x");
+        assert_eq!(role.filter(""), "role:coder");
+        assert_eq!(label.tip(), "team=core — ⌥-click to filter");
+        assert_eq!(ChipMenuItem::Filter.title(&label), "Filter by team=core");
+        assert_eq!(ChipMenuItem::Copy.title(&role), "Copy role:coder");
+        assert_eq!(CHIP_MENU, [ChipMenuItem::Filter, ChipMenuItem::Copy]);
+    }
+
+    #[test]
+    fn chips_fit_on_one_line_then_plus_n() {
+        // All fit: all shown, no +N.
+        assert_eq!(chips_that_fit(&[3, 4], 20), 2);
+        assert_eq!(chips_that_fit(&[], 20), 0);
+        // Ten chips of 5 in 30 columns: as many as fit beside "+N".
+        let ten = [5; 10];
+        let n = chips_that_fit(&ten, 30);
+        assert!(n < 10);
+        let used: usize = ten[..n].iter().map(|l| l + CHIP_PAD).sum();
+        let plus = format!("+{}", 10 - n).len() + CHIP_PAD;
+        assert!(used + plus <= 30, "{n}");
+        assert!(
+            used + ten[n] + CHIP_PAD + plus > 30,
+            "{n}: one more would fit"
+        );
+        // A chip wider than the line still leaves room for +N.
+        assert_eq!(chips_that_fit(&[100, 3], 30), 0);
+    }
 
     fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
