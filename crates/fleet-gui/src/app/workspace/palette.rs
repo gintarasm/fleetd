@@ -9,7 +9,7 @@ use crate::app::palette::{command_action, command_shortcut};
 use crate::app::picker_view::{PickerEvent, PickerView};
 use crate::app::search_all_view::{SearchAllEvent, SearchAllView};
 use crate::core::broadcast::sendable;
-use crate::core::palette::{Entry, PaletteState, palette_items, project_items};
+use crate::core::palette::{Entry, PaletteState, note_project, palette_items, project_items};
 use crate::core::roles::{ChooserStart, Prefill, RolePrefill, chooser_start};
 use crate::core::spawn::SpawnRequest;
 use crate::core::switcher::{start_row, switcher_items};
@@ -87,6 +87,12 @@ impl Workspace {
             &app.dir_choices(),
             &app.home,
         );
+        let membership = app.membership();
+        for (entry, item) in &mut rows {
+            if let Entry::Agent(id) = entry {
+                note_project(item, membership.project_of(*id));
+            }
+        }
         rows.extend(self.palette_changes(cx));
         let app = self.app.read(cx);
         if app.offers_projects() {
@@ -140,8 +146,8 @@ impl Workspace {
         }
     }
 
-    /// ⌘J: shows the next agent that needs you in the focused pane (ADR
-    /// 0100); a short toast when none does. Not over a sheet.
+    /// ⌘J: reveals the next agent that needs you (ADR 0100, 0165); a
+    /// short toast when none does. Not over a sheet.
     pub fn next_needs_you(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_modal() {
             return;
@@ -153,7 +159,9 @@ impl Workspace {
         };
         match target {
             // In its project, when another is shown (projects spec §4).
-            Some(id) => self.reveal_in_project(id, window, cx),
+            Some(id) => {
+                self.reveal_in_project(id, window, cx);
+            }
             None => self.app.update(cx, |a, cx| {
                 a.show_notice("No agent needs you".to_owned(), cx)
             }),
@@ -183,8 +191,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// A Search All Agents pick shows the agent in the focused pane and
-    /// finds the line there.
+    /// A Search All Agents pick reveals the agent (ADR 0165) and finds the
+    /// line in the pane it is in.
     fn search_all_event(
         &mut self,
         _view: &Entity<SearchAllView>,
@@ -205,9 +213,8 @@ impl Workspace {
         else {
             return;
         };
-        self.show_agent(*agent_id, window, cx);
-        let app = self.app.read(cx);
-        if let Some(view) = app.pane_view(app.focused()).cloned() {
+        let pane = self.reveal_in_project(*agent_id, window, cx);
+        if let Some(view) = self.app.read(cx).pane_view(pane).cloned() {
             view.update(cx, |v, cx| {
                 v.find_hit(query, *case_sensitive, *line, window, cx)
             });
@@ -223,8 +230,8 @@ impl Workspace {
         self.toggle_palette(window, cx);
     }
 
-    /// A palette pick: an action is performed, an agent shown in the
-    /// focused pane, a folder gets the default command.
+    /// A palette pick: an action is performed, an agent revealed (ADR
+    /// 0165), a folder gets the default command.
     pub(super) fn palette_event(
         &mut self,
         _palette: &Entity<PickerView>,
@@ -246,7 +253,9 @@ impl Workspace {
         self.palette_recents.touch(key);
         match entry {
             Entry::Command(c) => window.dispatch_action(command_action(c), cx),
-            Entry::Agent(id) => self.show_agent(id, window, cx),
+            Entry::Agent(id) => {
+                self.reveal_in_project(id, window, cx);
+            }
             Entry::Changes(id) => self.show_changes(id, window, cx),
             Entry::Project(view) => self.switch_project(view, window, cx),
             Entry::Folder(dir) => self.spawn_default_in(dir, window, cx),
@@ -295,9 +304,13 @@ impl Workspace {
         let app = self.app.read(cx);
         let current = app.layout().agent(app.focused());
         self.agent_mru.observe(current);
+        let membership = app.membership();
         let items: Vec<_> = switcher_items(&app.agents, &app.home)
             .into_iter()
-            .map(|(_, item)| item)
+            .map(|(id, mut item)| {
+                note_project(&mut item, membership.project_of(id));
+                item
+            })
             .collect();
         if items.is_empty() {
             return;
@@ -341,7 +354,7 @@ impl Workspace {
         }
     }
 
-    /// A switcher pick shows the agent in the focused pane.
+    /// A switcher pick reveals the agent (ADR 0165).
     fn switcher_event(
         &mut self,
         _view: &Entity<PickerView>,
@@ -360,7 +373,7 @@ impl Workspace {
             .strip_prefix("agent:")
             .and_then(|id| id.parse::<u64>().ok());
         if let Some(id) = id {
-            self.show_agent(id, window, cx);
+            self.reveal_in_project(id, window, cx);
         }
     }
 

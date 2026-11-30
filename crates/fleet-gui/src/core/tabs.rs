@@ -300,11 +300,19 @@ impl Tabs {
     }
 }
 
-/// A tab's label in the strip: its number, then the program its focused
-/// pane shows, if any.
-pub fn tab_label(number: usize, program: Option<&str>) -> String {
-    match program {
-        Some(p) => format!("{number} {p}"),
+/// The longest title a tab label shows, in characters (ADR 0166).
+pub const TAB_TITLE_MAX: usize = 20;
+
+/// A tab's label in the strip: its number, then the title (ADR 0052:
+/// name, else OSC title, else program) of its focused pane's agent, if
+/// any, cut to [`TAB_TITLE_MAX`] characters with "…" (ADR 0166).
+pub fn tab_label(number: usize, title: Option<&str>) -> String {
+    match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) if t.chars().count() > TAB_TITLE_MAX => {
+            let cut: String = t.chars().take(TAB_TITLE_MAX - 1).collect();
+            format!("{number} {}…", cut.trim_end())
+        }
+        Some(t) => format!("{number} {t}"),
         None => number.to_string(),
     }
 }
@@ -580,5 +588,15 @@ mod tests {
     fn labels_number_the_tab_then_name_its_program() {
         assert_eq!(tab_label(1, None), "1");
         assert_eq!(tab_label(3, Some("claude")), "3 claude");
+    }
+
+    #[test]
+    fn labels_cut_a_long_title() {
+        assert_eq!(tab_label(2, Some("rust-fox")), "2 rust-fox");
+        assert_eq!(tab_label(2, Some("  ")), "2");
+        let long = "a-very-long-agent-name-indeed";
+        let label = tab_label(4, Some(long));
+        assert_eq!(label, "4 a-very-long-agent-n…");
+        assert_eq!(label.chars().count(), 2 + TAB_TITLE_MAX);
     }
 }

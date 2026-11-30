@@ -529,6 +529,20 @@ pub fn agent_item(row: &AgentRow, home: &Path) -> PickerItem {
     }
 }
 
+/// Names `project` (the project `agent_item`'s agent is in, by label or
+/// folder) first in the row's detail and makes `project=<name>` match it
+/// (ADR 0165).
+pub fn note_project(item: &mut PickerItem, project: Option<&str>) {
+    let Some(p) = project else {
+        return;
+    };
+    item.detail = format!("{p} · {}", item.detail);
+    let term = format!("project={p}");
+    if !item.keywords.split(' ').any(|k| k == term) {
+        item.keywords = format!("{} {term}", item.keywords);
+    }
+}
+
 /// The palette's rows: the commands shown in `state` (each with the
 /// shortcut `shortcut` gives it), "New <role>…" for each usable role, the
 /// agents, newest first, then the recent folders.
@@ -1222,6 +1236,28 @@ mod tests {
         assert_eq!(first("src/fleetd").as_deref(), Some("agent:7"));
         assert_eq!(first("project=fleetd").as_deref(), Some("agent:7"));
         assert_eq!(first("exited 2").as_deref(), Some("agent:8"));
+    }
+
+    /// ADR 0165: an agent's project, by folder, is shown and matched.
+    #[test]
+    fn an_agent_row_names_its_project() {
+        let a = row(7, "claude", "/Users/me/src/fleetd", 1, AgentState::Running);
+        let mut item = agent_item(&a, home());
+        note_project(&mut item, Some("fleetd"));
+        assert_eq!(item.detail, "fleetd · ~/src/fleetd · running");
+        assert!(item.keywords.contains("project=fleetd"));
+        let mut labelled = a.clone();
+        labelled
+            .info
+            .labels
+            .insert("project".into(), "fleetd".into());
+        let mut item = agent_item(&labelled, home());
+        note_project(&mut item, Some("fleetd"));
+        assert_eq!(item.keywords.matches("project=fleetd").count(), 1);
+        let mut none = agent_item(&a, home());
+        let before = none.clone();
+        note_project(&mut none, None);
+        assert_eq!(none, before);
     }
 
     /// ADR 0085: the git checkout is shown and matched.

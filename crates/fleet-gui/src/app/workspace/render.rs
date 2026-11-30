@@ -314,6 +314,11 @@ impl Render for Workspace {
         self.row_selection
             .retain(|id| rows.iter().any(|r| r.info.id == id));
         let groups = self.sidebar_groups(cx);
+        let ring = self
+            .sidebar_focus
+            .is_focused(window)
+            .then(|| self.sidebar_ring(&groups, cx))
+            .flatten();
         #[cfg(test)]
         {
             self.drawn_sidebar = groups
@@ -340,6 +345,8 @@ impl Render for Workspace {
             filter_field: self.filter_field.clone(),
             status_filter: self.status_filter,
             focus: self.sidebar_focus.clone(),
+            ring,
+            scroll: self.sidebar_scroll.clone(),
             selected: self.row_selection.ids(),
             pending,
             fresh: &fresh,
