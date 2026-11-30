@@ -37,6 +37,8 @@ pub struct LabelsSheet {
     read_only: Vec<String>,
     pub(crate) rows: Vec<Entity<TextField>>,
     pub(crate) error: Option<String>,
+    /// Sent, waiting for fleetd's reply: Save is off (#235).
+    pub(crate) saving: bool,
 }
 
 impl EventEmitter<LabelsEvent> for LabelsSheet {}
@@ -65,6 +67,7 @@ impl LabelsSheet {
             old: labels,
             rows,
             error: None,
+            saving: false,
         }
     }
 
@@ -90,21 +93,37 @@ impl LabelsSheet {
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let rows: Vec<String> = self
             .rows
             .iter()
             .map(|r| r.read(cx).text().to_owned())
             .collect();
         match label_edit(&self.old, &rows) {
-            Ok(edit) => cx.emit(LabelsEvent::Save {
-                agent_id: self.agent_id,
-                edit,
-            }),
+            Ok(edit) => {
+                self.error = None;
+                // No change closes at once: nothing waits.
+                self.saving = !edit.is_empty();
+                cx.emit(LabelsEvent::Save {
+                    agent_id: self.agent_id,
+                    edit,
+                });
+                cx.notify();
+            }
             Err(e) => {
                 self.error = Some(e);
                 cx.notify();
             }
         }
+    }
+
+    /// fleetd refused: the error shows, and the text stays to fix.
+    pub fn failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.saving = false;
+        self.error = Some(error);
+        cx.notify();
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -235,7 +254,7 @@ impl Render for LabelsSheet {
                     )
                     .child(
                         tab_stop(
-                            button("save", "Save", &theme, ButtonKind::Primary, true),
+                            button("save", "Save", &theme, ButtonKind::Primary, !self.saving),
                             &theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),

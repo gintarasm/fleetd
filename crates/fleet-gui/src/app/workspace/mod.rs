@@ -50,10 +50,9 @@ use super::theme::{Theme, appearance_of};
 use crate::core::broadcast::RowSelection;
 use crate::core::config::GuiConfig;
 use crate::core::drag_drop::DropTarget;
-use crate::core::glass::{Backdrop, GlassChoice, glass_tint};
+use crate::core::glass::{Backdrop, GlassChoice, backdrop_tokens, glass_tint};
 use crate::core::palette::Entry;
 use crate::core::picker::Recents;
-use crate::core::question::open_question;
 use crate::core::session::PaneId;
 use crate::core::settings::{MotionChoice, ThemeChoice};
 use crate::core::shortcuts::Section;
@@ -200,8 +199,8 @@ impl Modal {
         }
     }
 
-    /// The agent it is about went from the list (or, for Answer, its
-    /// question closed): the sheet would act on nothing.
+    /// The agent it is about went from the list: the sheet would act on
+    /// nothing.
     fn target_gone(&self, app: &AppState, cx: &App) -> bool {
         let info = |id: u64| app.agents.iter().find(|r| r.info.id == id).map(|r| &r.info);
         match self {
@@ -212,14 +211,11 @@ impl Modal {
             Modal::Peek(p, _) => app
                 .peek()
                 .is_none_or(|(id, _)| id == p.read(cx).opened() && info(id).is_none()),
-            Modal::Answer(s, _) => {
-                let s = s.read(cx);
-                info(s.agent_id)
-                    .and_then(open_question)
-                    .is_none_or(|q| q.id != s.question.id)
-            }
             Modal::Kill(s, _) => s.read(cx).agent_ids.iter().any(|&id| info(id).is_none()),
-            Modal::NewAgent(..)
+            // Its question closing keeps it open (#235): see
+            // `follow_answer_question`.
+            Modal::Answer(..)
+            | Modal::NewAgent(..)
             | Modal::SaveRole(..)
             | Modal::Send(..)
             | Modal::SearchAll(..)
@@ -367,7 +363,8 @@ impl Workspace {
                 this.choosers.clear();
                 this.focus_current(window, cx);
             }
-            // A sheet for an agent that went (or a question that closed).
+            // A sheet for an agent that went; an Answer sheet whose
+            // question closed says so.
             if this
                 .modal
                 .as_ref()
@@ -375,6 +372,7 @@ impl Workspace {
             {
                 this.close_modal(window, cx);
             }
+            this.follow_answer_question(cx);
             // Settings changed the look: apply it now.
             let look = Look::of(app.read(cx).config());
             if look != this.look {
@@ -391,11 +389,11 @@ impl Workspace {
         if backdrop.blurred() {
             stronger_blur(window, config.blur);
         }
-        let theme = window_theme(window, &config);
+        let theme = window_theme(window, &config, backdrop);
         native::set_glass(
             window,
             backdrop.regions(),
-            Some(glass_tint(&window_tokens(window, &config))),
+            Some(glass_tint(&window_tokens(window, &config), backdrop)),
         );
         // Coming back to the window is when a fleetd installed meanwhile
         // is worth noticing (one stat, never per frame).
@@ -499,11 +497,11 @@ impl Workspace {
         if backdrop.blurred() {
             stronger_blur(window, config.blur);
         }
-        let theme = window_theme(window, &config);
+        let theme = window_theme(window, &config, backdrop);
         native::set_glass(
             window,
             backdrop.regions(),
-            Some(glass_tint(&window_tokens(window, &config))),
+            Some(glass_tint(&window_tokens(window, &config), backdrop)),
         );
         self.reduce_motion = config.reduce_motion.resolve(native::reduce_motion());
         cx.set_global(ReducedMotion(self.reduce_motion));
@@ -592,14 +590,20 @@ fn window_tokens(window: &Window, config: &GuiConfig) -> Tokens {
 
 /// The theme for the window's appearance (or the one `[gui] theme`
 /// picks), its tint at `[gui] window_opacity`, in the user's accent
-/// colour. Reduce Transparency makes it opaque.
-fn window_theme(window: &Window, config: &GuiConfig) -> Theme {
-    let tokens = window_tokens(window, config);
-    let theme = if native::reduce_transparency() {
-        Theme::from_tokens(&tokens.opaque())
+/// colour. Reduce Transparency makes it opaque; over window glass the
+/// pane cards let the glass through (ADR 0161).
+fn window_theme(window: &Window, config: &GuiConfig, backdrop: Backdrop) -> Theme {
+    let backdrop = if native::reduce_transparency() {
+        Backdrop::Opaque
     } else {
-        Theme::from_tokens(&tokens)
+        backdrop
     };
+    let tokens = backdrop_tokens(
+        window_tokens(window, config),
+        backdrop,
+        config.window_opacity,
+    );
+    let theme = Theme::from_tokens(&tokens);
     match native::accent_color() {
         Some((r, g, b)) => theme.with_accent(gpui::Rgba { r, g, b, a: 1.0 }.into()),
         None => theme,

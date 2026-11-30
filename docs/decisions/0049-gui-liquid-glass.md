@@ -2,6 +2,8 @@
 
 **Status:** proposed · 2026-11-16 (M2d, issue #31)
 
+**Amended by:** [0161](0161-window-glass-key-window-and-cards.md) — under `window` the glass takes a lighter tint (AppKit adds its own fill in the key window) and the pane cards turn translucent by the Window opacity setting.
+
 **Amends:** [0031](0031-native-look.md) (material: the blur stays the default; glass is an opt-in alternative) and [0044](0044-gui-settings-window.md) (a new `[gui] glass` key and its control). Builds on [0029](0029-gui-core-toolkit-free.md).
 
 ## Context

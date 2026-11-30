@@ -16,7 +16,8 @@ use gpui::{
 use super::app_state::{AppState, SessionApi};
 use super::bench;
 use super::controls::{
-    ButtonKind, button, error_text, field_label, list_row, list_well, sheet_card, sheet_title,
+    ButtonKind, button, error_text, field_label, list_row, list_well, move_focus,
+    return_is_not_a_click, sheet_card, sheet_title, tab_stop,
 };
 use super::text_field::TextField;
 use super::theme::{Typography, current as theme};
@@ -25,6 +26,9 @@ use crate::core::launch::{find_fleetd, start_local};
 use crate::core::session::{CLIENT_NAME, Session, UiEvent};
 use crate::core::style::{space, text};
 use crate::core::target::{ConnectError, Connected, Startup, Target, connect, startup_action};
+
+/// What Return with an address that is not a target shows (#236).
+pub const ENTER_USER_AT_HOST: &str = "Enter user@host";
 
 /// A startup connect this quick never shows the sheet.
 pub const STARTUP_QUIET: Duration = Duration::from_millis(400);
@@ -275,6 +279,9 @@ pub struct ConnectSheet {
     pub(crate) dismissable: bool,
     /// A startup connect that has not yet taken [`STARTUP_QUIET`]: not drawn.
     pub(crate) quiet: bool,
+    /// The recent target ↑/↓ picked, with the field's text then: typing
+    /// in the field drops the pick (#236).
+    picked: Option<(usize, String)>,
     busy: Option<Busy>,
     _quiet_timer: Option<Task<()>>,
 }
@@ -292,15 +299,40 @@ impl ConnectSheet {
         let fleetd = backend.find_fleetd();
         ConnectSheet {
             backend,
-            remote: cx.new(|cx| TextField::new(String::new(), "user@host", cx)),
+            remote: cx.new(|cx| TextField::new(String::new(), "user@host", cx).tab_stop()),
             recents,
             fleetd,
             reason,
             dismissable,
             quiet: false,
+            picked: None,
             busy: None,
             _quiet_timer: None,
         }
+    }
+
+    /// The recent target ↑/↓ picked, unless the field changed since.
+    pub fn picked(&self, cx: &App) -> Option<usize> {
+        let (i, text) = self.picked.as_ref()?;
+        (text == self.remote.read(cx).text() && *i < self.recents.len()).then_some(*i)
+    }
+
+    /// ↓ (`down`) or ↑ through Recent: ↑ from the first leaves it.
+    pub fn move_pick(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.recents.is_empty() {
+            return;
+        }
+        let last = self.recents.len() - 1;
+        let next = match (self.picked(cx), down) {
+            (None, true) => Some(0),
+            (None, false) => Some(last),
+            (Some(i), true) => Some((i + 1).min(last)),
+            (Some(0), false) => None,
+            (Some(i), false) => Some(i - 1),
+        };
+        let text = self.remote.read(cx).text().to_owned();
+        self.picked = next.map(|i| (i, text));
+        cx.notify();
     }
 
     pub fn focus(&self, window: &mut Window, cx: &App) {
@@ -455,10 +487,25 @@ impl ConnectSheet {
         );
     }
 
-    /// Connects to the remote field's target, if it holds one.
+    /// Connects to the remote field's target; one that is not says so.
     pub fn connect_remote(&mut self, cx: &mut Context<Self>) {
-        if let Some(t) = self.remote_target(cx) {
-            self.connect_to(t, cx);
+        if self.busy.is_some() {
+            return;
+        }
+        match self.remote_target(cx) {
+            Some(t) => self.connect_to(t, cx),
+            None => {
+                self.reason = Some(ENTER_USER_AT_HOST.to_owned());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Return: the recent target ↑/↓ picked, else the field's.
+    pub fn submit(&mut self, cx: &mut Context<Self>) {
+        match self.picked(cx).map(|i| self.recents[i].clone()) {
+            Some(t) => self.connect_to(t, cx),
+            None => self.connect_remote(cx),
         }
     }
 
@@ -492,10 +539,29 @@ impl ConnectSheet {
         }
     }
 
-    fn key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    /// ↑/↓ move through Recent, before the field takes them as caret
+    /// moves.
+    fn capture_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        if m.platform || m.control || m.alt || m.shift || self.recents.is_empty() {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "down" => self.move_pick(true, cx),
+            "up" => self.move_pick(false, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if move_focus(ev, window) {
+            cx.stop_propagation();
+            return;
+        }
         match ev.keystroke.key.as_str() {
             "enter" => {
-                self.connect_remote(cx);
+                self.submit(cx);
                 cx.stop_propagation();
             }
             "escape" => {
@@ -512,12 +578,15 @@ impl Render for ConnectSheet {
         let theme = theme(cx);
         let idle = self.busy.is_none();
         let start_enabled = idle && self.fleetd.is_some();
-        let mut start = button(
-            "start-local",
-            "Start fleetd on this Mac",
+        let mut start = tab_stop(
+            button(
+                "start-local",
+                "Start fleetd on this Mac",
+                &theme,
+                ButtonKind::Primary,
+                start_enabled,
+            ),
             &theme,
-            ButtonKind::Primary,
-            start_enabled,
         )
         .debug_selector(|| "connect-start-local".to_owned());
         if start_enabled {
@@ -538,28 +607,36 @@ impl Render for ConnectSheet {
             );
         }
         let connect_enabled = idle && self.remote_target(cx).is_some();
-        let mut connect = button(
-            "connect-remote",
-            "Connect",
+        let connect = tab_stop(
+            button(
+                "connect-remote",
+                "Connect",
+                &theme,
+                ButtonKind::Secondary,
+                connect_enabled,
+            ),
             &theme,
-            ButtonKind::Secondary,
-            connect_enabled,
         )
-        .debug_selector(|| "connect-remote".to_owned());
-        if connect_enabled {
-            connect = connect.on_click(cx.listener(|this, _, _, cx| this.connect_remote(cx)));
-        }
+        .debug_selector(|| "connect-remote".to_owned())
+        .on_click(cx.listener(|this, _, _, cx| this.connect_remote(cx)));
         let remote_row = div()
             .flex()
             .flex_row()
             .gap(px(space::SM))
             .child(div().flex_1().child(self.remote.clone()))
             .child(connect);
+        let picked = self.picked(cx);
         let recents = (!self.recents.is_empty()).then(|| {
             list_well("recent-targets", 160.0, &theme).children(
                 self.recents.iter().enumerate().map(|(i, t)| {
                     let target = t.clone();
-                    let row = list_row(("recent-target", i), target_label(t), &theme, idle);
+                    let row = list_row(("recent-target", i), target_label(t), &theme, idle)
+                        .debug_selector(move || format!("recent-target-{i}"));
+                    let row = if picked == Some(i) {
+                        row.bg(theme.selected)
+                    } else {
+                        row
+                    };
                     if idle {
                         row.on_click(cx.listener(move |this, _, _, cx| {
                             this.connect_to(target.clone(), cx);
@@ -592,12 +669,15 @@ impl Render for ConnectSheet {
             .map(|r| error_text(r, &theme).debug_selector(|| "connect-reason".to_owned()));
         let cancel = (!idle || self.dismissable).then(|| {
             div().flex().flex_row().justify_end().child(
-                button(
-                    "connect-cancel",
-                    "Cancel",
+                tab_stop(
+                    button(
+                        "connect-cancel",
+                        "Cancel",
+                        &theme,
+                        ButtonKind::Secondary,
+                        true,
+                    ),
                     &theme,
-                    ButtonKind::Secondary,
-                    true,
                 )
                 .debug_selector(|| "connect-cancel".to_owned())
                 .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
@@ -611,8 +691,9 @@ impl Render for ConnectSheet {
                 .child(field_label(label, &theme))
                 .child(body)
         };
-        sheet_card("connect-sheet", 440.0, &theme)
+        return_is_not_a_click(sheet_card("connect-sheet", 440.0, &theme))
             .debug_selector(|| "connect-sheet".to_owned())
+            .capture_key_down(cx.listener(Self::capture_key_down))
             .on_key_down(cx.listener(Self::key_down))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1124,6 +1205,117 @@ mod tests {
             Some(box_.clone())
         );
         assert_eq!(s.app.read_with(s.cx, |a, _| a.target().clone()), box_);
+    }
+
+    /// The field and buttons are Tab stops (#236): Tab cycles them.
+    #[gpui::test]
+    fn tab_cycles_the_connect_sheets_stops(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(FakeBackend::default());
+        let mut s = setup(cx, &backend, dir.path());
+        startup(&mut s, None);
+        let sheet = sheet(&mut s).unwrap();
+        let field = sheet.read_with(s.cx, |sh, _| sh.remote.clone());
+        let on_field = |s: &mut Setup<'_>| {
+            s.cx.update(|window, cx| field.read(cx).focus_handle().is_focused(window))
+        };
+        assert!(on_field(&mut s));
+        // Start fleetd…, the field and Connect (no Cancel: not connected).
+        s.cx.simulate_keystrokes("tab");
+        assert!(!on_field(&mut s));
+        s.cx.simulate_keystrokes("tab");
+        assert!(!on_field(&mut s));
+        s.cx.simulate_keystrokes("tab");
+        assert!(on_field(&mut s));
+        s.cx.simulate_keystrokes("shift-tab");
+        assert!(!on_field(&mut s));
+        s.cx.simulate_keystrokes("tab");
+        assert!(on_field(&mut s));
+        assert!(
+            backend
+                .calls()
+                .iter()
+                .all(|c| *c == Call::Probe(Target::Local))
+        );
+    }
+
+    /// Return with an address that is not `user@host` says so (#236).
+    #[gpui::test]
+    fn return_with_a_bad_address_shows_the_error(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(FakeBackend::default());
+        let mut s = setup(cx, &backend, dir.path());
+        startup(&mut s, None);
+        let sheet = sheet(&mut s).unwrap();
+        s.cx.simulate_input("a b");
+        s.cx.simulate_keystrokes("enter");
+        s.cx.run_until_parked();
+        let reason = sheet.read_with(s.cx, |sh, _| sh.reason.clone());
+        assert_eq!(reason.as_deref(), Some(super::ENTER_USER_AT_HOST));
+        assert!(s.cx.debug_bounds("connect-reason").is_some());
+        assert_eq!(backend.calls(), [Call::Probe(Target::Local)]);
+    }
+
+    /// ↓ picks the first recent target, Return connects to it (#236); ↑
+    /// from it goes back to the field.
+    #[gpui::test]
+    fn down_then_return_connects_to_the_first_recent(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Target::Ssh {
+            dest: "me@a".into(),
+        };
+        let b = Target::Ssh {
+            dest: "me@b".into(),
+        };
+        let state = GuiState {
+            recent_targets: vec![a.clone(), b.clone()],
+            ..GuiState::default()
+        };
+        state.save(dir.path()).unwrap();
+        let backend = Arc::new(FakeBackend::default());
+        backend.answer(a.clone(), Ok(()));
+        let mut s = setup(cx, &backend, dir.path());
+        startup(&mut s, None);
+        let sheet = sheet(&mut s).unwrap();
+        s.cx.simulate_keystrokes("down down");
+        assert_eq!(sheet.read_with(s.cx, |sh, cx| sh.picked(cx)), Some(1));
+        s.cx.simulate_keystrokes("up up");
+        assert_eq!(sheet.read_with(s.cx, |sh, cx| sh.picked(cx)), None);
+        s.cx.simulate_keystrokes("down");
+        assert_eq!(sheet.read_with(s.cx, |sh, cx| sh.picked(cx)), Some(0));
+        s.cx.simulate_keystrokes("enter");
+        s.cx.run_until_parked();
+        assert_eq!(
+            backend.calls()[1..3],
+            [Call::Probe(a.clone()), Call::Session(a.clone())]
+        );
+        assert_eq!(s.app.read_with(s.cx, |a, _| a.target().clone()), a);
+    }
+
+    /// Typing after ↓ drops the pick: Return goes to the field's target.
+    #[gpui::test]
+    fn typing_drops_the_recent_pick(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Target::Ssh {
+            dest: "me@a".into(),
+        };
+        let state = GuiState {
+            recent_targets: vec![a.clone()],
+            ..GuiState::default()
+        };
+        state.save(dir.path()).unwrap();
+        let backend = Arc::new(FakeBackend::default());
+        let mut s = setup(cx, &backend, dir.path());
+        startup(&mut s, None);
+        let sheet = sheet(&mut s).unwrap();
+        s.cx.simulate_keystrokes("down");
+        s.cx.simulate_input("x y");
+        assert_eq!(sheet.read_with(s.cx, |sh, cx| sh.picked(cx)), None);
+        s.cx.simulate_keystrokes("enter");
+        s.cx.run_until_parked();
+        let reason = sheet.read_with(s.cx, |sh, _| sh.reason.clone());
+        assert_eq!(reason.as_deref(), Some(super::ENTER_USER_AT_HOST));
+        assert_eq!(backend.calls(), [Call::Probe(Target::Local)]);
     }
 
     #[gpui::test]

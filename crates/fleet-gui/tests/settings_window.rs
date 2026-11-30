@@ -5,17 +5,19 @@
 use std::path::Path;
 
 use fleet_gui::app::{
-    AppState, SettingsWindow, TextSetting, Theme, Workspace, open_settings, settings_window,
+    AppState, SettingsWindow, TextSetting, Theme, Workspace, open_settings, open_settings_at,
+    settings_window,
 };
 use fleet_gui::core::config::{GuiConfig, load_config};
 use fleet_gui::core::cursor_blink::BlinkChoice;
 use fleet_gui::core::glass::{Backdrop, GlassChoice};
 use fleet_gui::core::settings::{OptionAsMeta, Section, ThemeChoice};
+use fleet_gui::core::state::GuiState;
 use fleet_gui::core::target::Target;
 use fleet_gui::core::theme::Appearance;
 use gpui::{
-    AppContext, Entity, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
-    WindowHandle,
+    AppContext, Entity, KeyUpEvent, Keystroke, Modifiers, ScrollDelta, ScrollWheelEvent,
+    TestAppContext, VisualTestContext, WindowHandle, point, px, size,
 };
 
 struct Setup {
@@ -68,13 +70,18 @@ fn settings_opens_once(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| cx.windows().len()), 2);
     assert_eq!(cx.update(|cx| settings_window(cx)), Some(s.settings));
     let section = s.settings.read_with(cx, |w, _| w.section()).unwrap();
-    assert_eq!(section, Section::Appearance);
+    assert_eq!(
+        section,
+        Section::General,
+        "the first section, on a first open"
+    );
 }
 
 #[gpui::test]
 fn font_size_applies_to_open_panes_and_is_saved(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Terminal");
     click(cx, &s, "font-size-up");
     assert_eq!(config(cx, &s).font_size, 14.0);
     let pane = s.app.read_with(cx, |a, _| a.focused());
@@ -89,6 +96,7 @@ fn font_size_applies_to_open_panes_and_is_saved(cx: &mut TestAppContext) {
 fn theme_choice_overrides_the_system_appearance(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Appearance");
     click(cx, &s, "theme-Dark");
     let appearance = s.app.read_with(cx, |a, _| a.theme().appearance);
     assert_eq!(appearance, Appearance::Dark);
@@ -106,6 +114,7 @@ fn theme_choice_overrides_the_system_appearance(cx: &mut TestAppContext) {
 fn window_opacity_tints_the_window(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Appearance");
     let before = s.app.read_with(cx, |a, _| a.theme().window.a);
     click(cx, &s, "opacity-up");
     let after = s.app.read_with(cx, |a, _| a.theme().window.a);
@@ -118,6 +127,7 @@ fn glass_choice_applies_live_where_the_system_has_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
     let backdrop = |cx: &mut TestAppContext| s.ws.read_with(cx, |w, _| w.backdrop()).unwrap();
+    show(cx, &s, "settings-section-Appearance");
     let before = backdrop(cx);
     assert!(
         matches!(before, Backdrop::Blur | Backdrop::Opaque),
@@ -145,7 +155,7 @@ fn glass_choice_applies_live_where_the_system_has_it(cx: &mut TestAppContext) {
 fn motion_override_beats_the_system_setting(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
-    show(cx, &s, "settings-tab-Behaviour");
+    show(cx, &s, "settings-section-General");
     click(cx, &s, "motion-Reduced");
     assert!(s.ws.read_with(cx, |w, _| w.reduces_motion()).unwrap());
     click(cx, &s, "motion-Full");
@@ -156,7 +166,7 @@ fn motion_override_beats_the_system_setting(cx: &mut TestAppContext) {
 fn switches_toggle_their_settings(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
-    show(cx, &s, "settings-tab-Behaviour");
+    show(cx, &s, "settings-section-General");
     click(cx, &s, "switch-confirm-kill");
     click(cx, &s, "switch-notifications");
     let c = config(cx, &s);
@@ -171,7 +181,7 @@ fn switches_toggle_their_settings(cx: &mut TestAppContext) {
 fn focus_mode_and_celebration_switches_start_off_and_save(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
-    show(cx, &s, "settings-tab-Behaviour");
+    show(cx, &s, "settings-section-General");
     let c = config(cx, &s);
     assert!(!c.focus_mode && !c.celebrate);
     click(cx, &s, "switch-focus-mode");
@@ -186,7 +196,7 @@ fn focus_mode_and_celebration_switches_start_off_and_save(cx: &mut TestAppContex
 fn text_fields_apply_on_return_and_when_they_lose_focus(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
-    show(cx, &s, "settings-tab-Agents");
+    show(cx, &s, "settings-section-Agents");
     let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
     vcx.update(|window, _| window.activate_window());
     let view = s.settings.root(&mut vcx).unwrap();
@@ -253,7 +263,7 @@ fn a_command_that_does_not_parse_is_shown_not_applied(cx: &mut TestAppContext) {
 fn a_field_error_stays_until_that_field_is_valid(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
-    show(cx, &s, "settings-tab-Agents");
+    show(cx, &s, "settings-section-Agents");
     let view = s.settings.root(cx).unwrap();
     view.update(cx, |w, cx| {
         w.set_field_text(TextSetting::DefaultCommand, "claude 'open".into(), cx);
@@ -280,11 +290,11 @@ fn a_field_error_stays_until_that_field_is_valid(cx: &mut TestAppContext) {
         w.commit(TextSetting::DefaultDir, cx);
     });
     assert_eq!(error(cx), bad);
-    show(cx, &s, "settings-tab-Behaviour");
+    show(cx, &s, "settings-section-General");
     click(cx, &s, "switch-confirm-kill");
     assert!(!config(cx, &s).confirm_kill);
     assert_eq!(error(cx), bad);
-    show(cx, &s, "settings-tab-Agents");
+    show(cx, &s, "settings-section-Agents");
     assert!(drawn(cx));
 
     view.update(cx, |w, cx| {
@@ -322,7 +332,7 @@ fn opening_settings_reads_edits_made_to_the_file(cx: &mut TestAppContext) {
 fn option_as_meta_has_a_four_way_picker(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
-    show(cx, &s, "settings-tab-Behaviour");
+    show(cx, &s, "settings-section-Terminal");
     for (selector, want) in [
         ("option-as-meta-Left", OptionAsMeta::Left),
         ("option-as-meta-Right", OptionAsMeta::Right),
@@ -353,9 +363,9 @@ fn press(cx: &mut TestAppContext, s: &Setup, keys: &str) {
 fn tab_reaches_the_switches_and_space_toggles_them(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
-    show(cx, &s, "settings-tab-Behaviour");
-    // The section tabs, Motion, Cursor blink, then Confirm before killing.
-    press(cx, &s, "tab tab tab tab space");
+    show(cx, &s, "settings-section-General");
+    // The sidebar, then Confirm before killing.
+    press(cx, &s, "tab tab space");
     assert!(!config(cx, &s).confirm_kill);
     assert!(!load_config(dir.path()).unwrap().confirm_kill);
     // Return does not click a switch.
@@ -363,32 +373,171 @@ fn tab_reaches_the_switches_and_space_toggles_them(cx: &mut TestAppContext) {
     assert!(!config(cx, &s).confirm_kill);
     press(cx, &s, "tab space");
     assert!(config(cx, &s).notifications);
-    // Back to Cursor blink: → picks the next choice, stopping at the end.
-    press(cx, &s, "shift-tab shift-tab right");
+}
+
+/// The sidebar is one Tab stop: ↑ and ↓ move between the sections, without
+/// wrapping; ⌘[ and ⌘] do from anywhere in the window (#257).
+#[gpui::test]
+fn the_sidebar_moves_between_sections_with_arrows_and_cmd_brackets(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    let section = |cx: &mut TestAppContext| s.settings.read_with(cx, |w, _| w.section()).unwrap();
+    press(cx, &s, "tab down");
+    assert_eq!(section(cx), Section::Appearance);
+    press(cx, &s, "down down");
+    assert_eq!(section(cx), Section::Agents);
+    press(cx, &s, "up");
+    assert_eq!(section(cx), Section::Terminal);
+    press(cx, &s, "up up up");
+    assert_eq!(section(cx), Section::General);
+    // The next Tab leaves the sidebar for the section's first control.
+    press(cx, &s, "tab space");
+    assert!(!config(cx, &s).confirm_kill);
+    press(cx, &s, "cmd-]");
+    assert_eq!(section(cx), Section::Appearance);
+    press(cx, &s, "cmd-]");
+    assert_eq!(section(cx), Section::Terminal);
+    press(cx, &s, "cmd-[");
+    assert_eq!(section(cx), Section::Appearance);
+    press(cx, &s, "cmd-[ cmd-[");
+    assert_eq!(section(cx), Section::General);
+}
+
+#[gpui::test]
+fn arrows_pick_choices_and_step_steppers(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    show(cx, &s, "settings-section-Appearance");
+    press(cx, &s, "tab tab right");
+    assert_eq!(config(cx, &s).theme, ThemeChoice::Light);
+    show(cx, &s, "settings-section-Terminal");
+    // The sidebar, Font family, then Font size.
+    press(cx, &s, "tab tab tab up");
+    assert_eq!(config(cx, &s).font_size, 14.0);
+    press(cx, &s, "left left right");
+    assert_eq!(config(cx, &s).font_size, 13.0);
+    assert_eq!(load_config(dir.path()).unwrap().font_size, 13.0);
+    // Cursor blink: → picks the next choice, stopping at the end.
+    press(cx, &s, "tab right");
     assert_eq!(config(cx, &s).cursor_blink, BlinkChoice::On);
     press(cx, &s, "right right");
     assert_eq!(config(cx, &s).cursor_blink, BlinkChoice::Off);
     press(cx, &s, "left");
     assert_eq!(config(cx, &s).cursor_blink, BlinkChoice::On);
+    // Shift-Tab past the sidebar wraps to the last stop: Option as Meta.
+    let before = config(cx, &s).option_as_meta;
+    press(cx, &s, "shift-tab shift-tab shift-tab shift-tab left");
+    let after = config(cx, &s).option_as_meta;
+    if after == before {
+        press(cx, &s, "right");
+        assert_ne!(config(cx, &s).option_as_meta, before);
+    }
 }
 
+fn close_settings(cx: &mut TestAppContext) {
+    let open = cx
+        .update(|cx| settings_window(cx))
+        .expect("Settings is open");
+    open.update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn open_section(cx: &mut TestAppContext) -> Section {
+    let w = cx
+        .update(|cx| settings_window(cx))
+        .expect("Settings is open");
+    w.read_with(cx, |w, _| w.section()).unwrap()
+}
+
+/// Settings opens on the section shown last, also after a relaunch;
+/// `open_settings_at` still wins (#257).
 #[gpui::test]
-fn arrows_switch_sections_pick_choices_and_step_steppers(cx: &mut TestAppContext) {
+fn reopening_settings_shows_the_last_section(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(cx, dir.path(), GuiConfig::default());
-    let section = |cx: &mut TestAppContext| s.settings.read_with(cx, |w, _| w.section()).unwrap();
-    press(cx, &s, "tab right");
-    assert_eq!(section(cx), Section::Behaviour);
-    press(cx, &s, "left");
-    assert_eq!(section(cx), Section::Appearance);
-    press(cx, &s, "tab right");
-    assert_eq!(config(cx, &s).theme, ThemeChoice::Light);
-    // Shift-Tab past the section tabs wraps to the last stop: Font size.
-    press(cx, &s, "shift-tab shift-tab up");
-    assert_eq!(config(cx, &s).font_size, 14.0);
-    press(cx, &s, "left left right");
-    assert_eq!(config(cx, &s).font_size, 13.0);
-    assert_eq!(load_config(dir.path()).unwrap().font_size, 13.0);
+    show(cx, &s, "settings-section-Terminal");
+    close_settings(cx);
+    cx.update(open_settings);
+    cx.run_until_parked();
+    assert_eq!(open_section(cx), Section::Terminal);
+    s.app.update(cx, |a, _| a.save_now());
+    assert_eq!(
+        GuiState::load(dir.path()).settings_section,
+        Some(Section::Terminal)
+    );
+    close_settings(cx);
+    cx.update(|cx| open_settings_at(Section::Roles, cx));
+    cx.run_until_parked();
+    assert_eq!(open_section(cx), Section::Roles);
+}
+
+/// The window is resizable, opens at 720×560 the first time, and at the
+/// size it was left at after that (#257).
+#[gpui::test]
+fn the_settings_frame_is_remembered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    let shown = |cx: &mut TestAppContext| {
+        let w = cx
+            .update(|cx| settings_window(cx))
+            .expect("Settings is open");
+        w.update(cx, |_, window, _| window.bounds().size).unwrap()
+    };
+    assert_eq!(shown(cx), size(px(720.), px(560.)));
+    {
+        let vcx = VisualTestContext::from_window(s.settings.into(), cx);
+        vcx.simulate_resize(size(px(800.), px(640.)));
+        vcx.run_until_parked();
+    }
+    close_settings(cx);
+    cx.update(open_settings);
+    cx.run_until_parked();
+    assert_eq!(shown(cx), size(px(800.), px(640.)));
+    s.app.update(cx, |a, _| a.save_now());
+    let frame = GuiState::load(dir.path()).settings_frame.expect("saved");
+    assert_eq!((frame.width, frame.height), (800.0, 640.0));
+}
+
+/// At the minimum size (680×480) every section scrolls, so its last row
+/// can be brought into view (#257).
+#[gpui::test]
+fn at_the_minimum_size_every_sections_last_row_scrolls_into_view(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(cx, dir.path(), GuiConfig::default());
+    let view = s.settings.root(cx).unwrap();
+    let mut vcx = VisualTestContext::from_window(s.settings.into(), cx);
+    vcx.simulate_resize(size(px(680.), px(480.)));
+    vcx.run_until_parked();
+    let height = vcx.update(|window, _| window.viewport_size().height);
+    for section in Section::ALL {
+        vcx.update(|_, cx| view.update(cx, |w, cx| w.show_section(section, cx)));
+        vcx.run_until_parked();
+        let content = vcx
+            .debug_bounds("settings-content")
+            .expect("the content pane is drawn");
+        assert!(content.bottom() <= height, "{section:?}: the pane fits");
+        let end = vcx.debug_bounds("settings-end").expect("the end is drawn");
+        if section == Section::Keys {
+            assert!(
+                end.bottom() > content.bottom(),
+                "Keys is longer than the pane"
+            );
+        }
+        vcx.simulate_event(ScrollWheelEvent {
+            position: content.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-20_000.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        let end = vcx.debug_bounds("settings-end").expect("the end is drawn");
+        assert!(
+            end.bottom() <= content.bottom() + px(0.5),
+            "{section:?}: the last row ends at {:?}, the pane at {:?}",
+            end.bottom(),
+            content.bottom()
+        );
+    }
 }
 
 /// Settings › Roles (ADR 0135) lists the roles read-only: grouped, the
@@ -416,7 +565,7 @@ fn roles_section_lists_roles_with_their_load_errors(cx: &mut TestAppContext) {
         roles: vec![overseer, broken, role("claude", RoleSource::RoleBuiltin)],
         ..Default::default()
     };
-    show(cx, &s, "settings-tab-Roles");
+    show(cx, &s, "settings-section-Roles");
     let section = s.settings.read_with(cx, |w, _| w.section()).unwrap();
     assert_eq!(section, Section::Roles);
     // No daemon to list them: the GUI's presets, with a note saying why.
