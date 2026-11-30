@@ -504,7 +504,10 @@ fn apply_response(
             } else {
                 format!("{verb} failed: {text}")
             };
-            link.ctx.notify(UiEvent::Error(text));
+            link.ctx.notify(UiEvent::LaunchFailed {
+                pane: link.pane,
+                text,
+            });
             if restore {
                 let _ = out.send(Outgoing::Reattach);
             }
@@ -622,10 +625,10 @@ impl Writer {
                 sh.agent = sh.before_launch.take();
             }
         }
-        self.link.ctx.notify(UiEvent::Error(format!(
-            "{} dropped: not connected to fleetd",
-            launch.verb()
-        )));
+        self.link.ctx.notify(UiEvent::LaunchFailed {
+            pane: self.link.pane,
+            text: format!("{} dropped: not connected to fleetd", launch.verb()),
+        });
     }
 
     /// `false` once the pane is closed.
@@ -1276,11 +1279,11 @@ mod tests {
             "{reqs:?}"
         );
         assert_eq!(lock(&l.shared).agent, Some(1));
-        assert!(
-            std::iter::from_fn(|| events.try_recv().ok()).any(
-                |e| e == UiEvent::Error("fleetd is too old to restart or remove agents".into())
-            )
-        );
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e
+            == UiEvent::LaunchFailed {
+                pane: PaneId(1),
+                text: "fleetd is too old to restart or remove agents".into()
+            }));
     }
 
     #[test]
@@ -1489,7 +1492,7 @@ mod tests {
         assert_eq!(lock(&l.shared).agent, Some(1));
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())
-                .any(|e| matches!(e, UiEvent::Error(m) if m.contains("no such directory")))
+                .any(|e| matches!(e, UiEvent::LaunchFailed { pane: PaneId(1), text } if text.contains("no such directory")))
         );
     }
 
@@ -1516,7 +1519,7 @@ mod tests {
         );
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())
-                .any(|e| matches!(e, UiEvent::Error(m) if m.contains("spawn")))
+                .any(|e| matches!(e, UiEvent::LaunchFailed { pane: PaneId(1), text } if text.contains("spawn")))
         );
     }
 

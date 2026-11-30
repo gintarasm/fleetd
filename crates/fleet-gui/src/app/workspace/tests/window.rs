@@ -395,3 +395,41 @@ fn the_bar_stays_a_drag_strip_under_a_sheet(cx: &mut TestAppContext) {
     assert!(!fake.calls().contains(&Call::ClearExited));
     assert!(s.ws.read_with(s.cx, |ws, _| ws.sheet().is_some()));
 }
+
+/// Issue #241: a corrupt saved state is moved aside and the error toast
+/// says so; the next save does not overwrite the bad file.
+#[gpui::test]
+fn corrupt_state_is_backed_up_and_shown(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gui-state.toml"), "layouts = [[[").unwrap();
+    let fake = Arc::new(Fake::default());
+    let s = setup(cx, &fake, dir.path());
+    let shown = s.app.read_with(s.cx, |a, _| a.error().map(str::to_owned));
+    let shown = shown.expect("the error toast");
+    assert!(shown.contains("gui-state.toml.bad-"), "{shown}");
+    s.cx.simulate_keystrokes("cmd-d");
+    s.cx.executor().advance_clock(SAVE_DEBOUNCE);
+    s.cx.run_until_parked();
+    let bad = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains("gui-state.toml.bad-"))
+        .expect("a backup");
+    assert_eq!(std::fs::read_to_string(bad).unwrap(), "layouts = [[[");
+}
+
+/// Issue #241: a save that fails shows in the error toast, not only on
+/// stderr.
+#[gpui::test]
+fn failed_save_is_shown(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let s = setup(cx, &fake, dir.path());
+    // A directory where the file goes: the rename over it fails.
+    std::fs::create_dir_all(dir.path().join("gui-state.toml").join("x")).unwrap();
+    s.cx.simulate_keystrokes("cmd-d");
+    s.app.update(s.cx, |a, _| a.save_now());
+    let shown = s.app.read_with(s.cx, |a, _| a.error().map(str::to_owned));
+    let shown = shown.expect("the error toast");
+    assert!(shown.contains("cannot save"), "{shown}");
+}
