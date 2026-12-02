@@ -1,7 +1,8 @@
 //! Installed modules over the wire (ADR 0182; modules spec §2) against a
 //! real daemon with a temp state dir: add from a folder and from a bare git
 //! repository, pins, approvals, a changed folder, update, rm, enable,
-//! disable, reload; and that agents may not manage modules.
+//! disable, reload; that agents may not manage modules; and that the
+//! built-ins are listed as built-in and cannot be removed (ADR 0180 §6).
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -143,11 +144,17 @@ impl Fixture {
         }
     }
 
-    fn ls(&mut self) -> Vec<InstalledModule> {
+    /// Every listed module, the built-ins first.
+    fn ls_all(&mut self) -> Vec<InstalledModule> {
         match self.call(request::Kind::ModuleList(ModuleList {})).unwrap() {
             response::Kind::InstalledModules(l) => l.modules,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The installed modules (not the built-ins).
+    fn ls(&mut self) -> Vec<InstalledModule> {
+        self.ls_all().into_iter().filter(|m| !m.builtin).collect()
     }
 
     fn reload(&mut self, name: &str) -> Result<Vec<InstalledModule>, String> {
@@ -337,6 +344,58 @@ fn rm_deletes_the_folder_and_the_record() {
     // And it can be added again.
     f.add_approved(src.to_str().unwrap());
     assert!(matches!(f.call(rm(true)), Ok(response::Kind::Ack(_))));
+}
+
+#[test]
+fn ls_lists_the_built_ins_as_built_in() {
+    let mut f = fixture();
+    let all = f.ls_all();
+    let names: Vec<_> = all.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["git-worktree", "projects"]);
+    for m in &all {
+        assert!(m.builtin, "{}", m.name);
+        assert!(m.enabled, "{}", m.name);
+        assert_eq!(m.source, "built-in");
+        assert_eq!(m.problem, "");
+        assert!(!m.description.is_empty());
+        assert!(!m.version.is_empty());
+    }
+    assert_eq!(all[1].capabilities, ["storage:own", "stamp:project"]);
+    assert!(all[0].capabilities.contains(&"exec:git".to_string()));
+    // Installed modules follow them.
+    let src = f.src.path().join("k8s");
+    package(&src, "k8s", &[]);
+    f.add_approved(src.to_str().unwrap());
+    let all = f.ls_all();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2].name, "k8s");
+    assert!(!all[2].builtin);
+}
+
+#[test]
+fn a_built_in_cannot_be_removed_disabled_updated_or_shadowed() {
+    let mut f = fixture();
+    for name in ["git-worktree", "projects"] {
+        let e = f
+            .call(request::Kind::ModuleRemove(ModuleRemove {
+                name: name.into(),
+                purge: true,
+            }))
+            .unwrap_err();
+        assert!(e.contains("built in"), "{e}");
+        let e = f.enable(name, false).unwrap_err();
+        assert!(e.contains("built in"), "{e}");
+        let e = f.update(name, "").unwrap_err();
+        assert!(e.contains("built in"), "{e}");
+        // A package of a built-in's name is refused before anything is
+        // copied.
+        let src = f.src.path().join(name);
+        package(&src, name, &[]);
+        let e = f.add(src.to_str().unwrap(), "").unwrap_err();
+        assert!(e.contains("built-in module's name"), "{e}");
+        assert!(!f.modules().join(name).exists());
+    }
+    assert_eq!(f.ls_all().len(), 2, "both still listed");
 }
 
 #[test]

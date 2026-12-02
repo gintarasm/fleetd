@@ -55,8 +55,11 @@ pub(super) const MAX_PER_CONNECTION: usize = 4;
 /// Actions the daemon runs at once; more wait.
 pub(super) const MAX_PER_DAEMON: usize = 16;
 
-/// The built-in modules (M4: native only): git-worktree (ADR 0093), which
-/// reads `[modules.git-worktree]` from `config` each time an action runs.
+/// The built-in modules (ADR 0180 §6): native code, each declared by its
+/// compiled-in manifest (`fleet_module::builtin`), in that list's order.
+/// They go through the same registry, capability checks and host as the
+/// installed modules that follow them. git-worktree (ADR 0093) reads
+/// `[modules.git-worktree]` from `config` each time an action runs.
 fn builtin_modules(config: &Path) -> Vec<Arc<dyn Module>> {
     let config = config.to_path_buf();
     let settings: SettingsSource = Arc::new(move || Settings {
@@ -1303,6 +1306,17 @@ mod tests {
         assert!(Registry::new(builtin_modules(Path::new("/nonexistent/config.toml"))).is_ok());
     }
 
+    #[test]
+    fn the_registry_starts_with_the_built_ins_fleet_module_ls_lists() {
+        let modules = builtin_modules(Path::new("/nonexistent/config.toml"));
+        let ids: Vec<&str> = modules.iter().map(|m| m.id()).collect();
+        let listed: Vec<&str> = fleet_module::builtin::packages()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(ids, listed);
+    }
+
     #[tokio::test]
     async fn the_git_worktree_module_is_built_in() {
         let dir = tempfile::tempdir().unwrap();
@@ -2291,7 +2305,8 @@ run = ["printf", "x"]
         let response::Kind::InstalledModules(m) = call(&mut f, 6, ls).await else {
             panic!("ls failed");
         };
-        assert!(m.modules[0].problem.contains("\"project\""), "{m:?}");
+        let clash = m.modules.iter().find(|m| m.name == "clash").unwrap();
+        assert!(clash.problem.contains("\"project\""), "{m:?}");
         assert!(!names(call(&mut f, 7, list_req()).await).contains(&"clash.it".to_string()));
     }
 
