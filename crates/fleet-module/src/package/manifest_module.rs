@@ -10,7 +10,7 @@
 use fleet_proto::action_result::Outcome;
 use fleet_proto::param_value::Value;
 use fleet_proto::view::Kind as ViewKind;
-use fleet_proto::{ActionDone, ActionSpec, TextView, View};
+use fleet_proto::{ActionDone, ActionSpec, ParamKind, TextView, View};
 
 use super::caps::{Piece, pieces};
 use super::manifest::{ActionRun, Package};
@@ -51,11 +51,26 @@ impl ManifestModule {
     }
 }
 
-/// `template` with every `{param}` replaced by its value in `params`,
-/// inside the element it appears in: a value never splits or joins
-/// elements. `Err` when a placeholder's param has no value of one
+/// The most of a failed run's stderr (or stdout) an error carries: its
+/// end, where tools put the reason.
+const MAX_DETAIL: usize = 4 * 1024;
+
+/// `template` (an argv of `spec`'s) with every `{param}` replaced by its
+/// value in `params`, inside the element it appears in: a value never
+/// splits or joins elements. Bools are `true`/`false`, ints decimal, and
+/// durations in the manifest's own syntax (`30s`, `1500ms`), not bare
+/// milliseconds. `Err` when a placeholder's param has no value of one
 /// element (the loader and the call's validation make that impossible).
-pub fn substitute(template: &[String], params: &Params) -> Result<Vec<String>, ActionError> {
+pub fn substitute(
+    spec: &ActionSpec,
+    template: &[String],
+    params: &Params,
+) -> Result<Vec<String>, ActionError> {
+    let is_duration = |key: &str| {
+        spec.params
+            .iter()
+            .any(|p| p.key == key && p.kind() == ParamKind::ParamDuration)
+    };
     template
         .iter()
         .map(|element| {
@@ -66,6 +81,7 @@ pub fn substitute(template: &[String], params: &Params) -> Result<Vec<String>, A
                     Piece::Param(key) => match params.get(key) {
                         Some(Value::String(s)) => out.push_str(s),
                         Some(Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+                        Some(Value::Int(i)) if is_duration(key) => out.push_str(&duration(*i)),
                         Some(Value::Int(i)) => out.push_str(&i.to_string()),
                         Some(_) => {
                             return Err(ActionError::invalid(format!(
@@ -83,16 +99,42 @@ pub fn substitute(template: &[String], params: &Params) -> Result<Vec<String>, A
         .collect()
 }
 
+/// `ms` in the largest unit that divides it exactly (`d`, `h`, `m`, `s`,
+/// `ms`), the syntax a manifest writes durations in.
+fn duration(ms: i64) -> String {
+    const UNITS: [(i64, &str); 4] = [
+        (86_400_000, "d"),
+        (3_600_000, "h"),
+        (60_000, "m"),
+        (1_000, "s"),
+    ];
+    UNITS
+        .iter()
+        .find(|(n, _)| ms != 0 && ms % n == 0)
+        .map(|(n, unit)| format!("{}{unit}", ms / n))
+        .unwrap_or_else(|| format!("{ms}ms"))
+}
+
 /// The call's cwd when it is a plain absolute path (the CLI sends the
 /// shell's), else the node user's home (the GUI sends none), else `/`.
-fn cwd_of(call_cwd: &str) -> String {
+fn cwd_of(call_cwd: &str, home: Option<String>) -> String {
     if plain_absolute(call_cwd) {
         return call_cwd.to_owned();
     }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| plain_absolute(h))
+    home.filter(|h| plain_absolute(h))
         .unwrap_or_else(|| "/".into())
+}
+
+/// `s`'s last [`MAX_DETAIL`] bytes (on a char boundary), marked when cut.
+fn tail(s: &str) -> String {
+    if s.len() <= MAX_DETAIL {
+        return s.to_owned();
+    }
+    let mut start = s.len() - MAX_DETAIL;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("… {}", &s[start..])
 }
 
 /// The text of a stream, noting a truncation.
@@ -135,7 +177,7 @@ fn outcome(
         } else {
             text(&out.stdout, out.stdout_truncated)
         };
-        let detail = detail.trim();
+        let detail = tail(detail.trim());
         let sep = if detail.is_empty() { "" } else { ": " };
         return Err(ActionError::failed(format!(
             "{}: {program} {how}{sep}{detail}",
@@ -186,17 +228,26 @@ impl Module for ManifestModule {
                     self.package.name, call.action
                 )));
             };
-            let argv = substitute(template, &call.params)?;
+            let argv = substitute(spec, template, &call.params)?;
             let program = argv.first().cloned().unwrap_or_default();
+            let cwd = cwd_of(&call.cwd, std::env::var("HOME").ok());
             let out = host
                 .exec(ExecRequest {
                     argv,
-                    cwd: cwd_of(&call.cwd),
+                    cwd: cwd.clone(),
                     // The node's default timeout and output cap, as for a
                     // native action's exec.
                     ..Default::default()
                 })
-                .await?;
+                .await
+                .map_err(|e| match e {
+                    // A refusal or a cancel reads as itself.
+                    ActionError::Forbidden(_) | ActionError::Cancelled => e,
+                    // A missing program or cwd: name the action and both.
+                    ActionError::Invalid(m) | ActionError::Failed(m) => ActionError::failed(
+                        format!("{}: could not run {program} in {cwd}: {m}", spec.name),
+                    ),
+                })?;
             outcome(spec, &program, out)
         })
     }
@@ -490,6 +541,91 @@ params = [{ key = "pod", kind = "string", required = true }]
         .await
         .unwrap_err();
         assert_eq!(e, ActionError::failed("gh.logs: kubectl timed out"));
+    }
+
+    #[test]
+    fn durations_are_substituted_in_the_manifests_syntax() {
+        assert_eq!(duration(30_000), "30s");
+        assert_eq!(duration(1_500), "1500ms");
+        assert_eq!(duration(300_000), "5m");
+        assert_eq!(duration(7_200_000), "2h");
+        assert_eq!(duration(86_400_000), "1d");
+        assert_eq!(duration(0), "0ms");
+    }
+
+    #[tokio::test]
+    async fn a_duration_param_is_not_bare_milliseconds() {
+        let text = r#"
+schema = 1
+name = "w"
+version = "1"
+api = "fleet:module@1"
+[core]
+capabilities = ["exec:sleep"]
+[[core.actions]]
+name = "w.wait"
+run = ["sleep", "{t}", "{n}"]
+params = [
+  { key = "t", kind = "duration", default = "30s" },
+  { key = "n", kind = "int", default = 30000 },
+]
+"#;
+        let m = Arc::new(ManifestModule::new(
+            super::super::parse(text, &[LOCAL_NODE]).unwrap(),
+        ));
+        let host = FakeHost::new(Caller::User);
+        run(m, &host, req("w.wait", &[], "/")).await.unwrap();
+        assert_eq!(host.calls(), ["exec sleep 30s 30000"]);
+    }
+
+    #[test]
+    fn a_bad_cwd_falls_back_to_home_then_root() {
+        let home = || Some("/Users/u".to_string());
+        assert_eq!(cwd_of("/repo", home()), "/repo");
+        assert_eq!(cwd_of("", home()), "/Users/u");
+        assert_eq!(cwd_of("rel", home()), "/Users/u");
+        assert_eq!(cwd_of("/a/../b", home()), "/Users/u");
+        assert_eq!(cwd_of("", Some("relative".into())), "/");
+        assert_eq!(cwd_of("", None), "/");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_cannot_start_names_the_action_program_and_cwd() {
+        let mut host = FakeHost::new(Caller::User);
+        host.exec_error = Some(ActionError::failed(
+            "No such file or directory (os error 2)",
+        ));
+        let e = run(module(), &host, req("gh.prs", &[], "/gone"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e,
+            ActionError::failed(
+                "gh.prs: could not run gh in /gone: No such file or directory (os error 2)"
+            )
+        );
+        host.exec_error = Some(ActionError::Cancelled);
+        let e = run(module(), &host, req("gh.prs", &[], "/r"))
+            .await
+            .unwrap_err();
+        assert_eq!(e, ActionError::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_long_failure_keeps_only_its_end() {
+        let mut stderr = "x".repeat(10_000);
+        stderr.push_str("é the reason");
+        let e = answer(ExecOutput {
+            exit_code: Some(1),
+            stderr: stderr.into_bytes(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        let ActionError::Failed(m) = e else { panic!() };
+        assert!(m.ends_with("é the reason"), "{m}");
+        assert!(m.contains(": … x"), "{m}");
+        assert!(m.len() < MAX_DETAIL + 100, "{}", m.len());
     }
 
     #[tokio::test]

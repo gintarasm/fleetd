@@ -17,6 +17,8 @@ pub struct FakeHost {
     pub execs: Mutex<Vec<ExecRequest>>,
     /// What exec answers (default: exit 0, stdout `out`).
     pub exec_output: Option<ExecOutput>,
+    /// When set, exec fails with it instead.
+    pub exec_error: Option<crate::error::ActionError>,
 }
 
 #[derive(Default)]
@@ -40,6 +42,7 @@ impl FakeHost {
             store: FakeStorage::default(),
             execs: Mutex::new(Vec::new()),
             exec_output: None,
+            exec_error: None,
         }
     }
     pub fn with_agents(mut self, agents: Vec<AgentInfo>) -> Self {
@@ -65,6 +68,9 @@ impl Host for FakeHost {
     fn exec(&self, req: ExecRequest) -> BoxFuture<'_, HostResult<ExecOutput>> {
         self.record(format!("exec {}", req.argv.join(" ")));
         self.execs.lock().unwrap().push(req);
+        if let Some(e) = &self.exec_error {
+            return ready(Err(e.clone()));
+        }
         ready(Ok(self.exec_output.clone().unwrap_or(ExecOutput {
             exit_code: Some(0),
             stdout: b"out".to_vec(),
