@@ -815,7 +815,9 @@ impl Connection {
             },
             Some(request::Kind::ReadFile(r)) => primitives::read_file(r).await,
             Some(request::Kind::ListDir(r)) => primitives::list_dir(r).await,
-            Some(request::Kind::ListActions(_)) => action::list(&self.shared, self.caller),
+            Some(request::Kind::ListActions(_)) => {
+                Box::pin(action::list(&self.node, &self.shared, self.caller)).await
+            }
             Some(request::Kind::RunAction(r)) => {
                 let start = action::Start {
                     node: Arc::clone(&self.node),
@@ -848,27 +850,27 @@ impl Connection {
             // Installed modules (ADR 0182): the user's only; boxed, kept
             // out of every request's future.
             Some(request::Kind::ModuleList(_)) => {
-                Box::pin(module::list(&self.node, &self.shared.state_dir)).await
+                Box::pin(module::list(&self.node, &self.shared)).await
             }
             Some(request::Kind::ModuleAdd(r)) => {
-                Box::pin(module::add(&self.node, &self.shared.state_dir, r)).await
+                Box::pin(module::add(&self.node, &self.shared, r)).await
             }
             Some(request::Kind::ModuleUpdate(r)) => {
-                Box::pin(module::update(&self.node, &self.shared.state_dir, r)).await
+                Box::pin(module::update(&self.node, &self.shared, r)).await
             }
             Some(request::Kind::ModuleRemove(r)) => {
-                Box::pin(module::remove(&self.node, &self.shared.state_dir, r)).await
+                Box::pin(module::remove(&self.node, &self.shared, r)).await
             }
             Some(request::Kind::ModuleEnable(r)) => {
-                let dir = &self.shared.state_dir;
-                Box::pin(module::set_enabled(&self.node, dir, r.name, true)).await
+                let shared = &self.shared;
+                Box::pin(module::set_enabled(&self.node, shared, r.name, true)).await
             }
             Some(request::Kind::ModuleDisable(r)) => {
-                let dir = &self.shared.state_dir;
-                Box::pin(module::set_enabled(&self.node, dir, r.name, false)).await
+                let shared = &self.shared;
+                Box::pin(module::set_enabled(&self.node, shared, r.name, false)).await
             }
             Some(request::Kind::ModuleReload(r)) => {
-                Box::pin(module::reload(&self.node, &self.shared.state_dir, r)).await
+                Box::pin(module::reload(&self.node, &self.shared, r)).await
             }
         };
         self.respond(req.id, kind).await

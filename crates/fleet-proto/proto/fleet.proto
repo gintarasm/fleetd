@@ -1077,6 +1077,6 @@ message ModuleDisable { string name = 1; }
 
 // Checks module `name` (empty: every enabled one) against its hash and
 // manifest again and answers with `InstalledModules` for those checked;
-// `problem` names what is wrong. (Slice 4 makes it also swap the live
-// registry.)
+// `problem` names what is wrong. It also rebuilds the live registry: calls
+// in flight finish on the old one, new calls get the new one.
 message ModuleReload { string name = 1; }
