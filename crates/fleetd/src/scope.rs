@@ -377,6 +377,10 @@ pub(crate) async fn refusal(scope: &Scope, a: u64, kind: &Option<request::Kind>)
         | Kind::ModuleEnable(_)
         | Kind::ModuleDisable(_)
         | Kind::ModuleReload(_) => return Some(forbidden("only the user manages modules")),
+        // Terminal panes are the user's UI (ADR 0187), not agents'.
+        Kind::OpenPane(_) | Kind::PaneInput(_) | Kind::PaneResize(_) | Kind::ClosePane(_) => {
+            return Some(forbidden("only the user opens terminal panes"));
+        }
     };
     for id in targets {
         if !scope.sees(id).await {
@@ -533,6 +537,10 @@ pub(crate) mod tests {
             Kind::ModuleEnable(ModuleEnable::default()),
             Kind::ModuleDisable(ModuleDisable::default()),
             Kind::ModuleReload(ModuleReload::default()),
+            Kind::OpenPane(Default::default()),
+            Kind::PaneInput(Default::default()),
+            Kind::PaneResize(Default::default()),
+            Kind::ClosePane(Default::default()),
         ]
     }
 

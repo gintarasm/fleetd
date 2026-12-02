@@ -29,8 +29,8 @@ use fleet_module::package::{LOCAL_NODE, ManifestModule};
 use fleet_module::projects::Projects;
 use fleet_module::{
     ActionError, BoxFuture, Caller, CancelFlag, DirEntry, DirListing, EntryKind, ExecOutput,
-    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Live, Module, Params,
-    ReadFileRequest, Registry, Storage,
+    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Live, Module, PaneCommand,
+    Params, ReadFileRequest, Registry, Storage,
 };
 use fleet_node::approval as node_approval;
 use fleet_node::lease::now_ms;
@@ -410,7 +410,8 @@ fn restarting() -> ActionError {
     ActionError::failed("fleetd is restarting")
 }
 
-/// Answers `ListActions`: the actions the caller may call.
+/// Answers `ListActions`: the actions the caller may call, and the
+/// terminal-pane actions it may open (the user's only, ADR 0187).
 pub(super) async fn list(
     node: &Arc<Node>,
     shared: &Arc<Shared>,
@@ -420,6 +421,7 @@ pub(super) async fn list(
     match &loaded.registry {
         Ok(r) => response::Kind::ActionList(Box::new(ActionList {
             actions: r.list(to_caller(caller)),
+            panes: r.list_panes(to_caller(caller)),
         })),
         Err(e) => error(format!("modules unavailable: {e}")),
     }
@@ -449,6 +451,39 @@ pub(super) fn start(s: Start, actions: &ConnActions, id: u64, req: RunAction) {
         // A closed connection no longer wants the answer.
         let _ = s.outbox.send(frame).await;
     });
+}
+
+/// What pane action `req` runs (ADR 0187), validated as the caller
+/// through the registry; nothing is started. `Err` is the error's text.
+pub(super) async fn open_pane(
+    s: &Start,
+    actions: &ConnActions,
+    req: RunAction,
+) -> Result<PaneCommand, String> {
+    // This build to the end, as `RunAction`'s.
+    let loaded = Actions::loaded_async(&s.shared, &s.node).await;
+    let registry = loaded
+        .registry
+        .as_ref()
+        .map_err(|e| format!("modules unavailable: {e}"))?;
+    let closed = actions.closed.subscribe();
+    registry
+        .open_pane(req, actions.cancel.clone(), |w| NodeHost {
+            node: Arc::clone(&s.node),
+            shared: Arc::clone(&s.shared),
+            caller: s.caller,
+            owned_prefix: w.owned_prefix.clone(),
+            settings: loaded.settings_of(&w.id),
+            closed,
+            role: None,
+            storage: NodeStorage {
+                node: Arc::clone(&s.node),
+                shared: Arc::clone(&s.shared),
+                module: w.id.clone(),
+            },
+        })
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// A role spawned through a module (a `worktree = true` role, ADR

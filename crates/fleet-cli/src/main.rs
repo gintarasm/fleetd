@@ -9,6 +9,7 @@ mod lease;
 mod mailbox;
 mod module;
 mod node;
+mod pane;
 mod project;
 mod report;
 mod role;
@@ -259,6 +260,9 @@ enum Command {
     Role(role::Args),
     /// Modules: ls, add, update, rm, enable, disable, reload (the user only)
     Module(module::Args),
+    /// Open a module's terminal pane here (Ctrl-\ closes it); with no
+    /// name, list them (the user only)
+    Pane(pane::Args),
     /// Agents in git worktrees: new, ls, diff, archive, prune
     #[command(name = "wt", alias = "worktree")]
     Wt(wt::Args),
@@ -647,6 +651,7 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Action(args) => return action::run(&mut client, args),
         Command::Role(args) => return role::run(&mut client, args),
         Command::Module(args) => return module::run(&mut client, args),
+        Command::Pane(args) => return pane::run(client, args),
         Command::Wt(args) => return wt::run(&mut client, args),
         Command::Answer(args) => return answer::run(&mut client, &args),
         Command::Pending(args) => return approval::list(&mut client, &args),

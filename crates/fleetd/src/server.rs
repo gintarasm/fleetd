@@ -52,6 +52,7 @@ use crate::wait;
 pub(crate) mod action;
 pub(crate) mod lease;
 mod module;
+pub(crate) mod pane;
 pub(crate) mod role;
 mod stamp;
 
@@ -430,6 +431,7 @@ async fn connection(
         role_expected: HashMap::new(),
         spawned_tx,
         actions: action::ConnActions::new(),
+        panes: pane::ConnPanes::default(),
     };
     // Boxed: kept out of every connection's future.
     Box::pin(conn.scope.warm()).await;
@@ -579,6 +581,8 @@ struct Connection {
     spawned_tx: mpsc::UnboundedSender<(u64, Box<AgentInfo>)>,
     /// Running `RunAction`s' limit; cancels them when dropped (ADR 0092).
     actions: action::ConnActions,
+    /// Its terminal panes (ADR 0187), killed when it closes.
+    panes: pane::ConnPanes,
 }
 
 impl Drop for Connection {
@@ -679,6 +683,12 @@ impl Connection {
             }
             Some(request::Kind::Input(_)) if self.shared.stopped.load(Ordering::SeqCst) => Err(()),
             Some(request::Kind::Input(_)) => Ok(None),
+            // As input: never in flight, so never holding off a restart
+            // (ADR 0187); it only queues.
+            Some(request::Kind::PaneInput(_)) if self.shared.stopped.load(Ordering::SeqCst) => {
+                Err(())
+            }
+            Some(request::Kind::PaneInput(_)) => Ok(None),
             // A long poll: not in flight, so it never holds off a restart
             // (which ends the connection, and the wait with it).
             Some(request::Kind::Wait(_)) if self.shared.stopped.load(Ordering::SeqCst) => Err(()),
@@ -745,6 +755,14 @@ impl Connection {
                 })
                 .await)
             }
+            // Module terminal panes (ADR 0187). Boxed: kept out of every
+            // request's future.
+            Some(request::Kind::OpenPane(open)) => {
+                return Box::pin(self.open_pane(req.id, *open)).await;
+            }
+            Some(request::Kind::PaneInput(input)) => self.pane_input(input),
+            Some(request::Kind::PaneResize(r)) => self.pane_resize(r),
+            Some(request::Kind::ClosePane(c)) => self.close_pane(c),
             Some(request::Kind::Resize(r)) => {
                 let conn = self.id;
                 ack(blocking(&self.node, move |n| {
@@ -2077,6 +2095,7 @@ mod tests {
             role_expected: HashMap::new(),
             spawned_tx: mpsc::unbounded_channel().0,
             actions: action::ConnActions::new(),
+            panes: pane::ConnPanes::default(),
         };
         (server, conn, rx)
     }
