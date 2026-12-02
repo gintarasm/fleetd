@@ -23,10 +23,6 @@ use super::{Code, Package};
 /// packages, one folder per module named after it.
 pub const MODULES_DIR: &str = "modules";
 
-/// The built-in modules' names (ADR 0180 §6): no package may take one,
-/// since its actions and storage would mix with theirs.
-pub const BUILT_IN: &[&str] = &[crate::git_worktree::ID, crate::projects::ID];
-
 /// `<state_dir>/modules`: the only place packages are loaded from.
 pub fn modules_dir(state_dir: &Path) -> PathBuf {
     state_dir.join(MODULES_DIR)
@@ -269,7 +265,9 @@ pub fn stage(source: &Source, modules_dir: &Path, nodes: &[&str]) -> Result<Stag
     }
     staged.hash = hash_dir(&staged.dir)?;
     staged.package = super::load(&staged.dir, nodes)?;
-    if BUILT_IN.contains(&staged.package.name.as_str()) {
+    // No package may take a built-in's name (ADR 0180 §6): its actions and
+    // storage would mix with theirs.
+    if crate::builtin::package(&staged.package.name).is_some() {
         return Err(format!(
             "{:?} is a built-in module's name; a package may not use it",
             staged.package.name

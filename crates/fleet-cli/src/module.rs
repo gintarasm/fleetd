@@ -26,7 +26,8 @@ pub struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// List the installed modules, and whether each can be loaded
+    /// List the modules (the built-ins, then the installed ones), and
+    /// whether each can be loaded
     #[command(alias = "list")]
     Ls {
         /// Print JSON
@@ -361,6 +362,7 @@ fn list_json(l: &[InstalledModule]) -> Value {
                     "problem": m.problem,
                     "installed_unix_ms": m.installed_unix_ms,
                     "updated_unix_ms": m.updated_unix_ms,
+                    "builtin": m.builtin,
                 })
             })
             .collect(),
@@ -399,6 +401,25 @@ mod tests {
              module k8s: its files changed\\u{1b}[2J\n"
         );
         assert_eq!(render_list(&[]), "no modules installed\n");
+    }
+
+    #[test]
+    fn a_built_in_is_listed_as_built_in() {
+        let builtin = InstalledModule {
+            name: "projects".into(),
+            version: "0.1.0".into(),
+            source: "built-in".into(),
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            render_list(std::slice::from_ref(&builtin)),
+            "NAME      VERSION  STATE    SOURCE\n\
+             projects  0.1.0    enabled  built-in\n"
+        );
+        assert_eq!(list_json(&[builtin])[0]["builtin"], true);
+        assert_eq!(list_json(&[module("k8s")])[0]["builtin"], false);
     }
 
     #[test]

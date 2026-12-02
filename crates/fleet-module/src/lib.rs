@@ -10,6 +10,7 @@
 //! its [`Manifest`]'s capabilities ([`checked`]), and every call's params
 //! against the action's schema and the caller's scope ([`params`]).
 
+pub mod builtin;
 pub mod checked;
 pub mod error;
 #[cfg(test)]
