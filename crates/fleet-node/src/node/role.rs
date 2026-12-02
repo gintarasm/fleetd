@@ -129,6 +129,7 @@ impl Node {
         pending.labels.insert(ROLE_LABEL.into(), stamp.role.clone());
         pending.role = stamp.role.clone();
         pending.model = stamp.snapshot.model.clone();
+        pending.ends_on_done = roles::ends_on_done(&stamp.snapshot);
         Ok(pending)
     }
 

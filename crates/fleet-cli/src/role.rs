@@ -393,6 +393,9 @@ fn render_detail(d: &RoleDetail) -> String {
     field("env:", &pairs(&s.env));
     field("spawnable by:", &s.spawnable_by.join(", "));
     field("manages:", manages_name(s.manages));
+    if s.ends_on_done {
+        field("ends on done:", ENDS_ON_DONE);
+    }
     if s.has_instructions {
         let from = if s.instructions_file.is_empty() {
             "inline".to_owned()
@@ -407,6 +410,9 @@ fn render_detail(d: &RoleDetail) -> String {
     }
     out
 }
+
+/// What `ends on done:` says (ADR 0175).
+const ENDS_ON_DONE: &str = "yes (stopped once it reports done or error)";
 
 /// `fleet role show --agent`: what the agent was spawned with.
 fn render_snapshot(d: &RoleDetail) -> String {
@@ -435,6 +441,9 @@ fn render_snapshot(d: &RoleDetail) -> String {
     field("cwd:", &snap.explicit_cwd);
     field("spawnable by:", &spec.spawnable_by.join(", "));
     field("manages:", manages_name(spec.manages));
+    if spec.ends_on_done {
+        field("ends on done:", ENDS_ON_DONE);
+    }
     field("spawned:", &spawned_at(snap.spawned_unix_ms));
     field(
         "changed:",
@@ -534,6 +543,7 @@ fn spec_json(s: &RoleSpec) -> Value {
         "spawnable_by": s.spawnable_by,
         "manages": manages_name(s.manages),
         "models": s.models,
+        "ends_on_done": s.ends_on_done,
     })
 }
 
@@ -664,6 +674,41 @@ mod tests {
              manages:      descendants\n\
              instructions (coder.md):\n\
              Fix {issue}.\n"
+        );
+    }
+
+    #[test]
+    fn the_detail_and_snapshot_show_ends_on_done() {
+        let mut r = info("watcher", RoleSource::RoleUser);
+        let d = RoleDetail {
+            role: Some(r.clone()),
+            ..Default::default()
+        };
+        assert!(!render_detail(&d).contains("ends on done"));
+        assert_eq!(detail_json(&d)["role"]["spec"]["ends_on_done"], false);
+        r.spec.as_mut().unwrap().ends_on_done = true;
+        let d = RoleDetail {
+            role: Some(r.clone()),
+            ..Default::default()
+        };
+        let want = "manages:      descendants\nends on done: yes (stopped once it reports done or error)\n";
+        assert!(render_detail(&d).contains(want), "{}", render_detail(&d));
+        assert_eq!(detail_json(&d)["role"]["spec"]["ends_on_done"], true);
+        let d = RoleDetail {
+            snapshot: Some(RoleSnapshot {
+                role: Some(r),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            render_snapshot(&d).contains(want),
+            "{}",
+            render_snapshot(&d)
+        );
+        assert_eq!(
+            detail_json(&d)["snapshot"]["role"]["spec"]["ends_on_done"],
+            true
         );
     }
 

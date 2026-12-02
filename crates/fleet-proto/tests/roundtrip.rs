@@ -536,6 +536,7 @@ fn roles_roundtrip_in_their_block() {
         spawnable_by: vec!["user".into(), "overseer".into()],
         manages: RoleManages::Fleet.into(),
         models: vec!["opus".into(), "sonnet".into()],
+        ends_on_done: true,
     };
     let info = RoleInfo {
         spec: Some(spec.clone()),
@@ -627,6 +628,7 @@ fn roles_roundtrip_in_their_block() {
             id: 1,
             role: "coder".into(),
             model: "sonnet".into(),
+            ends_on_done: true,
             ..Default::default()
         }))),
     });

@@ -51,22 +51,30 @@ pub struct WaitSpec {
     pub states: HashSet<WaitState>,
 }
 
-/// Posts an exiting agent's `exit` report and announces it. Runs on the
+/// Posts an exiting agent's `exit` report and announces it. `ended_on`:
+/// fleetd stopped it on that report (ADR 0175). Runs on the
 /// agent's reader thread once its output has ended.
 pub(super) fn report_exit(
     store: &Mutex<Store>,
     notices: &broadcast::Sender<Notice>,
     agent: u64,
     code: i32,
+    ended_on: Option<&str>,
 ) {
-    let posted = lock(store).post_report(agent, |to| NewMessage {
+    let db = lock(store);
+    let body = match ended_on {
+        Some(state) => format!("ended on {state} (stopped by fleetd; exited with code {code})"),
+        None => format!("exited with code {code}"),
+    };
+    let posted = db.post_report(agent, |to| NewMessage {
         recipient: to,
         sender: Some(agent),
         kind: MessageKind::Exit,
-        body: format!("exited with code {code}"),
+        body,
         status: None,
         exit_code: Some(code),
     });
+    drop(db);
     match posted {
         Ok(Some((recipient, _))) => {
             let _ = notices.send(Notice::Message { recipient });

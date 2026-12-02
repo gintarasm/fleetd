@@ -731,6 +731,19 @@ impl Store {
         }
     }
 
+    /// Agent `id`'s last reported state (`fleet_proto::ReportedState`),
+    /// running or not; `None` if it never reported or is unknown.
+    pub fn reported_state(&self, id: u64) -> rusqlite::Result<Option<i32>> {
+        self.conn
+            .query_row(
+                "SELECT reported_state FROM agents WHERE id = ?1",
+                (id as i64,),
+                |r| r.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+    }
+
     /// The exit code of an `exited` agent; `None` if it is unknown or not
     /// exited.
     pub fn exit_code(&self, id: u64) -> rusqlite::Result<Option<i32>> {

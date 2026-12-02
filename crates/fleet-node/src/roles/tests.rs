@@ -410,8 +410,29 @@ fn description_worktree_and_types() {
     );
     assert_eq!(with("description = 3"), "description must be a string");
     assert_eq!(with("worktree = \"yes\""), "worktree must be true or false");
+    assert_eq!(
+        with("ends_on_done = \"yes\""),
+        "ends_on_done must be true or false"
+    );
     assert_eq!(with("cwd = 1"), "cwd must be a string");
     assert_eq!(with("instructions = 1"), "instructions must be a string");
+}
+
+#[test]
+fn ends_on_done_defaults_to_false() {
+    let r = load("r", "program = [\"c\"]\nends_on_done = true\n", false);
+    assert_eq!(r.error, None);
+    assert!(r.spec.ends_on_done);
+    assert!(r.to_proto().spec.unwrap().ends_on_done);
+    // A project role may set it too: stopping itself grants no power.
+    assert!(
+        load("r", "program = [\"c\"]\nends_on_done = true\n", true)
+            .spec
+            .ends_on_done
+    );
+    let r = load("r", "program = [\"c\"]\n", false);
+    assert!(!r.spec.ends_on_done);
+    assert!(!r.to_proto().spec.unwrap().ends_on_done);
 }
 
 #[test]
@@ -1254,6 +1275,7 @@ fn save_writes_a_role_the_loader_reads_back() {
     s.name_pattern = "coder-{issue}".into();
     s.vars = vec!["issue".into()];
     s.spawnable_by = vec!["user".into(), "overseer".into()];
+    s.ends_on_done = true;
     // With models, the program may not name its own.
     s.program = vec!["claude".into(), "--continue".into()];
     s.models = vec!["opus".into(), "sonnet".into()];
@@ -1274,7 +1296,8 @@ fn save_writes_a_role_the_loader_reads_back() {
          env          = { RUST_LOG = \"info\" }\n\
          name         = \"coder-{issue}\"\n\
          vars         = [\"issue\"]\n\
-         spawnable_by = [\"user\", \"overseer\"]\n"
+         spawnable_by = [\"user\", \"overseer\"]\n\
+         ends_on_done = true\n"
     );
     let dirs: [PathBuf; 0] = [];
     let ctx = Context {
@@ -1287,6 +1310,7 @@ fn save_writes_a_role_the_loader_reads_back() {
     assert_eq!(r.instructions.as_deref(), Some("Fix issue {issue}.\n"));
     assert_eq!(r.spec.program, s.program);
     assert_eq!(r.spec.models, s.models);
+    assert!(r.spec.ends_on_done);
     assert_eq!(r.spec.labels.len(), 2);
     assert!(r.spec.worktree);
     // No temp files are left.

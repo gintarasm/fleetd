@@ -94,6 +94,7 @@ fn json_pending(p: &PendingSpawn) -> Value {
         "expires_unix_ms": p.expires_unix_ms,
         "role": p.role,
         "model": p.model,
+        "ends_on_done": p.ends_on_done,
     })
 }
 
@@ -136,7 +137,12 @@ fn table(pending: &[PendingSpawn], names: &HashMap<u64, String>, now_ms: i64) ->
             } else {
                 format!(", model {}", crate::role::cell(&p.model))
             };
-            out.push(format!("    role {}{model}", crate::role::cell(&p.role)));
+            // ADR 0175: it stops once it reports done or error.
+            let ends = if p.ends_on_done { ", ends on done" } else { "" };
+            out.push(format!(
+                "    role {}{model}{ends}",
+                crate::role::cell(&p.role)
+            ));
         }
     }
     out
@@ -177,6 +183,7 @@ mod tests {
             expires_unix_ms: 300_000,
             role: String::new(),
             model: String::new(),
+            ends_on_done: false,
         };
         let names = HashMap::from([(7, "lead".to_owned())]);
         assert_eq!(
@@ -213,7 +220,15 @@ mod tests {
         let v = json_pending(&p);
         assert_eq!(v["role"], "coder");
         assert_eq!(v["model"], "opus");
+        assert_eq!(v["ends_on_done"], false);
+        p.ends_on_done = true;
+        assert_eq!(
+            table(std::slice::from_ref(&p), &names, 0)[2],
+            "    role coder, model opus, ends on done"
+        );
+        assert_eq!(json_pending(&p)["ends_on_done"], true);
         p.model.clear();
+        p.ends_on_done = false;
         assert_eq!(table(&[p], &names, 0)[2], "    role coder");
     }
 

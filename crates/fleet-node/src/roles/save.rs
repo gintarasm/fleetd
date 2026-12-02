@@ -237,6 +237,9 @@ fn role_toml(spec: &RoleSpec, instructions: Option<&str>) -> String {
         Ok(RoleManages::Project) => line("manages", quote("project")),
         _ => {}
     }
+    if spec.ends_on_done {
+        line("ends_on_done", "true".into());
+    }
     out
 }
 

@@ -536,3 +536,87 @@ fn record_repeating_an_id_registers_it_once() {
     new.shutdown();
     assert_eq!(state_of(&new, id).0, AgentState::Exited as i32);
 }
+
+/// ADR 0175: a daemon that stored an `ends_on_done` agent's done report
+/// but was replaced before it sent the stop. The successor stops it once
+/// adopted; an agent without the key, done as well, keeps running.
+#[test]
+fn an_ended_on_done_report_left_unstopped_is_stopped_after_a_handoff() {
+    use fleet_node::roles::{self, Ask, Context, RealFs};
+    use fleet_node::scope::Caller;
+    use fleet_proto::ReportedState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let roles_dir = dir.path().join("roles");
+    std::fs::create_dir_all(&roles_dir).unwrap();
+    let sleep = r#"program = ["/bin/sh", "-c", "exec sleep 600"]"#;
+    std::fs::write(
+        roles_dir.join("watcher.toml"),
+        format!("{sleep}\nends_on_done = true\n"),
+    )
+    .unwrap();
+    std::fs::write(roles_dir.join("plain.toml"), sleep).unwrap();
+    let old = Node::open(dir.path()).unwrap();
+    let spawn = |name: &str| {
+        let ctx = Context {
+            state_dir: dir.path(),
+            lookup_dir: None,
+            program_dirs: &[],
+        };
+        let role = roles::resolve(&RealFs, &ctx, name).unwrap();
+        let ask = Ask {
+            from_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let b = roles::build(&role, &ask, Path::new("/home"), &[], 1).unwrap();
+        let req = SpawnAgent {
+            program: b.program,
+            args: b.args,
+            cwd: b.cwd,
+            labels: b.labels.into_iter().collect::<Labels>(),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        old.spawn_role_by(Caller::User, req, &b.stamp).unwrap().id
+    };
+    let w = spawn("watcher");
+    let p = spawn("plain");
+    // The report is stored, as `Node::report` stores it, but no stop is
+    // sent: the daemon went away in between.
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    for id in [w, p] {
+        store
+            .set_reported(id, ReportedState::ReportedDone as i32, "done")
+            .unwrap();
+    }
+    drop(store);
+    let (new, kept, failed) = hand_over(old, dir.path());
+    assert!(failed.is_empty());
+    assert!(kept.contains(&w) && kept.contains(&p));
+    wait_exited(&new, w);
+    // The exit report is posted just after the exit code shows.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exits: Vec<String> = loop {
+        let exits: Vec<String> = new
+            .inbox(Caller::User, Some(0), 0)
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|m| m.kind() == fleet_proto::MessageKind::Exit)
+            .map(|m| m.body)
+            .collect();
+        if !exits.is_empty() {
+            break exits;
+        }
+        assert!(Instant::now() < deadline, "no exit report");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        exits,
+        ["ended on done (stopped by fleetd; exited with code 1)"]
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(new.exit_code(p), None, "the plain agent was stopped");
+    new.shutdown();
+}

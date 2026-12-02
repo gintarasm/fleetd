@@ -192,3 +192,60 @@ fn report_needs_an_agent_and_shows_in_ls_and_tree() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// ADR 0175 end to end: a helper whose role sets `ends_on_done` messages
+/// its parent (here the user), then reports done with the real CLI and its
+/// own token. fleetd stops it; the message, the report and an exit that
+/// says it ended on done all wait in the parent's mailbox.
+#[test]
+fn ends_on_done_stops_the_helper_and_the_parent_keeps_its_result() {
+    let d = Daemon::start("");
+    let script = d.script(
+        "helper.sh",
+        "$F message parent 'verdict: approve'\n$F report done 'PR #9 merged'\nexec sleep 600",
+    );
+    std::fs::create_dir_all(d.path("roles")).unwrap();
+    std::fs::write(
+        d.path("roles/helper.toml"),
+        format!("program = [\"/bin/sh\", {script:?}]\nends_on_done = true\n"),
+    )
+    .unwrap();
+    let id = d.ok(&["spawn", "--role", "helper"]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let json: serde_json::Value = serde_json::from_str(&d.ok(&["ls", "--json"])).unwrap();
+        let a = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"].as_u64() == id.parse().ok())
+            .cloned()
+            .expect("listed");
+        if a["state"] == "exited" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not stopped: {a}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The exit report is posted just after the exit shows in `fleet ls`.
+    let mut got: Vec<(String, String)> = Vec::new();
+    while !got.iter().any(|(kind, _)| kind == "exit") {
+        assert!(Instant::now() < deadline, "no exit report: {got:?}");
+        let inbox: serde_json::Value = serde_json::from_str(&d.ok(&["inbox", "--json"])).unwrap();
+        got.extend(inbox.as_array().unwrap().iter().map(|m| {
+            (
+                m["kind"].as_str().unwrap().to_owned(),
+                m["body"].as_str().unwrap().to_owned(),
+            )
+        }));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(got[0], ("message".into(), "verdict: approve".into()));
+    assert_eq!(got[1], ("status".into(), "PR #9 merged".into()));
+    assert_eq!(got[2].0, "exit");
+    assert_eq!(
+        got[2].1, "ended on done (stopped by fleetd; exited with code 1)",
+        "{got:?}"
+    );
+}

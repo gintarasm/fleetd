@@ -1698,8 +1698,10 @@ impl OutputSink for NodeSink {
         if let Err(e) = lock(&self.store).set_exited(self.id, code) {
             warn!(agent = self.id, error = %e, "recording the exit failed");
         }
-        // The parent's report (ADR 0076), after the exit is recorded.
-        mailbox::report_exit(&self.store, &self.notices, self.id, code);
+        // The parent's report (ADR 0076), after the exit is recorded; it
+        // says when fleetd stopped the agent on its report (ADR 0175).
+        let ended_on = lock(&self.agents).stopped_on.remove(&self.id);
+        mailbox::report_exit(&self.store, &self.notices, self.id, code, ended_on);
         // No activity for the agent after its exit: pending events are
         // dropped before its stream ends, and none are published after.
         let activity = &self.activity;
@@ -1856,6 +1858,13 @@ struct Agents {
     /// Agents being restarted ([`Node::restart`]): neither restarted again
     /// nor forgotten meanwhile.
     restarting: HashSet<u64>,
+    /// ADR 0175: agents that reported done or error (the value) under
+    /// `ends_on_done` before they were registered live; stopped when they
+    /// are.
+    end_when_live: HashMap<u64, &'static str>,
+    /// ADR 0175: agents fleetd sent the stop to on such a report, so their
+    /// exit report says they ended on it.
+    stopped_on: HashMap<u64, &'static str>,
 }
 
 /// Removes an agent from [`Agents::restarting`] when the restart ends.
@@ -1883,6 +1892,9 @@ impl Agents {
         exit_code: i32,
     ) -> Option<u64> {
         let (snapshot, (cols, rows)) = live.pipeline.snapshot_sized();
+        // A repeated report may have marked it again after its exit report
+        // took the mark (ADR 0175).
+        self.stopped_on.remove(&id);
         let evicted = if self.exited.len() >= RETAINED_EXITED {
             self.exited.pop_front().map(|a| a.id)
         } else {
@@ -1907,14 +1919,20 @@ impl Agents {
 
     /// Lists an agent the host now runs as live, or retires it if it has
     /// already exited (its sink found it unregistered). Returns the agent
-    /// evicted from retention, whose history the caller deletes.
+    /// evicted from retention, whose history the caller deletes, and
+    /// whether the caller must stop the agent now: it reported done or
+    /// error under `ends_on_done` before it was live (ADR 0175).
     #[must_use]
-    fn register(&mut self, host: &dyn AgentHost, id: u64, live: LiveAgent) -> Option<u64> {
+    fn register(&mut self, host: &dyn AgentHost, id: u64, live: LiveAgent) -> (Option<u64>, bool) {
+        let ending = self.end_when_live.remove(&id);
         match live.pipeline.exit_code() {
-            Some(code) => self.retire(host, id, &live, code),
+            Some(code) => (self.retire(host, id, &live, code), false),
             None => {
                 self.live.insert(id, live);
-                None
+                if let Some(state) = ending {
+                    self.stopped_on.insert(id, state);
+                }
+                (None, ending.is_some())
             }
         }
     }
@@ -2276,7 +2294,80 @@ impl Node {
         if let Some(status) = crate::mailbox::Status::of_reported(state) {
             self.status_changed(id, status, message, false)?;
         }
+        // ADR 0175: a role with `ends_on_done` stops its agent on done or
+        // error, once the report is stored and the parent's message posted.
+        // The stop never fails the report: it is stored already.
+        self.end_on_report(id, state as i32);
         Ok(())
+    }
+
+    /// `"done"` or `"error"` when agent `id`'s report of `state` (a
+    /// `ReportedState`) ends it (ADR 0175): its role snapshot sets
+    /// `ends_on_done`. A snapshot that cannot be read ends nothing.
+    fn ends_on(&self, id: u64, state: i32) -> Option<&'static str> {
+        let name = if state == ReportedState::ReportedDone as i32 {
+            "done"
+        } else if state == ReportedState::ReportedError as i32 {
+            "error"
+        } else {
+            return None;
+        };
+        match self.role_snapshot(id) {
+            Ok(s) => s
+                .is_some_and(|s| crate::roles::ends_on_done(&s))
+                .then_some(name),
+            Err(e) => {
+                warn!(agent = id, error = %e, "cannot read the role snapshot to end the agent");
+                None
+            }
+        }
+    }
+
+    /// Stops agent `id` if its report of `state` ends it (ADR 0175): now
+    /// when it is live, else as soon as it is registered. Errors are
+    /// logged, never returned.
+    fn end_on_report(&self, id: u64, state: i32) {
+        let Some(name) = self.ends_on(id, state) else {
+            return;
+        };
+        let mut agents = lock(&self.agents);
+        if agents.live.contains_key(&id) {
+            // A second done or error after the first stop keeps its mark.
+            let first = agents.stopped_on.insert(id, name).is_none();
+            drop(agents);
+            self.stop_on_report(id, first);
+        } else if agents.exited(id).is_none() {
+            // Not registered yet: `register` stops it.
+            agents.end_when_live.insert(id, name);
+        }
+    }
+
+    /// Sends agent `id` the stop of a report that ends it (ADR 0175), as
+    /// [`Node::kill`] does; logs a failure. `first`: this stop set the
+    /// agent's mark, so a failure takes it back (a failed repeat, as when
+    /// the first stop's exit is already under way, leaves it).
+    fn stop_on_report(&self, id: u64, first: bool) {
+        info!(agent = id, "ending the agent on its report (ends_on_done)");
+        if let Err(e) = self.kill(id) {
+            if first {
+                lock(&self.agents).stopped_on.remove(&id);
+            }
+            warn!(agent = id, error = %e, "cannot stop the agent on its report");
+        }
+    }
+
+    /// After a handoff (ADR 0175): stops the adopted agents among `ids`
+    /// whose stored report is done or error under `ends_on_done`, in case
+    /// the previous daemon stored the report but stopped before the stop.
+    fn end_reported(&self, ids: &[u64]) {
+        for &id in ids {
+            let state = lock(&self.store).reported_state(id);
+            match state {
+                Ok(Some(state)) => self.end_on_report(id, state),
+                Ok(None) => {}
+                Err(e) => warn!(agent = id, error = %e, "cannot read the agent's report"),
+            }
+        }
     }
 
     /// The user's answer to agent `agent`'s open question (ADR 0078): an
@@ -2940,6 +3031,10 @@ impl Node {
             }
             agents.register(&*self.host, id, live)
         };
+        let (evicted, stop) = evicted;
+        if stop {
+            self.stop_on_report(id, true);
+        }
         self.sweeper.kick();
         let mut histories = lock(&self.histories);
         histories.spawning.remove(&id);
@@ -3641,6 +3736,7 @@ impl Node {
             failed = failed.len(),
             "opened from a handoff"
         );
+        node.end_reported(&kept);
         Ok((node, kept, failed))
     }
 
@@ -3669,7 +3765,11 @@ impl Node {
             rows,
         };
         let host_id = self.host.adopt(spec, Box::new(self.sink(id, &pipeline)))?;
-        let evicted = lock(&self.agents).register(&*self.host, id, LiveAgent { host_id, pipeline });
+        let (evicted, stop) =
+            lock(&self.agents).register(&*self.host, id, LiveAgent { host_id, pipeline });
+        if stop {
+            self.stop_on_report(id, true);
+        }
         self.sweeper.kick();
         if let Some(evicted) = evicted {
             lock(&self.histories).delete(evicted, "beyond retention");
