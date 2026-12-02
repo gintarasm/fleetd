@@ -140,6 +140,20 @@ pub fn arrange(
     chosen: &HashMap<u64, bool>,
     statuses: &HashMap<u64, AgentStatus>,
 ) -> (Vec<AgentRow>, Vec<RowLayout>) {
+    arrange_except(rows, &HashSet::new(), matched, filtering, chosen, statuses)
+}
+
+/// [`arrange`] leaving out the rows in `except` (finished agents folded
+/// into the Finished list, ADR 0193) without copying the rest. A left-out
+/// row's live descendants never exist (it folds only with all of them).
+pub fn arrange_except(
+    rows: &[AgentRow],
+    except: &HashSet<u64>,
+    matched: &dyn Fn(&AgentRow) -> bool,
+    filtering: bool,
+    chosen: &HashMap<u64, bool>,
+    statuses: &HashMap<u64, AgentStatus>,
+) -> (Vec<AgentRow>, Vec<RowLayout>) {
     let mut by_id: Vec<&AgentRow> = rows.iter().collect();
     by_id.sort_by_key(|r| r.info.id);
     let tree = Tree::of(by_id.iter().map(|r| &r.info));
@@ -156,7 +170,7 @@ pub fn arrange(
             keep.extend(tree.ancestors(h));
         }
     } else {
-        keep.extend(row_of.keys());
+        keep.extend(row_of.keys().filter(|id| !except.contains(id)));
     }
     let mut out = (Vec::new(), Vec::new());
     // One scratch stack for every walk below a folded parent.

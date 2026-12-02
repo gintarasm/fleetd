@@ -180,3 +180,79 @@ fn the_graph_counts_finished_children_on_their_parent(cx: &mut TestAppContext) {
     assert!(drawn(&mut s, "graph-card-4"));
     assert!(!drawn(&mut s, "graph-card-2"));
 }
+
+fn in_dir(mut r: AgentRow, cwd: &str) -> AgentRow {
+    r.info.cwd = cwd.into();
+    r
+}
+
+fn groups_drawn(s: &mut Setup<'_>) -> Vec<String> {
+    s.cx.run_until_parked();
+    s.ws.read_with(s.cx, |w, _| {
+        w.drawn_sidebar.iter().map(|(t, _)| t.clone()).collect()
+    })
+}
+
+#[gpui::test]
+fn a_worktree_childs_finish_is_listed_under_its_supervisors_group(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(
+        &mut s,
+        &fake,
+        vec![
+            row(1, "/w", 1),
+            // A task in its own worktree (another sidebar group), done.
+            finished(
+                in_dir(child(2, 1), "/wt/a"),
+                "PR: https://github.com/o/r/pull/2",
+            ),
+            // A done task whose helper still runs in another group: it stays.
+            finished(child(5, 1), ""),
+            in_dir(child(6, 5), "/wt/b"),
+        ],
+    );
+    assert_eq!(tabs_drawn(&mut s), [1, 5, 6]);
+    assert_eq!(groups_drawn(&mut s), ["/w", "/wt/b"], "/wt/a folded away");
+    click(&mut s, "finished-/w");
+    assert!(drawn(&mut s, "finished-owner-1"));
+    assert!(drawn(&mut s, "finished-2-link"));
+}
+
+#[gpui::test]
+fn arrows_from_a_folded_agent_step_from_under_its_owner(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(
+        &mut s,
+        &fake,
+        vec![row(1, "/w", 3), child(2, 1), child(3, 1), row(9, "/w", 1)],
+    );
+    // The focused pane shows 2, which then finishes and folds.
+    s.ws.update_in(s.cx, |w, window, cx| w.bench_open(2, &[], window, cx));
+    agents(
+        &mut s,
+        &fake,
+        vec![
+            row(1, "/w", 3),
+            finished(child(2, 1), ""),
+            child(3, 1),
+            row(9, "/w", 1),
+        ],
+    );
+    assert_eq!(tabs_drawn(&mut s), [1, 3, 9]);
+    // The list gets the keyboard (a click on its empty part).
+    let tabs = s.cx.debug_bounds("sidebar").expect("sidebar drawn");
+    let at = point(tabs.left() + gpui::px(20.), tabs.bottom() - gpui::px(10.));
+    s.cx.simulate_click(at, Modifiers::none());
+    s.cx.simulate_keystrokes("down");
+    s.cx.run_until_parked();
+    let anchor = s.ws.read_with(s.cx, |w, _| w.row_selection().anchor());
+    assert_eq!(
+        anchor,
+        Some(3),
+        "from 2's place under 1, not the list's top"
+    );
+}

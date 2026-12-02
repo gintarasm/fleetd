@@ -189,16 +189,22 @@ impl GraphView {
         // A project's view shows its trees only (projects spec §4).
         let mut rows = app.shown_agents().to_vec();
         // Finished agents fold away here as in the sidebar (ADR 0193):
-        // their parent's card counts them.
+        // their parent's card counts them. A typed filter shows them all,
+        // as the sidebar's does.
+        let query = self.filter.read(cx).text().to_owned();
         let finishing = app.finishing(0);
-        let gone = crate::core::finished::folded(
-            &rows,
-            &|id| finishing.dismissed.contains(&id),
-            finishing.prefs,
-        );
-        self.finished = crate::core::graph::finished_children(&rows, &gone);
-        if !gone.is_empty() {
-            rows.retain(|r| !gone.contains(&r.info.id));
+        let folds = if query.trim().is_empty() {
+            crate::core::finished::Folds::of(
+                finishing.all,
+                &|id| finishing.dismissed.contains(&id),
+                finishing.prefs,
+            )
+        } else {
+            crate::core::finished::Folds::with(&[], Default::default())
+        };
+        self.finished = folds.finished_children(super::workspace::now_ms());
+        if !folds.gone.is_empty() {
+            rows.retain(|r| !folds.gone.contains(&r.info.id));
         }
         let local = *app.target() == Target::Local;
         let home = app.home.clone();
@@ -222,7 +228,6 @@ impl GraphView {
             };
             projects.insert(r.info.id, title);
         }
-        let query = self.filter.read(cx).text().to_owned();
         let shown = filter_shown(
             &forest,
             &rows,

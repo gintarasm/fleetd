@@ -9,11 +9,11 @@ use fleet_client::names::{NAME_LABEL, name_of};
 use fleet_proto::{AgentInfo, AgentState};
 use serde::{Deserialize, Serialize};
 
-use super::finished::{FinishedList, FinishedPrefs, finished_list, folded};
+use super::finished::{FinishedList, FinishedPrefs, Folds};
 use super::git;
 
 use super::session::AgentRow;
-use super::sidebar_tree::{RowLayout, arrange};
+use super::sidebar_tree::{RowLayout, arrange_except};
 use super::status::AgentStatus;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -253,6 +253,8 @@ pub struct Finishing<'a> {
     /// The groups whose Finished list is open, by title.
     pub open: &'a BTreeSet<String>,
     pub now_ms: i64,
+    /// Every agent shown (all groups): folds and owners span groups.
+    pub all: &'a [AgentRow],
 }
 
 impl Finishing<'_> {
@@ -268,6 +270,7 @@ impl Finishing<'_> {
             dismissed: &NONE_IDS,
             open: &NONE_TITLES,
             now_ms: 0,
+            all: &[],
         }
     }
 }
@@ -314,45 +317,80 @@ pub fn narrow_groups(
     disclosure: &HashMap<u64, bool>,
     finishing: Finishing<'_>,
 ) -> Vec<SidebarGroup> {
+    // What folds is decided over every agent shown, and a top entry goes
+    // to its owner's group (ADR 0193), so a worktree child's finish is
+    // listed under its supervisor's group.
+    let folds = if filter.is_active() {
+        Folds::with(&[], Default::default())
+    } else {
+        Folds::of(
+            finishing.all,
+            &|id| finishing.dismissed.contains(&id),
+            finishing.prefs,
+        )
+    };
+    let group_of: HashMap<u64, usize> = if folds.gone.is_empty() {
+        HashMap::new()
+    } else {
+        groups
+            .iter()
+            .enumerate()
+            .flat_map(|(i, g)| g.agents.iter().map(move |r| (r.info.id, i)))
+            .collect()
+    };
+    let home_of = |top: u64| {
+        folds
+            .owner(top)
+            .and_then(|o| group_of.get(&o))
+            .or_else(|| group_of.get(&top))
+            .copied()
+    };
     groups
         .into_iter()
-        .filter_map(|g| {
+        .enumerate()
+        .filter_map(|(i, g)| {
             let passes = |r: &AgentRow| {
                 filter.status.matches(r, statuses.get(&r.info.id).copied())
                     && query_matches(&filter.query, r, &name(r), home)
             };
             let count = g.agents.iter().filter(|r| passes(r)).count();
             let is_collapsed = collapsed.contains(&g.title) && !filter.has_query();
-            let gone = if filter.is_active() || is_collapsed {
-                Default::default()
-            } else {
-                folded(
-                    &g.agents,
-                    &|id| finishing.dismissed.contains(&id),
-                    finishing.prefs,
-                )
-            };
-            let (agents, layout) = if gone.is_empty() {
-                arrange(&g.agents, &passes, filter.is_active(), disclosure, statuses)
-            } else {
-                let live: Vec<AgentRow> = g
-                    .agents
-                    .iter()
-                    .filter(|r| !gone.contains(&r.info.id))
-                    .cloned()
-                    .collect();
-                arrange(&live, &passes, false, disclosure, statuses)
-            };
+            let (agents, layout) = arrange_except(
+                &g.agents,
+                &folds.gone,
+                &passes,
+                filter.is_active(),
+                disclosure,
+                statuses,
+            );
             if agents.is_empty() && filter.is_active() {
                 return None;
             }
-            let finished = finished_list(&g.agents, &gone, finishing.now_ms, disclosure);
+            let open = finishing.open.contains(&g.title);
+            let finished = if is_collapsed {
+                FinishedList::default()
+            } else {
+                folds.list(
+                    &|top| home_of(top) == Some(i),
+                    finishing.now_ms,
+                    disclosure,
+                    open,
+                )
+            };
+            // Everything folded away to other groups' lists: nothing left.
+            if agents.is_empty()
+                && finished.count == 0
+                && !g.agents.is_empty()
+                && g.agents.iter().all(|r| folds.gone.contains(&r.info.id))
+            {
+                return None;
+            }
             Some(SidebarGroup {
                 count,
                 agents: if is_collapsed { Vec::new() } else { agents },
                 layout: if is_collapsed { Vec::new() } else { layout },
                 collapsed: is_collapsed,
-                finished_open: finishing.open.contains(&g.title),
+                finished_open: open,
                 finished,
                 title: g.title,
             })

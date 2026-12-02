@@ -35,6 +35,7 @@ impl AppState {
                 .get(&key)
                 .unwrap_or(&NONE_TITLES),
             now_ms,
+            all: self.shown_agents(),
         }
     }
 

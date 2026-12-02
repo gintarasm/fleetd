@@ -267,10 +267,14 @@ impl Workspace {
         let from = self.row_selection.anchor().or(current);
         // From a row in a collapsed group: step from the group's place.
         let mut steps = order.clone();
-        if let Some(from) = from.filter(|f| !order.contains(f))
-            && let Some((_, above)) = self.folded_group_of(from, &groups, cx)
-        {
-            steps.insert(above, from);
+        if let Some(from) = from.filter(|f| !order.contains(f)) {
+            if let Some((_, above)) = self.folded_group_of(from, &groups, cx) {
+                steps.insert(above, from);
+            } else if let Some(at) = self.drawn_ancestor(from, &order, cx) {
+                // A finished agent folded into the list (ADR 0193): step
+                // from just under the agent that spawned it.
+                steps.insert(at + 1, from);
+            }
         }
         let Some(next) = next_row(&steps, from, delta).filter(|n| order.contains(n)) else {
             return;
@@ -281,6 +285,27 @@ impl Workspace {
             self.row_selection.move_to(next);
         }
         self.show_cursor(cx);
+    }
+
+    /// Where in `order` (the rows drawn) the nearest drawn ancestor of
+    /// `agent` is.
+    fn drawn_ancestor(&self, agent: u64, order: &[u64], cx: &App) -> Option<usize> {
+        let agents = &self.app.read(cx).agents;
+        let parent = |id: u64| {
+            agents
+                .iter()
+                .find(|r| r.info.id == id)
+                .and_then(|r| fleet_client::tree::parent_of(&r.info))
+        };
+        let mut at = agent;
+        // Bounded: a parent loop cannot hold the walk.
+        for _ in 0..agents.len() {
+            at = parent(at)?;
+            if let Some(i) = order.iter().position(|&id| id == at) {
+                return Some(i);
+            }
+        }
+        None
     }
 
     /// ← or → on the anchor row: its children, its parent or its group.

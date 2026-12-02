@@ -213,21 +213,6 @@ pub fn card_content(
     }
 }
 
-/// How many of each agent's children (in `rows`) are in `folded`: the
-/// count its card shows in their place (ADR 0193).
-pub fn finished_children(
-    rows: &[AgentRow],
-    folded: &HashSet<u64>,
-) -> std::collections::HashMap<u64, usize> {
-    let mut out = std::collections::HashMap::new();
-    for r in rows.iter().filter(|r| folded.contains(&r.info.id)) {
-        if let Some(p) = parent_of(&r.info).filter(|p| !folded.contains(p)) {
-            *out.entry(p).or_insert(0) += 1;
-        }
-    }
-    out
-}
-
 /// The pane already showing `agent`, as `(tab, pane)`: the shown tab's
 /// focused pane first, then the shown tab's others, then other tabs'.
 /// ⏎ in the graph focuses it instead of replacing what a pane shows.

@@ -91,29 +91,159 @@ pub fn badged(finish: Finish, dismissed: bool, prefs: FinishedPrefs) -> bool {
     finish != Finish::Clean && prefs.keep_failed && !dismissed
 }
 
-/// The agents of `rows` (one group) that fold out of the tree: ended,
-/// not [`badged`], with no running agent and no badged one below them (a
-/// parent stays while its subtree has something to show).
+/// What folds out of the tree, over every agent shown (not one sidebar
+/// group: a worktree child sits in another group than its supervisor),
+/// with the tree and rows the Finished lists are built from.
+pub struct Folds<'a> {
+    tree: Tree,
+    rows: HashMap<u64, &'a AgentRow>,
+    /// The folded agents: ended, not [`badged`], with no running agent
+    /// and no badged one below them (a parent stays while its subtree has
+    /// something to show).
+    pub gone: HashSet<u64>,
+}
+
+impl<'a> Folds<'a> {
+    /// Folds over `rows`; nothing folds when `prefs.fold` is off.
+    pub fn of(
+        rows: &'a [AgentRow],
+        dismissed: &dyn Fn(u64) -> bool,
+        prefs: FinishedPrefs,
+    ) -> Folds<'a> {
+        if !prefs.fold || !rows.iter().any(ended) {
+            return Folds::with(rows, HashSet::new());
+        }
+        let mut folds = Folds::with(rows, HashSet::new());
+        let quiet = |id: u64| {
+            folds
+                .rows
+                .get(&id)
+                .and_then(|r| finish_of(r))
+                .is_some_and(|f| !badged(f, dismissed(id), prefs))
+        };
+        // Pre-order, then children before parents: one pass, no walk
+        // per row.
+        let mut order: Vec<u64> = Vec::with_capacity(rows.len());
+        let mut stack: Vec<u64> = folds.tree.roots().iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            order.push(id);
+            stack.extend(folds.tree.children(id).iter().rev());
+        }
+        let mut gone = HashSet::new();
+        for &id in order.iter().rev() {
+            if quiet(id) && folds.tree.children(id).iter().all(|k| gone.contains(k)) {
+                gone.insert(id);
+            }
+        }
+        folds.gone = gone;
+        folds
+    }
+
+    /// `gone` over `rows`, as given.
+    pub fn with(rows: &'a [AgentRow], gone: HashSet<u64>) -> Folds<'a> {
+        let mut by_id: Vec<&AgentRow> = rows.iter().collect();
+        by_id.sort_by_key(|r| r.info.id);
+        Folds {
+            tree: Tree::of(by_id.iter().map(|r| &r.info)),
+            rows: rows.iter().map(|r| (r.info.id, r)).collect(),
+            gone,
+        }
+    }
+
+    /// A top entry's owner: the live agent that spawned it, if listed.
+    pub fn owner(&self, top: u64) -> Option<u64> {
+        self.tree.parent(top)
+    }
+
+    /// The top entries (folded agents whose parent is not folded), kept
+    /// by retention: ended within [`KEEP_MS`] of `now_ms`, the newest
+    /// [`KEEP_ENTRIES`] of those `here` accepts, newest first.
+    fn tops(&self, here: &dyn Fn(u64) -> bool, now_ms: i64) -> Vec<&'a AgentRow> {
+        let mut tops: Vec<&AgentRow> = self
+            .gone
+            .iter()
+            .filter(|id| {
+                self.tree
+                    .parent(**id)
+                    .is_none_or(|p| !self.gone.contains(&p))
+            })
+            .filter(|id| here(**id))
+            .filter_map(|id| self.rows.get(id).copied())
+            .filter(|r| now_ms - ended_at(r) <= KEEP_MS)
+            .collect();
+        tops.sort_by_key(|r| (std::cmp::Reverse(ended_at(r)), std::cmp::Reverse(r.info.id)));
+        tops.truncate(KEEP_ENTRIES);
+        tops
+    }
+
+    /// The Finished list of the tops `here` accepts (a sidebar group's:
+    /// those whose owner is in it, or that have none and are in it). Each
+    /// top's folded descendants come under it, folded unless `chosen`
+    /// opened it (the tree's choices, ADR 0192). Without `entries` (the
+    /// list is closed) only the count is made: nothing is cloned.
+    pub fn list(
+        &self,
+        here: &dyn Fn(u64) -> bool,
+        now_ms: i64,
+        chosen: &HashMap<u64, bool>,
+        entries: bool,
+    ) -> FinishedList {
+        let mut list = FinishedList::default();
+        if self.gone.is_empty() {
+            return list;
+        }
+        for top in self.tops(here, now_ms) {
+            let below = self.tree.descendants(top.info.id).len();
+            list.count += 1 + below;
+            if !entries {
+                continue;
+            }
+            let owner = self.owner(top.info.id);
+            let mut out = Vec::new();
+            let mut stack = vec![(top.info.id, 0usize)];
+            while let Some((id, depth)) = stack.pop() {
+                let kids = self.tree.children(id);
+                let open = chosen.get(&id).copied().unwrap_or(false);
+                let row = self.rows[&id];
+                out.push(FinishedEntry {
+                    row: row.clone(),
+                    finish: finish_of(row).unwrap_or(Finish::Clean),
+                    depth,
+                    children: kids.len(),
+                    open,
+                });
+                if open {
+                    stack.extend(kids.iter().rev().map(|&k| (k, depth + 1)));
+                }
+            }
+            match list.owners.iter_mut().find(|(o, _)| *o == owner) {
+                Some((_, e)) => e.extend(out),
+                None => list.owners.push((owner, out)),
+            }
+        }
+        list
+    }
+
+    /// How many of each live agent's children folded away and are still
+    /// within [`KEEP_MS`]: the count its graph card shows (ADR 0193).
+    pub fn finished_children(&self, now_ms: i64) -> HashMap<u64, usize> {
+        let mut out = HashMap::new();
+        for top in self.tops(&|_| true, now_ms) {
+            if let Some(p) = self.owner(top.info.id) {
+                *out.entry(p).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+}
+
+/// The agents of `rows` that fold ([`Folds::of`]).
 pub fn folded(
     rows: &[AgentRow],
     dismissed: &dyn Fn(u64) -> bool,
     prefs: FinishedPrefs,
 ) -> HashSet<u64> {
-    if !prefs.fold {
-        return HashSet::new();
-    }
-    let tree = Tree::of(rows.iter().map(|r| &r.info));
-    let finish: HashMap<u64, Option<Finish>> =
-        rows.iter().map(|r| (r.info.id, finish_of(r))).collect();
-    let quiet = |id: u64| match finish.get(&id).copied().flatten() {
-        Some(f) => !badged(f, dismissed(id), prefs),
-        // Running, or not in this group.
-        None => false,
-    };
-    rows.iter()
-        .map(|r| r.info.id)
-        .filter(|&id| quiet(id) && tree.descendants(id).into_iter().all(quiet))
-        .collect()
+    Folds::of(rows, dismissed, prefs).gone
 }
 
 /// One line of the Finished list.
@@ -132,7 +262,8 @@ pub struct FinishedEntry {
 /// each under the live agent that spawned it (its owner), newest first.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FinishedList {
-    /// Every folded agent kept (within [`KEEP_MS`] and [`KEEP_ENTRIES`]).
+    /// Every folded agent kept (within [`KEEP_MS`] and [`KEEP_ENTRIES`]),
+    /// drawn or not.
     pub count: usize,
     /// By owner: the nearest ancestor still in the tree (`None`: none).
     pub owners: Vec<(Option<u64>, Vec<FinishedEntry>)>,
@@ -144,68 +275,14 @@ fn ended_at(row: &AgentRow) -> i64 {
     row.info.exited_unix_ms.unwrap_or(row.info.created_unix_ms)
 }
 
-/// The Finished list of a group's `rows`, given what [`folded`] folds.
-/// A top entry is a folded agent whose parent is not folded; its folded
-/// descendants come under it, folded unless `chosen` opened it (the
-/// sidebar tree's choices, ADR 0192). Top entries that ended more than
-/// [`KEEP_MS`] before `now_ms`, or past the newest [`KEEP_ENTRIES`], age
-/// out of the list (the agents stay until removed).
+/// The whole Finished list of `rows`, given what folds ([`Folds::list`]).
 pub fn finished_list(
     rows: &[AgentRow],
-    folded: &HashSet<u64>,
+    gone: &HashSet<u64>,
     now_ms: i64,
     chosen: &HashMap<u64, bool>,
 ) -> FinishedList {
-    if folded.is_empty() {
-        return FinishedList::default();
-    }
-    let mut by_id: Vec<&AgentRow> = rows.iter().collect();
-    by_id.sort_by_key(|r| r.info.id);
-    let tree = Tree::of(by_id.iter().map(|r| &r.info));
-    let row_of: HashMap<u64, &AgentRow> = rows.iter().map(|r| (r.info.id, r)).collect();
-    let mut tops: Vec<&AgentRow> = rows
-        .iter()
-        .filter(|r| folded.contains(&r.info.id))
-        .filter(|r| tree.parent(r.info.id).is_none_or(|p| !folded.contains(&p)))
-        .filter(|r| now_ms - ended_at(r) <= KEEP_MS)
-        .collect();
-    tops.sort_by_key(|r| (std::cmp::Reverse(ended_at(r)), std::cmp::Reverse(r.info.id)));
-    tops.truncate(KEEP_ENTRIES);
-    let mut list = FinishedList::default();
-    for top in tops {
-        let owner = tree.parent(top.info.id);
-        let mut entries = Vec::new();
-        let mut stack = vec![(top.info.id, 0usize)];
-        while let Some((id, depth)) = stack.pop() {
-            let kids: Vec<u64> = tree
-                .children(id)
-                .iter()
-                .copied()
-                .filter(|k| folded.contains(k))
-                .collect();
-            let open = chosen.get(&id).copied().unwrap_or(false);
-            let row = row_of[&id];
-            list.count += 1;
-            entries.push(FinishedEntry {
-                row: row.clone(),
-                finish: finish_of(row).unwrap_or(Finish::Clean),
-                depth,
-                children: kids.len(),
-                open,
-            });
-            if open {
-                stack.extend(kids.into_iter().rev().map(|k| (k, depth + 1)));
-            } else {
-                // Counted though not drawn.
-                list.count += tree.descendants(id).len();
-            }
-        }
-        match list.owners.iter_mut().find(|(o, _)| *o == owner) {
-            Some((_, e)) => e.extend(entries),
-            None => list.owners.push((owner, entries)),
-        }
-    }
-    list
+    Folds::with(rows, gone.clone()).list(&|_| true, now_ms, chosen, true)
 }
 
 /// The first web link in `text` (a report note such as "PR: https://…"),
