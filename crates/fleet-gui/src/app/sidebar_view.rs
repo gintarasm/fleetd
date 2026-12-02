@@ -11,6 +11,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use fleet_client::names::name_of;
 use fleet_proto::{AgentState, PendingSpawn};
@@ -24,7 +25,7 @@ use gpui::{
 use super::agent_mark::{MARK_SLOT, agent_mark};
 use super::controls::{self, ButtonKind, Tip};
 use super::keymap::{Kill, Remove, Restart};
-use super::question_view::{Click, question_block};
+use super::question_view::{Click, QuestionClicks, QuestionView, question_block};
 use super::status_dot::status_dot;
 use super::tail_text::{head_text, tail_text};
 use super::text_field::TextField;
@@ -36,7 +37,7 @@ use crate::core::icons::Icon;
 use crate::core::kill::{AgentButtons, agent_buttons};
 use crate::core::labels::{ChipTarget, chips_that_fit};
 use crate::core::layout::MAX_PANES;
-use crate::core::question::open_question;
+use crate::core::question::{Answered, ShownQuestion, Surface};
 use crate::core::row_preview::{preview_line, row_meta};
 use crate::core::session::AgentRow;
 use crate::core::sidebar::ended;
@@ -155,6 +156,12 @@ pub struct SidebarData<'a> {
     pub fresh: &'a HashMap<u64, f32>,
     /// Each agent's role chip text (ADR 0135).
     pub role_chips: &'a HashMap<u64, SharedString>,
+    /// Each agent's open question, shown (ADRs 0078, 0190).
+    pub questions: &'a HashMap<u64, Arc<ShownQuestion>>,
+    /// The answers on their way (ADR 0190).
+    pub answered: &'a Answered,
+    /// The questions whose More was clicked, as `(agent, question)`.
+    pub expanded: &'a HashSet<(u64, u64)>,
 }
 
 /// What has the sidebar's keyboard focus ring.
@@ -792,29 +799,40 @@ fn render_tab(
             )
             .children((!rest.is_empty()).then(|| more_chip(id, rest, theme)))
     });
-    // The agent's open question, with its choices as buttons (ADR 0078).
-    let question = open_question(&row.info).map(|q| {
-        let choices = q.choices.clone();
+    // The agent's open question, with its choices as buttons (ADRs 0078,
+    // 0190): shared strings, so nothing is allocated for it per frame.
+    let question = data.questions.get(&id).map(|q| {
         let qid = q.id;
-        let block = question_block(
-            "row",
-            id,
-            &q,
-            theme,
-            |i| -> Click {
-                let choice = choices[i].clone();
+        let view = QuestionView {
+            surface: Surface::Row,
+            agent: id,
+            q,
+            sent: data.answered.pending(id, qid, data.now_ms).map(|s| &s.text),
+            expanded: data.expanded.contains(&(id, qid)),
+            keyed: data.ring == Some(SidebarRing::Row(id)),
+        };
+        let q = Arc::clone(q);
+        let clicks = QuestionClicks {
+            choice: |i| -> Click {
+                let q = Arc::clone(&q);
                 Box::new(cx.listener(move |this, _, _, cx| {
-                    this.answer_with(id, qid, choice.clone(), cx);
+                    if let Some(c) = q.choices.get(i) {
+                        this.answer_with(id, qid, c.label.to_string(), cx);
+                    }
                     // Not also the row's click, which would focus a pane.
                     cx.stop_propagation();
                 }))
             },
-            Box::new(cx.listener(move |this, _, window, cx| {
+            reply: Box::new(cx.listener(move |this, _, window, cx| {
                 this.open_answer(id, window, cx);
                 cx.stop_propagation();
             })),
-        );
-        block.ml(px(ROW_INDENT))
+            more: Box::new(cx.listener(move |this, _, _, cx| {
+                this.toggle_question_more(id, qid, cx);
+                cx.stop_propagation();
+            })),
+        };
+        question_block(view, theme, clicks).ml(px(ROW_INDENT))
     });
     let bar = div()
         .absolute()

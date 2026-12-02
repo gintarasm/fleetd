@@ -1,7 +1,7 @@
 //! The workspace window: the sidebar, up to four split panes and the
 //! sheets over them, drawn from [`AppState`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -259,6 +259,9 @@ pub struct Workspace {
     modal: Option<Modal>,
     /// The sidebar rows picked with ⌘-click and ⇧-click (ADR 0083).
     row_selection: RowSelection,
+    /// The rows' questions whose More was clicked, as `(agent, question)`
+    /// (ADR 0190): a new question starts clamped.
+    expanded_questions: HashSet<(u64, u64)>,
     /// The first frame was drawn (projects are fetched after it).
     painted: bool,
     /// The project view last drawn (`None`: All).
@@ -442,6 +445,7 @@ impl Workspace {
             _ticker: ticker,
             modal: None,
             row_selection: RowSelection::default(),
+            expanded_questions: HashSet::new(),
             painted: false,
             shown_project,
             palette_recents: Recents::default(),

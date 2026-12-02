@@ -2070,6 +2070,10 @@ mod tests {
         assert_eq!(keys("fleet::ScrollToBottom", cx).as_deref(), Some("⌘↓"));
         // One row for the actions that differ by a number only.
         assert_eq!(keys("fleet::SelectTab", cx).as_deref(), Some("⌥⌘1 – ⌥⌘9"));
+        assert_eq!(
+            keys("fleet::AnswerChoice", cx).as_deref(),
+            Some("⌃⌥1 – ⌃⌥6")
+        );
         assert_eq!(keys("fleet::Nothing", cx), None);
     }
 }

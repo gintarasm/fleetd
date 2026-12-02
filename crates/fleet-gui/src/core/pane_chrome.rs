@@ -5,7 +5,9 @@
 use std::time::Duration;
 
 use crate::core::pane::PaneState;
-use crate::core::question::OpenQuestion;
+use std::sync::Arc;
+
+use crate::core::question::ShownQuestion;
 use crate::core::shortcuts::{EmptyPane, HINT, empty_pane};
 use crate::core::status::{AgentStatus, DotFill};
 
@@ -75,8 +77,10 @@ pub struct PaneChrome {
     /// pasted (ADR 0081).
     pub local: bool,
     /// The agent's open question, shown in a strip under the header (ADR
-    /// 0078).
-    pub question: Option<OpenQuestion>,
+    /// 0078, 0190).
+    pub question: Option<Arc<ShownQuestion>>,
+    /// The answer sent to it, while fleetd has yet to close it (ADR 0190).
+    pub answer_sent: Option<Arc<str>>,
 }
 
 /// The line drawn over the grid, if any.

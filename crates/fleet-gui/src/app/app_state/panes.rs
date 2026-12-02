@@ -13,7 +13,6 @@ use crate::core::feedback::{self};
 use crate::core::git;
 use crate::core::layout::{Axis, Dir, SplitId};
 use crate::core::pane::PaneState;
-use crate::core::question::open_question;
 use crate::core::session::PaneId;
 use crate::core::sidebar::{ended, tilde};
 use crate::core::status::{DotFill, dot_fill};
@@ -82,7 +81,10 @@ impl AppState {
                 local: self.target == Target::Local,
                 no_agents,
                 run_time: row.and_then(|r| run_time(r.info.created_unix_ms, r.info.exited_unix_ms)),
-                question: row.and_then(|r| open_question(&r.info)),
+                question: agent.and_then(|id| self.question_of(id).cloned()),
+                answer_sent: agent
+                    .zip(agent.and_then(|id| self.question_of(id)))
+                    .and_then(|(id, q)| self.answer_sent(id, q.id).cloned()),
                 show_changes: row.is_some_and(|r| can_show_changes(&r.info, &self.actions)),
             };
             if let Some(view) = self.panes.get(&pane) {

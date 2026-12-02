@@ -617,6 +617,12 @@ pub const SHORTCUTS: &[ShortcutRow] = &[
         "Search every agent's output",
     ),
     row(Agents, "fleet::NextNeedsYou", "Next agent that needs you"),
+    row(
+        Agents,
+        "fleet::AnswerChoice",
+        "Answer the question with choice 1 to 6",
+    ),
+    row(Agents, "fleet::ReplyToQuestion", "Reply to the question"),
     row(Agents, "fleet::NextAgent", "Next agent"),
     row(Agents, "fleet::PreviousAgent", "Previous agent"),
     row(Agents, "fleet::FocusFilter", "Filter the sidebar"),

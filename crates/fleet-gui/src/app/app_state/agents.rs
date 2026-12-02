@@ -2,6 +2,7 @@
 //! notices, and the reply jobs the sheets wait on.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fleet_client::names::live_names;
@@ -13,6 +14,7 @@ use crate::core::drop_paste::{DROP_NEEDS_LOCAL, dropped_text};
 use crate::core::layout::Axis;
 use crate::core::pane::PaneState;
 use crate::core::projects::{self};
+use crate::core::question::{ANSWER_GRACE_MS, ShownQuestion, open_question};
 use crate::core::session::PaneId;
 use crate::core::sidebar::display_name;
 use crate::core::sidebar::ended;
@@ -22,7 +24,7 @@ use crate::core::target::Target;
 use crate::core::titlebar::{UpdateButton, update_button};
 use crate::core::toasts::ErrorKind;
 
-use super::{AppState, OutputJob, ReplyJob, SearchJob, lock, real_dir};
+use super::{AppState, OutputJob, ReplyJob, SearchJob, lock, real_dir, unix_ms};
 
 impl AppState {
     /// Spawns into the focused pane at its size. The directory becomes a
@@ -184,9 +186,101 @@ impl AppState {
         self.session.set_labels(agent_id, set, remove);
     }
 
-    /// Answers `agent_id`'s open question (ADR 0078).
-    pub fn answer(&self, agent_id: u64, question: u64, text: String) {
+    /// Answers `agent_id`'s open question (ADR 0078), unless an answer to
+    /// it is already on its way (ADR 0190): false then, and nothing is
+    /// sent. Until fleetd closes the question the row, the pane and the
+    /// card show what was sent instead of the choices.
+    pub fn answer(
+        &mut self,
+        agent_id: u64,
+        question: u64,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.mark_answered(agent_id, question, &text, cx) {
+            return false;
+        }
         self.session.answer(agent_id, question, text);
+        true
+    }
+
+    /// Records an answer as on its way (a choice, or the Answer sheet's
+    /// send); false if one already is.
+    pub fn mark_answered(
+        &mut self,
+        agent_id: u64,
+        question: u64,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.answered.mark(agent_id, question, text, unix_ms()) {
+            return false;
+        }
+        self.refresh_chrome(cx);
+        cx.notify();
+        // Still open after the grace (the answer was lost): the choices
+        // come back.
+        let grace = Duration::from_millis(ANSWER_GRACE_MS.unsigned_abs());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(grace).await;
+            let _ = this.update(cx, |a, cx| {
+                a.refresh_chrome(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// An answer was refused: its question takes answers again.
+    pub fn answer_failed(&mut self, agent_id: u64, question: u64, cx: &mut Context<Self>) {
+        self.answered.forget(agent_id, question);
+        self.refresh_chrome(cx);
+        cx.notify();
+    }
+
+    /// What was sent to `question` of `agent_id`, while it is on its way.
+    pub fn answer_sent(&self, agent_id: u64, question: u64) -> Option<&Arc<str>> {
+        self.answered
+            .pending(agent_id, question, unix_ms())
+            .map(|s| &s.text)
+    }
+
+    /// `agent_id`'s open question, shown (ADR 0190).
+    pub fn question_of(&self, agent_id: u64) -> Option<&Arc<ShownQuestion>> {
+        self.questions.get(&agent_id)
+    }
+
+    pub fn questions(&self) -> &HashMap<u64, Arc<ShownQuestion>> {
+        &self.questions
+    }
+
+    /// The answers on their way (ADR 0190).
+    pub fn answered(&self) -> &crate::core::question::Answered {
+        &self.answered
+    }
+
+    /// Rebuilds [`AppState::question_of`] from the list, keeping a
+    /// question that did not change; drops answers whose question closed.
+    pub(super) fn refresh_questions(&mut self) {
+        let mut old = std::mem::take(&mut self.questions);
+        self.questions = self
+            .agents
+            .iter()
+            .filter_map(|r| {
+                let q = open_question(&r.info)?;
+                let kept = old
+                    .remove(&r.info.id)
+                    .filter(|s| s.id == q.id && *s.text == *q.text);
+                Some((
+                    r.info.id,
+                    kept.unwrap_or_else(|| Arc::new(ShownQuestion::new(&q))),
+                ))
+            })
+            .collect();
+        let questions = &self.questions;
+        self.answered
+            .retain_open(|agent| questions.get(&agent).map(|q| q.id));
     }
 
     /// A job reading `agent_id`'s output as plain text (ADR 0086).

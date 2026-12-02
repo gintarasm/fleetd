@@ -21,7 +21,7 @@ use crate::app::keymap::{
     SplitRight, TERMINAL_CONTEXT, ToggleMaximize,
 };
 use crate::app::native;
-use crate::app::question_view::{Click, question_block};
+use crate::app::question_view::{Click, QuestionClicks, QuestionView, question_block};
 use crate::app::status_dot::status_dot;
 use crate::app::tail_text::tail_text;
 use crate::app::terminal_element::TerminalElement;
@@ -36,6 +36,7 @@ use crate::core::pane_chrome::{
     HeaderParts, PaneChrome, banner, draws_cursor, empty_message, empty_state, header_parts,
     restartable,
 };
+use crate::core::question::Surface;
 use crate::core::shortcuts::EmptyPane;
 use crate::core::style::{self, radius, space, text};
 
@@ -180,21 +181,35 @@ impl Render for PaneView {
                     })
                 }))
         });
-        // The agent's open question, between the header and the screen (ADR
-        // 0078).
+        // The agent's open question, between the header and the screen (ADRs
+        // 0078, 0190).
         let question = chrome.question.as_ref().zip(chrome.agent).map(|(q, id)| {
-            question_block(
-                "pane",
-                id,
+            let qid = q.id;
+            let view = QuestionView {
+                surface: Surface::Pane,
+                agent: id,
                 q,
-                &theme,
-                |i| -> Click {
+                sent: chrome.answer_sent.as_ref(),
+                expanded: self.question_more == Some(qid),
+                keyed: chrome.focused,
+            };
+            let clicks = QuestionClicks {
+                choice: |i| -> Click {
                     Box::new(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Choose(i))))
                 },
-                Box::new(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Answer))),
-            )
-            .flex_none()
-            .m(px(space::XS))
+                reply: Box::new(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Answer))),
+                more: Box::new(cx.listener(move |this, _, _, cx| {
+                    this.question_more = match this.question_more {
+                        Some(q) if q == qid => None,
+                        _ => Some(qid),
+                    };
+                    cx.notify();
+                })),
+            };
+            question_block(view, &theme, clicks)
+                .flex_none()
+                .mx(px(space::SM))
+                .mb(px(space::XS))
         });
         let header = div()
             .id("pane-header")

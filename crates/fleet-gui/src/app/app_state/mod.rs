@@ -36,6 +36,7 @@ use crate::core::pane::PaneModel;
 use crate::core::pane_sync::PaneSync;
 use crate::core::peek::PEEK_PANE;
 use crate::core::projects::{Badge, Membership, Parked, View};
+use crate::core::question::{Answered, ShownQuestion};
 use crate::core::roles::{Preset, Roles};
 use crate::core::session::{AgentRow, PaneId, UiEvent};
 use crate::core::shortcuts::ClosedPanes;
@@ -211,6 +212,11 @@ pub struct AppState {
     roles: HashMap<String, ListedRoles>,
     /// [`AppState::role_chips`].
     role_chips: HashMap<u64, gpui::SharedString>,
+    /// Each agent's open question, shown (ADR 0190): made when the list
+    /// changes, so drawing one allocates nothing (#227).
+    questions: HashMap<u64, Arc<ShownQuestion>>,
+    /// Answers sent and not yet closed by fleetd (ADR 0190).
+    answered: Answered,
     /// Lists that arrived this session.
     roles_seq: u64,
     /// Bumped when a list arrives: views showing roles follow.
@@ -338,6 +344,8 @@ impl AppState {
             detected_presets: None,
             roles: HashMap::new(),
             role_chips: HashMap::new(),
+            questions: HashMap::new(),
+            answered: Answered::default(),
             roles_seq: 0,
             roles_generation: 0,
             roles_asks: 0,
@@ -368,6 +376,7 @@ impl AppState {
             _events: events,
         };
         s.refresh_role_chips();
+        s.refresh_questions();
         s.refresh_membership();
         for pane in s.tabs.panes() {
             let agent = s.tabs.agent(pane);
@@ -476,6 +485,7 @@ impl AppState {
         self.updating = false;
         self.agents = self.session.agents();
         self.refresh_role_chips();
+        self.refresh_questions();
         self.refresh_membership();
         for pane in self.tabs.panes() {
             let agent = self.tabs.agent(pane);

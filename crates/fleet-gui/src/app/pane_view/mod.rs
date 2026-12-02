@@ -146,6 +146,8 @@ pub struct PaneView {
     font_size: Pixels,
     /// The terminal element's buffers, kept between frames (#224).
     pub(crate) paint_bufs: PaintBufs,
+    /// The question whose More was clicked, by id (ADR 0190).
+    question_more: Option<u64>,
     /// IME preedit text, not yet sent.
     marked: Option<String>,
     marked_selection: Option<Range<usize>>,
@@ -270,6 +272,7 @@ impl PaneView {
             fonts: Arc::new(TermFonts::new(terminal_font(&config.font_family, cx))),
             font_size: px(config.font_size),
             paint_bufs: PaintBufs::default(),
+            question_more: None,
             marked: None,
             marked_selection: None,
             layout: None,

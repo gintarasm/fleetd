@@ -139,6 +139,9 @@ impl Workspace {
             has_actions: !app.actions().all().is_empty(),
             has_projects: app.offers_projects(),
             can_peek: self.peek_target(cx).is_some(),
+            question_choices: agent
+                .and_then(|id| app.question_of(id))
+                .map(|q| q.choices.len()),
             group_by: app.group_by(),
             status_filter: self.status_filter,
             expanded_groups,
