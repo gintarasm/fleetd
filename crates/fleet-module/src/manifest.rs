@@ -19,6 +19,17 @@ pub enum Capability {
     /// `stamp:<key>`: the spawn hook may add label `key` (exactly that
     /// key, not a prefix) to the user's spawns (ADR 0144).
     Stamp(String),
+    /// `action:<module>.<action>`: call another module's action through
+    /// `RunAction`; `<module>.*` any of that module's, `*` any.
+    Action(String),
+    /// `ui:pane`: open terminal panes (manifest-only `pane` actions).
+    UiPane,
+    /// `notify`: show the user a notification.
+    Notify,
+    /// `net:<host>`: reach `host` (`*.example.com` and `host:port` too).
+    /// Parsed and kept, but not granted until a slice implements network
+    /// access (ADR 0181).
+    Net(String),
 }
 
 /// The only label keys a spawn hook may stamp (ADR 0144): an allow-list,
@@ -46,6 +57,40 @@ pub fn valid_label_prefix(prefix: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Whether `name` is a module name or an action's short name:
+/// `[a-z0-9-]+`, at most 64 bytes.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `pattern` is what `action:` takes: `<module>.<action>`,
+/// `<module>.*` or `*`.
+fn valid_action_pattern(pattern: &str) -> bool {
+    pattern == "*"
+        || pattern
+            .split_once('.')
+            .is_some_and(|(m, a)| valid_name(m) && (a == "*" || valid_name(a)))
+}
+
+/// Whether `host` is what `net:` takes: a host name (optionally
+/// `*.`-prefixed) with an optional `:port`, no scheme or path.
+fn valid_net_host(host: &str) -> bool {
+    let (name, port) = match host.rsplit_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    let name = name.strip_prefix("*.").unwrap_or(name);
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p > 0))
+}
+
 /// Whether `path` is absolute with no `.` or `..` components (so a prefix
 /// check on it means what it says).
 pub fn plain_absolute(path: &str) -> bool {
@@ -60,6 +105,24 @@ impl Capability {
         }
         if s == "storage:own" {
             return Ok(Capability::StorageOwn);
+        }
+        if s == "ui:pane" {
+            return Ok(Capability::UiPane);
+        }
+        if s == "notify" {
+            return Ok(Capability::Notify);
+        }
+        if let Some(pattern) = s.strip_prefix("action:") {
+            if !valid_action_pattern(pattern) {
+                return bad();
+            }
+            return Ok(Capability::Action(pattern.into()));
+        }
+        if let Some(host) = s.strip_prefix("net:") {
+            if !valid_net_host(host) {
+                return bad();
+            }
+            return Ok(Capability::Net(host.into()));
         }
         if let Some(bin) = s.strip_prefix("exec:") {
             if bin.is_empty() || bin.contains('/') {
@@ -149,6 +212,29 @@ impl Manifest {
         self.capabilities.contains(&Capability::StorageOwn)
     }
 
+    /// Whether it may call action `name` (`<module>.<action>`).
+    pub fn allows_action(&self, name: &str) -> bool {
+        let Some((module, _)) = name.split_once('.') else {
+            return false;
+        };
+        self.capabilities.iter().any(|c| match c {
+            Capability::Action(p) if p == "*" => true,
+            Capability::Action(p) => match p.strip_suffix(".*") {
+                Some(m) => m == module,
+                None => p == name,
+            },
+            _ => false,
+        })
+    }
+
+    pub fn allows_pane(&self) -> bool {
+        self.capabilities.contains(&Capability::UiPane)
+    }
+
+    pub fn allows_notify(&self) -> bool {
+        self.capabilities.contains(&Capability::Notify)
+    }
+
     /// The label prefix the module owns.
     pub fn owned_prefix(&self) -> Option<&str> {
         self.capabilities.iter().find_map(|c| match c {
@@ -230,6 +316,76 @@ mod tests {
         ] {
             assert!(Capability::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn module_capabilities_parse() {
+        assert_eq!(Capability::parse("ui:pane"), Ok(Capability::UiPane));
+        assert_eq!(Capability::parse("notify"), Ok(Capability::Notify));
+        assert_eq!(
+            Capability::parse("net:api.github.com"),
+            Ok(Capability::Net("api.github.com".into()))
+        );
+        assert_eq!(
+            Capability::parse("net:*.example.com"),
+            Ok(Capability::Net("*.example.com".into()))
+        );
+        assert_eq!(
+            Capability::parse("net:localhost:8080"),
+            Ok(Capability::Net("localhost:8080".into()))
+        );
+        assert_eq!(
+            Capability::parse("action:k8s.*"),
+            Ok(Capability::Action("k8s.*".into()))
+        );
+        assert_eq!(
+            Capability::parse("action:git-worktree.new-agent"),
+            Ok(Capability::Action("git-worktree.new-agent".into()))
+        );
+        assert_eq!(
+            Capability::parse("action:*"),
+            Ok(Capability::Action("*".into()))
+        );
+        for bad in [
+            "ui:",
+            "ui:sidebar",
+            "notify:x",
+            "net:",
+            "net:a/b",
+            "net:http://x",
+            "net:a b",
+            "action:",
+            "action:k8s",
+            "action:k8s.",
+            "action:.exec",
+            "action:K8s.exec",
+            "action:k8s.*.x",
+            "action:k*.exec",
+            "action:k8s.ex*",
+        ] {
+            assert!(Capability::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn action_capabilities_match_names_and_wildcards() {
+        let m = manifest(&["action:k8s.*", "action:git-worktree.new-agent"]);
+        assert!(m.allows_action("k8s.exec"));
+        assert!(m.allows_action("k8s.logs"));
+        assert!(!m.allows_action("k8s"));
+        assert!(!m.allows_action("k8sx.exec"), "the module, not a prefix");
+        assert!(m.allows_action("git-worktree.new-agent"));
+        assert!(!m.allows_action("git-worktree.prune"));
+        assert!(manifest(&["action:*"]).allows_action("projects.ls"));
+        assert!(!manifest(&[]).allows_action("k8s.exec"));
+    }
+
+    #[test]
+    fn pane_and_notify_are_flags() {
+        let m = manifest(&["ui:pane", "notify"]);
+        assert!(m.allows_pane() && m.allows_notify());
+        let none = manifest(&["net:x.y"]);
+        assert!(!none.allows_pane() && !none.allows_notify());
     }
 
     #[test]

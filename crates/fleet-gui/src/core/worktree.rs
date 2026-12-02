@@ -288,7 +288,7 @@ mod tests {
         matches!(
             (kind, v),
             (
-                ParamString | ParamText | ParamChoice | ParamPath,
+                ParamString | ParamText | ParamChoice | ParamPath | ParamNode,
                 Value::String(_)
             ) | (ParamBool, Value::Bool(_))
                 | (ParamInt | ParamDuration, Value::Int(_))
