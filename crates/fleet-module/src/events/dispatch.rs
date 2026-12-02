@@ -47,12 +47,7 @@ pub struct Dispatcher {
 
 impl Drop for Dispatcher {
     fn drop(&mut self) {
-        for s in &self.subscribers {
-            s.queue.close();
-        }
-        for t in &self.tasks {
-            t.abort();
-        }
+        self.stop();
     }
 }
 
@@ -92,6 +87,18 @@ impl Dispatcher {
             tasks.push(tokio::spawn(work(m, queue, Arc::clone(&hosts))));
         }
         Some(Dispatcher { subscribers, tasks })
+    }
+
+    /// Stops delivery now: queued deliveries are dropped, nothing more is
+    /// queued, and every task is aborted (a handler running is dropped at
+    /// its next await). Dropping the dispatcher does this too.
+    pub fn stop(&self) {
+        for s in &self.subscribers {
+            s.queue.close();
+        }
+        for t in &self.tasks {
+            t.abort();
+        }
     }
 
     /// Whether some module subscribes to `kind`.

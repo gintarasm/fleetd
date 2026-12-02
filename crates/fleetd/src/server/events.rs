@@ -30,8 +30,8 @@ use super::action::{Actions, Loaded, event_host};
 
 /// The running delivery of one build.
 struct Running {
-    /// The build it serves.
-    build: Weak<Loaded>,
+    /// The build it serves (held: its handlers' hosts read its settings).
+    build: Arc<Loaded>,
     /// Each module's settings in that build, to tell a later build's
     /// modules theirs changed.
     settings: HashMap<String, Result<Params, String>>,
@@ -47,6 +47,10 @@ impl Drop for Running {
     fn drop(&mut self) {
         if let Some(f) = &self.forwarder {
             f.abort();
+        }
+        // Now, not when the aborted forwarder lets its `Arc` go.
+        if let Some(d) = &self._dispatcher {
+            d.stop();
         }
     }
 }
@@ -81,10 +85,20 @@ impl Events {
     /// Makes delivery follow `loaded`: unchanged if it already does; else
     /// the old dispatcher stops and, if a module of `loaded` subscribes, a
     /// new one starts (inside a tokio runtime only).
+    /// A `loaded` that is no longer the current build (a caller that
+    /// finished building after a `fleet module` change swapped in another)
+    /// is ignored.
     pub(super) fn follow(&self, shared: &Arc<Shared>, node: &Arc<Node>, loaded: &Arc<Loaded>) {
         let mut running = lock(&self.running);
         if let Some(r) = running.as_ref()
-            && std::ptr::eq(r.build.as_ptr(), Arc::as_ptr(loaded))
+            && Arc::ptr_eq(&r.build, loaded)
+        {
+            return;
+        }
+        if !shared
+            .actions
+            .current()
+            .is_some_and(|c| Arc::ptr_eq(&c, loaded))
         {
             return;
         }
@@ -96,7 +110,7 @@ impl Events {
         let hosts = Arc::new(DaemonHosts {
             node: Arc::clone(node),
             shared: Arc::downgrade(shared),
-            loaded: Arc::downgrade(loaded),
+            loaded: Arc::clone(loaded),
             closed: closed_rx,
         });
         let _enter = rt.enter();
@@ -130,7 +144,7 @@ impl Events {
             .as_ref()
             .map(|d| tokio::spawn(forward(Arc::clone(node), Arc::clone(d))));
         *running = Some(Running {
-            build: Arc::downgrade(loaded),
+            build: Arc::clone(loaded),
             settings,
             forwarder,
             _dispatcher: dispatcher,
@@ -162,8 +176,9 @@ pub(super) async fn refresh(shared: &Arc<Shared>, node: &Arc<Node>) {
 /// Hosts for handlers: the node, acting as the user (ADR 0185).
 struct DaemonHosts {
     node: Arc<Node>,
+    /// Weak: `Shared` holds the dispatcher that holds this.
     shared: Weak<Shared>,
-    loaded: Weak<Loaded>,
+    loaded: Arc<Loaded>,
     closed: watch::Receiver<()>,
 }
 
@@ -171,12 +186,12 @@ impl MakeHost for DaemonHosts {
     fn host(&self, module: &ModuleInfo, node: &str) -> Option<Box<dyn Host>> {
         // Until M6, every event is the controller's own node.
         debug_assert_eq!(node, LOCAL_NODE);
+        // `None` only while the daemon is going away.
         let shared = self.shared.upgrade()?;
-        let loaded = self.loaded.upgrade()?;
         Some(Box::new(event_host(
             &self.node,
             &shared,
-            &loaded,
+            &self.loaded,
             module,
             self.closed.clone(),
         )))
@@ -213,6 +228,10 @@ async fn next<T: Clone>(rx: &mut broadcast::Receiver<T>, what: &str) -> Option<T
 
 /// Reads the node's broadcasts and publishes them as events.
 async fn forward(node: Arc<Node>, d: Arc<Dispatcher>) {
+    // Each agent's labels as last seen, so an event about an agent that
+    // was forgotten (or replaced by a restart) since still carries them.
+    // Fed by starts and label changes; an agent's entry goes with its exit.
+    let mut labels: HashMap<u64, Labels> = HashMap::new();
     let mut exits = node.exit_events();
     let mut reports = node.report_events();
     let mut notices = node.notices();
@@ -220,12 +239,19 @@ async fn forward(node: Arc<Node>, d: Arc<Dispatcher>) {
     let mut approvals = node.approvals().events();
     loop {
         let (agent, data): (u64, Vec<EventData>) = tokio::select! {
-            e = next(&mut exits, "exits") => {
-                let Some(e) = e else { return };
-                (e.agent_id, vec![
-                    EventData::Exited { code: e.exit_code },
-                    EventData::State(Status::Exited),
-                ])
+            // In the order things happen to an agent: started, labelled,
+            // reported, exited (a report and the exit it causes, ADR 0175,
+            // are both ready at once).
+            biased;
+            c = next(&mut changes, "agents") => {
+                match c {
+                    None => return,
+                    Some(AgentChange::Spawned(a)) => (a, vec![EventData::Spawned]),
+                    Some(AgentChange::Labels(a)) => {
+                        labels.remove(&a);
+                        (a, vec![EventData::Labels])
+                    }
+                }
             }
             r = next(&mut reports, "reports") => {
                 let Some(r) = r else { return };
@@ -240,6 +266,13 @@ async fn forward(node: Arc<Node>, d: Arc<Dispatcher>) {
                     EventData::State(s),
                 ])
             }
+            e = next(&mut exits, "exits") => {
+                let Some(e) = e else { return };
+                (e.agent_id, vec![
+                    EventData::Exited { code: e.exit_code },
+                    EventData::State(Status::Exited),
+                ])
+            }
             n = next(&mut notices, "mailboxes") => {
                 match n {
                     None => return,
@@ -247,13 +280,6 @@ async fn forward(node: Arc<Node>, d: Arc<Dispatcher>) {
                         (agent, vec![EventData::Message])
                     }
                     Some(_) => continue,
-                }
-            }
-            c = next(&mut changes, "agents") => {
-                match c {
-                    None => return,
-                    Some(AgentChange::Spawned(a)) => (a, vec![EventData::Spawned]),
-                    Some(AgentChange::Labels(a)) => (a, vec![EventData::Labels]),
                 }
             }
             p = next(&mut approvals, "approvals") => {
@@ -266,22 +292,28 @@ async fn forward(node: Arc<Node>, d: Arc<Dispatcher>) {
                 }
             }
         };
+        let exited = data.iter().any(|e| matches!(e, EventData::Exited { .. }));
         let data: Vec<_> = data.into_iter().filter(|e| d.wants(e.kind())).collect();
-        if data.is_empty() {
-            continue;
+        if !data.is_empty() {
+            let have = match labels.get(&agent) {
+                Some(l) => l.clone(),
+                None => {
+                    let l = labels_of(&node, agent).await;
+                    labels.insert(agent, l.clone());
+                    l
+                }
+            };
+            for data in data {
+                d.publish(&Event {
+                    node: LOCAL_NODE.into(),
+                    agent: Some(agent),
+                    labels: have.clone(),
+                    data,
+                });
+            }
         }
-        let labels = if data.iter().any(|e| d.needs_labels(e.kind())) {
-            labels_of(&node, agent).await
-        } else {
-            Labels::new()
-        };
-        for data in data {
-            d.publish(&Event {
-                node: LOCAL_NODE.into(),
-                agent: Some(agent),
-                labels: labels.clone(),
-                data,
-            });
+        if exited {
+            labels.remove(&agent);
         }
     }
 }
@@ -593,7 +625,7 @@ mod tests {
         let config = f.shared.state_dir.join("config.toml");
         std::fs::write(&config, "[modules.watch]\ncontext = \"a\"\n").unwrap();
         let first = Actions::loaded_async(&f.shared, &f.node).await;
-        let ptr = |e: &Events| lock(&e.running).as_ref().map(|r| r.build.as_ptr());
+        let ptr = |e: &Events| lock(&e.running).as_ref().map(|r| Arc::as_ptr(&r.build));
         assert_eq!(ptr(&f.shared.events), Some(Arc::as_ptr(&first)));
 
         // The same settings: no event.
@@ -620,5 +652,24 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(rx.try_recv().is_err(), "once");
+    }
+
+    #[tokio::test]
+    async fn a_build_that_is_no_longer_current_is_not_followed() {
+        let (w, _rx) = watch(&["agent.spawned"], &[], false);
+        let f = fx(vec![w]);
+        let old = Actions::loaded_async(&f.shared, &f.node).await;
+        let (n, s) = (Arc::clone(&f.node), Arc::clone(&f.shared));
+        let new = tokio::task::spawn_blocking(move || s.actions.rebuild(&n))
+            .await
+            .unwrap();
+        f.shared.events.follow(&f.shared, &f.node, &new);
+        // A caller that built `old` before the swap follows it late.
+        f.shared.events.follow(&f.shared, &f.node, &old);
+        let following = lock(&f.shared.events.running)
+            .as_ref()
+            .map(|r| Arc::clone(&r.build))
+            .unwrap();
+        assert!(Arc::ptr_eq(&following, &new));
     }
 }

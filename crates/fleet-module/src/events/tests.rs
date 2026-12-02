@@ -324,6 +324,21 @@ fn the_queue_coalesces_per_agent_and_kind_and_counts_what_it_folded() {
 }
 
 #[test]
+fn a_late_state_does_not_replace_an_exit() {
+    let q = Queue::new(8);
+    q.push_event(state(1, &[], Status::Exited));
+    q.push_event(state(1, &[], Status::Done));
+    assert_eq!(
+        q.try_pop(),
+        Some(Delivery::Event {
+            event: state(1, &[], Status::Exited),
+            missed: 1
+        })
+    );
+    assert_eq!(q.try_pop(), None);
+}
+
+#[test]
 fn a_full_queue_drops_the_oldest_and_the_next_delivery_says_how_many() {
     let q = Queue::new(2);
     q.push_event(state(1, &[], Status::Working));

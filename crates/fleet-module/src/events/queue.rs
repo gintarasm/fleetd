@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use tokio::sync::Notify;
 
-use super::{Delivery, Event, EventKind};
+use super::{Delivery, Event, EventData, EventKind, Status};
 
 /// What a queued delivery coalesces with: the same agent and kind, or the
 /// same timer.
@@ -29,6 +29,20 @@ fn missed_mut(d: &mut Delivery) -> &mut u64 {
     match d {
         Delivery::Event { missed, .. } | Delivery::Timer { missed, .. } => missed,
     }
+}
+
+/// `agent.state` exited: the last state an agent has.
+fn is_final(d: &Delivery) -> bool {
+    matches!(
+        d,
+        Delivery::Event {
+            event: Event {
+                data: EventData::State(Status::Exited),
+                ..
+            },
+            ..
+        }
+    )
 }
 
 struct State {
@@ -79,8 +93,9 @@ impl Queue {
     }
 
     /// Queues `d`: it replaces a queued delivery with its key, in that
-    /// one's place, counting it (and what it had missed) as missed; else,
-    /// when full, the oldest is dropped and counted.
+    /// one's place, counting it (and what it had missed) as missed, unless
+    /// that one is the agent's exit, which stays (`d` is counted missed);
+    /// else, when full, the oldest is dropped and counted.
     pub fn push(&self, mut d: Delivery) {
         let k = key(&d);
         let mut s = self.lock();
@@ -88,8 +103,13 @@ impl Queue {
             return;
         }
         if let Some((_, old)) = s.items.iter_mut().find(|(have, _)| *have == k) {
-            *missed_mut(&mut d) += 1 + old.missed();
-            *old = d;
+            if is_final(old) {
+                // Nothing replaces an agent's exit: a late state is missed.
+                *missed_mut(old) += 1;
+            } else {
+                *missed_mut(&mut d) += 1 + old.missed();
+                *old = d;
+            }
         } else {
             if s.items.len() >= self.capacity
                 && let Some((_, oldest)) = s.items.pop_front()

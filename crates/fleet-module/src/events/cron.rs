@@ -67,7 +67,10 @@ fn field(text: &str, lo: u32, hi: u32) -> Result<(u64, bool), String> {
         let mut n = a;
         while n <= b {
             bits |= 1 << n;
-            n += step;
+            let Some(after) = n.checked_add(step) else {
+                break;
+            };
+            n = after;
         }
     }
     Ok((bits, restricted))
@@ -108,7 +111,7 @@ impl Cron {
     }
 
     /// The first minute strictly after `after` that the schedule names,
-    /// within the next 5 years (`None`: never, like `0 0 31 2 *`).
+    /// within the next 8 years (`None`: never, like `0 0 31 2 *`).
     pub fn next_after(&self, after: Civil) -> Option<Civil> {
         let mut t = after;
         // The next minute.
@@ -121,7 +124,9 @@ impl Cron {
             t.hour = 0;
             next_day(&mut t);
         }
-        let end = after.year + 5;
+        // Eight years: a 29 February always comes round (2100 is not a
+        // leap year).
+        let end = after.year + 8;
         while t.year <= end {
             if self.months & (1 << t.month) == 0 {
                 t.month += 1;
@@ -174,10 +179,31 @@ impl Cron {
     /// The wall-clock time of the next minute the schedule names after
     /// `now`, in the node's local time zone (`None`: never).
     pub fn next_time(&self, now: SystemTime) -> Option<SystemTime> {
-        let secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-        let next = self.next_after(local(secs)?)?;
-        let at = unlocal(next)?;
-        Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(at).ok()?))
+        self.next_time_in(now, local, unlocal)
+    }
+
+    /// [`Cron::next_time`] with the time zone's conversions given. A local
+    /// minute that maps to `now` or earlier (the repeated hour when clocks
+    /// go back: `mktime` picks its first pass) is skipped, so the result
+    /// is always after `now`.
+    fn next_time_in(
+        &self,
+        now: SystemTime,
+        local: impl Fn(i64) -> Option<Civil>,
+        unlocal: impl Fn(Civil) -> Option<i64>,
+    ) -> Option<SystemTime> {
+        let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+        let mut next = self.next_after(local(now_secs)?)?;
+        // A repeated hour has at most 60 such minutes per field match;
+        // bounded anyway.
+        for _ in 0..10_000 {
+            let at = unlocal(next)?;
+            if at > now_secs {
+                return Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(at).ok()?));
+            }
+            next = self.next_after(next)?;
+        }
+        None
     }
 }
 
@@ -320,6 +346,62 @@ mod tests {
             Some(at(2028, 2, 29, 0, 0))
         );
         assert_eq!(next("0 0 31 2 *", at(2026, 1, 1, 0, 0)), None);
+    }
+
+    #[test]
+    fn a_huge_step_names_only_its_start() {
+        assert_eq!(
+            next("5/4294967295 * * * *", at(2026, 1, 1, 10, 6)),
+            Some(at(2026, 1, 1, 11, 5))
+        );
+    }
+
+    /// A zone without DST at UTC+0, except that local 01:00–01:59 on
+    /// 2026-11-01 happens twice: `unlocal` gives its first pass, as
+    /// `mktime` does.
+    fn fall_back_local(secs: i64) -> Option<Civil> {
+        // 2026-11-01 00:00 UTC.
+        const DAY: i64 = 1_793_491_200;
+        // From 02:00 UTC (the second pass of 01:00) local is an hour behind.
+        let shifted = if secs >= DAY + 2 * 3600 {
+            secs - 3600
+        } else {
+            secs
+        };
+        let days = shifted.div_euclid(86_400);
+        let rem = shifted.rem_euclid(86_400);
+        let base = at(2026, 11, 1, 0, 0);
+        assert_eq!(days, (DAY / 86_400), "the test stays on that day");
+        Some(Civil {
+            hour: (rem / 3600) as u32,
+            minute: (rem % 3600 / 60) as u32,
+            ..base
+        })
+    }
+
+    fn fall_back_unlocal(c: Civil) -> Option<i64> {
+        const DAY: i64 = 1_793_491_200;
+        let t = DAY + i64::from(c.hour) * 3600 + i64::from(c.minute) * 60;
+        // 02:00 and later are after the repeated hour.
+        Some(if c.hour >= 2 { t + 3600 } else { t })
+    }
+
+    #[test]
+    fn the_repeated_hour_does_not_give_a_time_in_the_past() {
+        const DAY: i64 = 1_793_491_200;
+        assert_eq!(DAY % 86_400, 0);
+        let cron = Cron::parse("* * * * *").unwrap();
+        // 01:30 on the second pass (wall clock 02:30 UTC).
+        let now = UNIX_EPOCH + Duration::from_secs((DAY + 2 * 3600 + 30 * 60) as u64);
+        let at = cron
+            .next_time_in(now, fall_back_local, fall_back_unlocal)
+            .unwrap();
+        assert!(at > now, "{at:?} is not after {now:?}");
+        assert_eq!(
+            at.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64,
+            DAY + 3 * 3600,
+            "the first minute after the repeated hour"
+        );
     }
 
     #[test]
