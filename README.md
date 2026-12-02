@@ -552,6 +552,10 @@ fleet action run git-worktree.new-agent slug=try-it -- claude
 
 `run <workflow>.<action> [key=value]… [-- argv…] [--json]`: a bare key sets a bool, `labels=k=v` repeats, durations take `ms`, `s`, `m` or `h`, and the words after `--` fill the action's `argv` param. Tables print as aligned columns and diffs as unified diffs. Exit 0 on success, 1 when refused, 3 when forbidden. `fleet action ls --json` shows each action's params.
 
+### Actions as MCP tools: `fleet mcp`
+
+`fleet mcp` is a stdio MCP server that offers the actions agents may call (those whose callers include agents) as tools, one tool per action, named as the action (`projects.ls`, `git-worktree.new-agent`). Add it to an agent's MCP config, for example `claude mcp add fleet -e 'FLEET_AGENT_TOKEN=${FLEET_AGENT_TOKEN}' -- fleet mcp` (pass the token through: a client that starts servers outside the agent's session with a scrubbed env would otherwise make it the user's). It runs as the agent that starts it, so a tool call is that agent's `fleet action run`: its scope, quotas and role apply, and a refusal or `forbidden:` comes back as a tool error. User-only actions are never tools, and user-only params are left out of each tool's schema ([ADR 0188](docs/decisions/0188-fleet-mcp.md)).
+
 ### Run a program or read a file on the node: `fleet node` (user only)
 
 ```sh
