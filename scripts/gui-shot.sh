@@ -27,7 +27,8 @@
 #   --no-build         use the binaries already built
 #
 # Exit codes: 0 shot written; 3 fleet-gui could not connect; 4 no frame
-# within 30 s (locked screen, sleeping display); 5 capture failed; 1 other.
+# within 30 s (locked screen, sleeping display); 5 capture failed; 64 usage;
+# otherwise the failing step's code. Paths must not contain spaces.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -91,7 +92,9 @@ cleanup() {
     rm -rf "$scratch"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ -z "$state_dir" ]; then
   # Short: the socket path must fit in sun_path (104 bytes).
@@ -121,7 +124,13 @@ if [ -z "$state_dir" ]; then
       printf '  \033[32m✓\033[0m read the issue\n  \033[33m…\033[0m spawning a helper\n'
       '$FLEET_BIN' --state-dir '$state_dir' spawn --name helper -- sh -c 'echo helper: reviewing; sleep 600' >/dev/null
       sleep 600" >/dev/null
-    sleep 0.3
+    # Wait for helper, so the ids stay 1-4 in this order.
+    i=0
+    until $FLEET ls 2>/dev/null | grep -q helper; do
+      i=$((i + 1))
+      [ $i -le 100 ] || { echo "gui-shot: fixture helper did not start" >&2; exit 1; }
+      sleep 0.1
+    done
     $FLEET spawn --name asker -- sh -c "
       echo 'asker: needs a decision'
       '$FLEET_BIN' --state-dir '$state_dir' report waiting \

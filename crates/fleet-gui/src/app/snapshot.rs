@@ -13,9 +13,11 @@
 //! Like bench mode, the window floats above other apps' windows on every
 //! Space (an occluded window presents no frames), the connect sheet never
 //! shows (a failed connect exits [`EXIT_NO_FLEETD`]), and a shot not taken
-//! within [`WATCHDOG`] exits [`EXIT_TIMEOUT`]. A failed capture or write
-//! exits [`EXIT_CAPTURE`]. The app exits without its quit handler, so
-//! nothing of this launch (window, panes, the overrides) is saved.
+//! within [`WATCHDOG`], or with the screen locked or the display asleep
+//! (the shot would be blank), exits [`EXIT_TIMEOUT`]. A failed capture or write
+//! exits [`EXIT_CAPTURE`]. Nothing of this launch (panes, the overrides)
+//! is saved: `AppState::save_now` writes nothing in snapshot mode, and the
+//! app exits without its quit handler.
 
 use std::ffi::{c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -32,7 +34,7 @@ use crate::core::snapshot::Snapshot;
 pub const EXIT_NO_FLEETD: i32 = 3;
 pub const EXIT_TIMEOUT: i32 = 4;
 pub const EXIT_CAPTURE: i32 = 5;
-/// A shot not taken this long after launch gives up.
+/// A shot not taken this long (plus the settle time) after launch gives up.
 pub const WATCHDOG: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
 
@@ -41,11 +43,12 @@ static LISTED: AtomicBool = AtomicBool::new(false);
 
 /// Snapshot mode for this launch; arms the watchdog. Call once at launch.
 pub fn init(spec: Snapshot) {
+    let limit = WATCHDOG + spec.settle;
     let _ = SPEC.set(spec);
-    std::thread::spawn(|| {
-        std::thread::sleep(WATCHDOG);
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
         eprintln!(
-            "fleet-gui: snapshot not taken within {WATCHDOG:?} (no frame presented? a locked screen or a sleeping display draws none)"
+            "fleet-gui: snapshot not taken within {limit:?} (no frame presented? a locked screen or a sleeping display draws none)"
         );
         std::process::exit(EXIT_TIMEOUT);
     });
@@ -103,14 +106,21 @@ pub fn connected(cx: &mut App) {
             });
         }
         cx.background_executor().timer(spec.settle).await;
-        let _ = handle.update(cx, |_, window, _| match capture(window, &spec.path) {
-            Ok((w, h)) => {
-                println!("{} {w}x{h}", spec.path.display());
-                std::process::exit(0);
+        let _ = handle.update(cx, |_, window, _| {
+            // SAFETY: plain CoreGraphics / CoreFoundation queries.
+            if let Some(why) = unsafe { ffi::screen_unavailable() } {
+                eprintln!("fleet-gui: snapshot: {why}: the window draws nothing to capture");
+                std::process::exit(EXIT_TIMEOUT);
             }
-            Err(e) => {
-                eprintln!("fleet-gui: snapshot: {e}");
-                std::process::exit(EXIT_CAPTURE);
+            match capture(window, &spec.path) {
+                Ok((w, h)) => {
+                    println!("{} {w}x{h}", spec.path.display());
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("fleet-gui: snapshot: {e}");
+                    std::process::exit(EXIT_CAPTURE);
+                }
             }
         });
     })
@@ -168,6 +178,8 @@ mod ffi {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFBooleanGetValue(b: *const c_void) -> bool;
         fn CFStringCreateWithCString(
             alloc: *const c_void,
             s: *const c_char,
@@ -185,6 +197,9 @@ mod ffi {
     unsafe extern "C" {
         fn CGImageGetWidth(image: *const c_void) -> usize;
         fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayIsAsleep(display: u32) -> u32;
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
     }
 
     #[link(name = "ImageIO", kind = "framework")]
@@ -217,6 +232,34 @@ mod ffi {
         // SAFETY: the symbol, when present, has this C signature.
         let sym = unsafe { libc::dlsym(handle, c"CGWindowListCreateImage".as_ptr()) };
         (!sym.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, CreateImage>(sym) })
+    }
+
+    /// Why nothing on screen draws now (a locked screen, a sleeping
+    /// display): the capture would be blank.
+    pub(super) unsafe fn screen_unavailable() -> Option<&'static str> {
+        if unsafe { CGDisplayIsAsleep(CGMainDisplayID()) } != 0 {
+            return Some("the display is asleep");
+        }
+        let session = unsafe { CGSessionCopyCurrentDictionary() };
+        if session.is_null() {
+            return None;
+        }
+        let key = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), c"CGSSessionScreenIsLocked".as_ptr(), UTF8)
+        };
+        // Present (and true) only while locked; owned by the dictionary.
+        let value = if key.is_null() {
+            std::ptr::null()
+        } else {
+            unsafe { CFDictionaryGetValue(session, key) }
+        };
+        let locked = !value.is_null() && unsafe { CFBooleanGetValue(value) };
+        for cf in [key, session] {
+            if !cf.is_null() {
+                unsafe { CFRelease(cf) };
+            }
+        }
+        locked.then_some("the screen is locked")
     }
 
     pub(super) unsafe fn write_window_png(
