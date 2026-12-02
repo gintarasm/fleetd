@@ -155,6 +155,8 @@ pub trait Host: Send + Sync {
     }
     /// Writes `text` to the mailbox of `agent`, an agent in the caller's
     /// scope, as `fleet message` does (capability `message`, ADR 0183).
+    /// [`crate::Checked`] refuses an agent [`Host::list_agents`] does not
+    /// list before this is called.
     fn message(&self, agent: u64, text: String) -> BoxFuture<'_, HostResult<()>> {
         let _ = (agent, text);
         unsupported("message")

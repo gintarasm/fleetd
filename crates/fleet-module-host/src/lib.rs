@@ -9,6 +9,7 @@
 //! compiled on its module's first call, and the epoch ticker runs only
 //! while a call is in flight (spec §7: no modules called, no work).
 
+mod budget;
 mod convert;
 mod engine;
 mod wasm;

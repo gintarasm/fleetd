@@ -245,17 +245,11 @@ async fn an_infinite_loop_hits_the_timeout_and_the_daemon_stays_responsive() {
         call_timeout: Duration::from_millis(300),
         ..Limits::default()
     };
-    let reg = registry(fixture(&[], limits));
+    let module = Arc::new(fixture(&[], limits));
+    // Compile first: a compile counts against the first call's deadline.
+    module.prepare().await.unwrap();
+    let reg = registry_of(Arc::clone(&module));
     let host = TestHost::new(Caller::User);
-    // Compile first, so the timing below is the loop's.
-    run(
-        &reg,
-        &host,
-        "fixture.outcome",
-        [("kind".to_string(), string("done"))].into(),
-    )
-    .await
-    .unwrap();
 
     let ticks = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&ticks);
@@ -358,4 +352,102 @@ fn only_a_wasm_package_makes_a_wasm_module() {
         .err()
         .unwrap();
     assert!(e.contains("fixture") && e.contains("wasm"), "{e}");
+}
+
+#[tokio::test]
+async fn message_reaches_only_agents_in_the_callers_scope() {
+    let host = TestHost::new(Caller::User);
+    let reg = registry(fixture(&["message"], Limits::default()));
+    let agent = |id: i64| {
+        [(
+            "agent".to_string(),
+            ParamValue {
+                value: Some(Value::Int(id)),
+            },
+        )]
+        .into()
+    };
+    let r = run(&reg, &host, "fixture.message", agent(8)).await;
+    assert!(is_forbidden(&r, "agent 8"), "{r:?}");
+    assert!(host.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_spawned_outcome_names_only_an_agent_the_call_spawned() {
+    let host = TestHost::new(Caller::User);
+    let reg = registry(fixture(&["spawn"], Limits::default()));
+    let r = run(&reg, &host, "fixture.forge", HashMap::new()).await;
+    match &r {
+        Err(ActionError::Failed(m)) => {
+            assert!(m.contains("agent 99") && m.contains("did not spawn"), "{m}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // The agent is reported as the host returned it, not as the guest
+    // rewrote it.
+    let out = run(&reg, &host, "fixture.spawn", HashMap::new())
+        .await
+        .unwrap();
+    let Outcome::Spawned(s) = out else {
+        panic!("{out:?}")
+    };
+    let agent = s.agent.unwrap();
+    assert_eq!((agent.id, agent.program.as_str()), (42, "claude"));
+    assert!(agent.labels.is_empty());
+    assert_eq!(s.message, "started");
+}
+
+#[tokio::test]
+async fn a_call_waiting_in_a_host_call_times_out_too() {
+    let limits = Limits {
+        call_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let host = TestHost::new(Caller::User);
+    let module = Arc::new(fixture(&["exec:hang"], limits));
+    module.prepare().await.unwrap();
+    let reg = registry_of(module);
+    let started = Instant::now();
+    let r = run(
+        &reg,
+        &host,
+        "fixture.try-exec",
+        [("program".to_string(), string("hang"))].into(),
+    )
+    .await;
+    match &r {
+        Err(ActionError::Failed(m)) => assert!(m.contains("timed out after 300ms"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        run(&reg, &host, "fixture.storage", HashMap::new())
+            .await
+            .map(|_| ()),
+        Err(ActionError::Forbidden(
+            "the module did not declare the capability `storage:own`".into()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_component_importing_wasi_fails_naming_the_import() {
+    let package =
+        fleet_module::package::parse(&manifest(&[]), &[fleet_module::package::LOCAL_NODE]).unwrap();
+    let wasm = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/imports-wasi.wasm"
+    ))
+    .unwrap();
+    let reg = registry(WasmModule::new(package, wasm, Limits::default()).unwrap());
+    let host = TestHost::new(Caller::User);
+    let r = run(&reg, &host, "fixture.notify", HashMap::new()).await;
+    match &r {
+        Err(ActionError::Failed(m)) => assert!(
+            m.starts_with("module fixture: cannot load fixture.wasm")
+                && m.contains("wasi:cli/environment"),
+            "{m}"
+        ),
+        other => panic!("{other:?}"),
+    }
 }

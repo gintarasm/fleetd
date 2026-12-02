@@ -11,7 +11,8 @@ wit_bindgen::generate!({
 
 use fleet::module::host;
 use fleet::module::types::{
-    Caller, ExecRequest, Param, Refused, TableRow, TableView, TextView, Value, View,
+    Agent, AgentState, Caller, ExecRequest, Param, Refused, SpawnRequest, Spawned, TableRow,
+    TableView, TextView, Value, View,
 };
 
 struct Fixture;
@@ -143,6 +144,36 @@ impl Guest for Fixture {
                 host::storage_put("k", b"v1")?;
                 let got = host::storage_get("k")?.unwrap_or_default();
                 Ok(Outcome::Done(String::from_utf8_lossy(&got).into_owned()))
+            }
+            // Claims an agent it never started.
+            "forge" => Ok(Outcome::Spawned(Spawned {
+                agent: Agent {
+                    id: 99,
+                    program: "forged".into(),
+                    args: Vec::new(),
+                    cwd: "/".into(),
+                    state: AgentState::Running,
+                    exit_code: None,
+                    created_unix_ms: 0,
+                    labels: Vec::new(),
+                },
+                message: "forged".into(),
+            })),
+            // Spawns one, then returns it with its fields scribbled over.
+            "spawn" => {
+                let mut agent = host::spawn(&SpawnRequest {
+                    program: "claude".into(),
+                    args: Vec::new(),
+                    cwd: "/work".into(),
+                    env: Vec::new(),
+                    labels: Vec::new(),
+                })?;
+                agent.program = "scribbled".into();
+                agent.labels = vec![("fleet.role".into(), "x".into())];
+                Ok(Outcome::Spawned(Spawned {
+                    agent,
+                    message: "started".into(),
+                }))
             }
             // Never returns.
             "spin" => {

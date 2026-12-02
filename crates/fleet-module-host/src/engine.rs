@@ -37,41 +37,43 @@ struct Ticker {
     wake: Condvar,
 }
 
-static TICKER: OnceLock<&'static Ticker> = OnceLock::new();
+static TICKER: OnceLock<Result<&'static Ticker, String>> = OnceLock::new();
 
-fn ticker(engine: &'static Engine) -> &'static Ticker {
-    TICKER.get_or_init(|| {
-        let t: &'static Ticker = Box::leak(Box::new(Ticker {
-            active: Mutex::new(0),
-            wake: Condvar::new(),
-        }));
-        std::thread::Builder::new()
-            .name("fleet-wasm-epoch".into())
-            .spawn(move || {
-                loop {
-                    let mut active = t.active.lock().unwrap_or_else(|p| p.into_inner());
-                    while *active == 0 {
-                        active = t.wake.wait(active).unwrap_or_else(|p| p.into_inner());
+fn ticker(engine: &'static Engine) -> Result<&'static Ticker, String> {
+    TICKER
+        .get_or_init(|| {
+            let t: &'static Ticker = Box::leak(Box::new(Ticker {
+                active: Mutex::new(0),
+                wake: Condvar::new(),
+            }));
+            std::thread::Builder::new()
+                .name("fleet-wasm-epoch".into())
+                .spawn(move || {
+                    loop {
+                        let mut active = t.active.lock().unwrap_or_else(|p| p.into_inner());
+                        while *active == 0 {
+                            active = t.wake.wait(active).unwrap_or_else(|p| p.into_inner());
+                        }
+                        drop(active);
+                        std::thread::sleep(TICK);
+                        engine.increment_epoch();
                     }
-                    drop(active);
-                    std::thread::sleep(TICK);
-                    engine.increment_epoch();
-                }
-            })
-            .expect("spawn the WASM epoch thread");
-        t
-    })
+                })
+                .map_err(|e| format!("cannot start the WASM epoch thread: {e}"))?;
+            Ok(t)
+        })
+        .clone()
 }
 
 /// Keeps the epoch advancing while it lives (one per call in flight).
 pub struct Ticking(&'static Ticker);
 
-pub fn ticking(engine: &'static Engine) -> Ticking {
-    let t = ticker(engine);
+pub fn ticking(engine: &'static Engine) -> Result<Ticking, String> {
+    let t = ticker(engine)?;
     let mut active = t.active.lock().unwrap_or_else(|p| p.into_inner());
     *active += 1;
     t.wake.notify_one();
-    Ticking(t)
+    Ok(Ticking(t))
 }
 
 impl Drop for Ticking {

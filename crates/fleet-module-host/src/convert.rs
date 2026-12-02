@@ -438,7 +438,12 @@ impl host::Host for State {
             labels: labels_from_wit(req.labels),
             ..Default::default()
         };
-        answer(self.ask(move |h| h.spawn(req)).await, agent_to_wit)
+        let agent = self
+            .ask(move |h| h.spawn(req))
+            .await?
+            .map_err(error_to_wit)?;
+        self.spawned.push(agent.clone());
+        Ok(agent_to_wit(agent))
     }
 
     async fn check_spawn(&mut self) -> Result<(), wit::Error> {

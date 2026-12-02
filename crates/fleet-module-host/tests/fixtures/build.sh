@@ -11,3 +11,5 @@ wasm-tools component new \
     "$target/wasm32-unknown-unknown/release/fleet_module_fixture.wasm" \
     -o "$here/fixture.wasm"
 wasm-tools validate --features component-model "$here/fixture.wasm"
+# A component importing WASI, which the host must refuse to load.
+wasm-tools parse "$here/imports-wasi.wat" -o "$here/imports-wasi.wasm"

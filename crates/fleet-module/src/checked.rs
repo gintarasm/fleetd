@@ -228,10 +228,19 @@ impl Host for Checked<'_> {
         } else {
             Err("the module did not declare the capability `message`".into())
         };
-        match self.admit(false, allowed) {
-            Ok(()) => self.inner.message(agent, text),
-            Err(e) => refused(e),
+        if let Err(e) = self.admit(false, allowed) {
+            return refused(e);
         }
+        // Only an agent the caller may see, whatever the inner host does.
+        Box::pin(async move {
+            let visible = self.inner.list_agents(Labels::new()).await?;
+            if !visible.iter().any(|a| a.id == agent) {
+                return Err(ActionError::forbidden(format!(
+                    "agent {agent} is not in the caller's scope"
+                )));
+            }
+            self.inner.message(agent, text).await
+        })
     }
 
     /// Starts something new (another action), so it stays cancelled.
@@ -446,13 +455,19 @@ mod tests {
         assert!(is_forbidden(host.run_action(run("k8s.pods")).await));
         assert!(fake.calls().is_empty());
 
+        let fake = FakeHost::new(Caller::User).with_agents(vec![crate::fake::agent(2, "two")]);
         let some = manifest(&["notify", "message", "action:k8s.pods"]);
         let host = Checked::new(&fake, &some, CancelFlag::default());
         assert!(host.notify("t".into(), "b".into()).await.is_ok());
         assert!(host.message(2, "hi".into()).await.is_ok());
+        // An agent outside the caller's scope is refused here.
+        assert!(is_forbidden(host.message(3, "hi".into()).await));
         assert!(host.run_action(run("k8s.pods")).await.is_ok());
         assert!(is_forbidden(host.run_action(run("k8s.exec")).await));
-        assert_eq!(fake.calls(), ["notify t", "message 2 hi", "run k8s.pods"]);
+        assert_eq!(
+            fake.calls(),
+            ["notify t", "list", "message 2 hi", "list", "run k8s.pods"]
+        );
     }
 
     #[tokio::test]

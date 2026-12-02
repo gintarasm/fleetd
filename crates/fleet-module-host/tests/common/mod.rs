@@ -77,6 +77,12 @@ params = [{{ key = "program", kind = "string", required = true }}]
 name = "fixture.storage"
 
 [[core.actions]]
+name = "fixture.forge"
+
+[[core.actions]]
+name = "fixture.spawn"
+
+[[core.actions]]
 name = "fixture.spin"
 
 [[core.actions]]
@@ -97,6 +103,10 @@ pub fn fixture(caps: &[&str], limits: Limits) -> WasmModule {
 
 pub fn registry(module: WasmModule) -> Registry {
     Registry::new(vec![Arc::new(module)]).unwrap()
+}
+
+pub fn registry_of(module: Arc<WasmModule>) -> Registry {
+    Registry::new(vec![module]).unwrap()
 }
 
 /// Records every call; answers from canned data.
@@ -143,6 +153,9 @@ impl Host for TestHost {
     }
     fn exec(&self, req: ExecRequest) -> BoxFuture<'_, HostResult<ExecOutput>> {
         self.record(format!("exec {}", req.argv.join(" ")));
+        if req.argv[0] == "hang" {
+            return Box::pin(std::future::pending());
+        }
         ready(Ok(ExecOutput {
             exit_code: Some(0),
             stdout: b"out".to_vec(),
@@ -159,7 +172,13 @@ impl Host for TestHost {
     }
     fn spawn(&self, req: SpawnAgent) -> BoxFuture<'_, HostResult<AgentInfo>> {
         self.record(format!("spawn {}", req.program));
-        ready(Ok(AgentInfo::default()))
+        ready(Ok(AgentInfo {
+            id: 42,
+            program: req.program,
+            cwd: req.cwd,
+            state: AgentState::Running as i32,
+            ..Default::default()
+        }))
     }
     fn check_spawn(&self) -> BoxFuture<'_, HostResult<()>> {
         ready(Ok(()))
