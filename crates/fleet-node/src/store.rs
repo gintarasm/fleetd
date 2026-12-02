@@ -8,8 +8,9 @@ use rusqlite::{Connection, OptionalExtension};
 
 /// Identity took 8 (spec "Waves"); the mailbox (M3-E) 9, leases 10 (ADR 0077),
 /// the status report 11 (ADR 0075), workflow state 13 (ADR 0092), role
-/// snapshots 14 (ADR 0133), workflow state renamed module state 15 (ADR 0180).
-const SCHEMA_VERSION: i64 = 15;
+/// snapshots 14 (ADR 0133), workflow state renamed module state 15 (ADR 0180),
+/// installed modules 16 (ADR 0182).
+const SCHEMA_VERSION: i64 = 16;
 
 mod mailbox;
 use mailbox::{MAILBOX_DDL, QUESTION_DDL};
@@ -18,7 +19,10 @@ use module_kv::{LEGACY_WORKFLOW_KV_DDL, MODULE_KV_DDL, MOVE_TO_MODULE_KV};
 mod agent_roles;
 use agent_roles::AGENT_ROLES_DDL;
 pub use agent_roles::RoleRow;
+mod modules;
 pub use module_kv::{KV_MAX_KEY_BYTES, KV_MAX_KEYS, KV_MAX_VALUE_BYTES};
+use modules::MODULES_DDL;
+pub use modules::ModuleRecord;
 
 /// An agent's labels (ADR 0025); the node validates them.
 pub type Labels = HashMap<String, String>;
@@ -356,10 +360,20 @@ impl Store {
                  COMMIT;"
             ))?;
         }
+        if version < 16 {
+            // v16: installed modules (ADR 0182). The DDL must match
+            // `create_latest`'s.
+            self.conn.execute_batch(&format!(
+                "BEGIN;
+                 {MODULES_DDL}
+                 PRAGMA user_version = 16;
+                 COMMIT;"
+            ))?;
+        }
         Ok(())
     }
 
-    /// The latest schema for a new DB; the same tables the v1 -> ... -> v15
+    /// The latest schema for a new DB; the same tables the v1 -> ... -> v16
     /// migrations produce.
     fn create_latest(&self) -> rusqlite::Result<()> {
         self.conn.execute_batch(&format!(
@@ -391,7 +405,8 @@ impl Store {
              {QUESTION_DDL}
              {MODULE_KV_DDL}
              {AGENT_ROLES_DDL}
-             PRAGMA user_version = 15;
+             {MODULES_DDL}
+             PRAGMA user_version = 16;
              COMMIT;"
         ))
     }
@@ -891,8 +906,8 @@ mod tests {
     }
 
     #[test]
-    fn schema_is_v15() {
-        assert_eq!(SCHEMA_VERSION, 15);
+    fn schema_is_v16() {
+        assert_eq!(SCHEMA_VERSION, 16);
     }
 
     #[test]
@@ -1005,7 +1020,7 @@ mod tests {
         let (_d, p, s) = open_tmp();
         drop(s);
         let c = Connection::open(&p).unwrap();
-        c.execute_batch("DROP TABLE agent_roles; DROP TABLE module_kv; ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state; ALTER TABLE agents DROP COLUMN reported_message; ALTER TABLE agents DROP COLUMN reported_unix_ms; DROP TABLE leases; DROP TABLE messages; DROP TABLE inbox_marks; PRAGMA user_version = 8;")
+        c.execute_batch("DROP TABLE agent_roles; DROP TABLE module_kv; DROP TABLE modules; ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state; ALTER TABLE agents DROP COLUMN reported_message; ALTER TABLE agents DROP COLUMN reported_unix_ms; DROP TABLE leases; DROP TABLE messages; DROP TABLE inbox_marks; PRAGMA user_version = 8;")
             .unwrap();
         drop(c);
         let s = Store::open(&p).unwrap();
@@ -1090,7 +1105,7 @@ mod tests {
         conn.execute_batch(
             "DROP TABLE agent_tokens;
              DROP TABLE agent_roles;
-             DROP TABLE module_kv;
+             DROP TABLE module_kv; DROP TABLE modules;
              ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state;
              ALTER TABLE agents DROP COLUMN reported_message;
              ALTER TABLE agents DROP COLUMN reported_unix_ms;
@@ -1376,6 +1391,7 @@ mod tests {
             "inbox_marks",
             "agent_roles",
             "module_kv",
+            "modules",
             "sqlite_sequence",
         ] {
             for pragma in ["table_info", "foreign_key_list", "index_list"] {
@@ -1552,7 +1568,7 @@ mod tests {
         conn.execute_batch(
             "DROP TABLE agent_tokens;
              DROP TABLE agent_roles;
-             DROP TABLE module_kv;
+             DROP TABLE module_kv; DROP TABLE modules;
              ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state;
              ALTER TABLE agents DROP COLUMN reported_message;
              ALTER TABLE agents DROP COLUMN reported_unix_ms;
@@ -1579,7 +1595,7 @@ mod tests {
         drop(s);
         let c = Connection::open(&p).unwrap();
         c.execute_batch(&format!(
-            "DROP TABLE agent_roles; DROP TABLE module_kv; {LEGACY_WORKFLOW_KV_DDL} PRAGMA user_version = 13;"
+            "DROP TABLE agent_roles; DROP TABLE module_kv; DROP TABLE modules; {LEGACY_WORKFLOW_KV_DDL} PRAGMA user_version = 13;"
         ))
         .unwrap();
         drop(c);

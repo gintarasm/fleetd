@@ -51,6 +51,7 @@ use crate::wait;
 
 pub(crate) mod action;
 pub(crate) mod lease;
+mod module;
 pub(crate) mod role;
 mod stamp;
 
@@ -843,6 +844,31 @@ impl Connection {
             // Boxed: kept out of every request's future.
             Some(request::Kind::SpawnRole(r)) => {
                 return Box::pin(self.spawn_role(req.id, *r)).await;
+            }
+            // Installed modules (ADR 0182): the user's only; boxed, kept
+            // out of every request's future.
+            Some(request::Kind::ModuleList(_)) => {
+                Box::pin(module::list(&self.node, &self.shared.state_dir)).await
+            }
+            Some(request::Kind::ModuleAdd(r)) => {
+                Box::pin(module::add(&self.node, &self.shared.state_dir, r)).await
+            }
+            Some(request::Kind::ModuleUpdate(r)) => {
+                Box::pin(module::update(&self.node, &self.shared.state_dir, r)).await
+            }
+            Some(request::Kind::ModuleRemove(r)) => {
+                Box::pin(module::remove(&self.node, &self.shared.state_dir, r)).await
+            }
+            Some(request::Kind::ModuleEnable(r)) => {
+                let dir = &self.shared.state_dir;
+                Box::pin(module::set_enabled(&self.node, dir, r.name, true)).await
+            }
+            Some(request::Kind::ModuleDisable(r)) => {
+                let dir = &self.shared.state_dir;
+                Box::pin(module::set_enabled(&self.node, dir, r.name, false)).await
+            }
+            Some(request::Kind::ModuleReload(r)) => {
+                Box::pin(module::reload(&self.node, &self.shared.state_dir, r)).await
             }
         };
         self.respond(req.id, kind).await

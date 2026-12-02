@@ -368,6 +368,15 @@ pub(crate) async fn refusal(scope: &Scope, a: u64, kind: &Option<request::Kind>)
         // The handler checks the role's `spawnable_by` against the caller
         // and then spawns as `Spawn` does (narrowing, quotas, approval).
         Kind::SpawnRole(_) => return None,
+        // Only the user manages modules (ADR 0180 §4, 0182): installing
+        // one trusts its code, and listing one shows its pins.
+        Kind::ModuleList(_)
+        | Kind::ModuleAdd(_)
+        | Kind::ModuleUpdate(_)
+        | Kind::ModuleRemove(_)
+        | Kind::ModuleEnable(_)
+        | Kind::ModuleDisable(_)
+        | Kind::ModuleReload(_) => return Some(forbidden("only the user manages modules")),
     };
     for id in targets {
         if !scope.sees(id).await {
@@ -442,8 +451,10 @@ pub(crate) mod tests {
     use super::*;
     use fleet_proto::{
         AnswerQuestion, Attach, DecideSpawn, Exec, ForgetAgents, KillAgent, ListDir,
-        ListMessageEdges, ListPendingSpawns, ReadFile, ReadHistory, ReadLogs, Resize, RestartAgent,
-        RestartDaemon, SearchOutput, SendInput, SetLabels, SpawnAgent, StopLogs, Wait,
+        ListMessageEdges, ListPendingSpawns, ModuleAdd, ModuleDisable, ModuleEnable, ModuleList,
+        ModuleReload, ModuleRemove, ModuleUpdate, ReadFile, ReadHistory, ReadLogs, Resize,
+        RestartAgent, RestartDaemon, SearchOutput, SendInput, SetLabels, SpawnAgent, StopLogs,
+        Wait,
     };
     use request::Kind;
 
@@ -515,6 +526,13 @@ pub(crate) mod tests {
             Kind::Exec(Exec::default().into()),
             Kind::ReadFile(ReadFile::default()),
             Kind::ListDir(ListDir::default()),
+            Kind::ModuleList(ModuleList::default()),
+            Kind::ModuleAdd(ModuleAdd::default()),
+            Kind::ModuleUpdate(ModuleUpdate::default()),
+            Kind::ModuleRemove(ModuleRemove::default()),
+            Kind::ModuleEnable(ModuleEnable::default()),
+            Kind::ModuleDisable(ModuleDisable::default()),
+            Kind::ModuleReload(ModuleReload::default()),
         ]
     }
 
