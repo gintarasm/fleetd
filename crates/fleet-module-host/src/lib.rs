@@ -1,0 +1,18 @@
+//! Hosts for modules' code (ADR 0180, 0183): a package whose `[core]`
+//! names a `wasm` component runs here, on wasmtime, as a
+//! [`fleet_module::Module`]. The registry validates each call and hands
+//! the module its checked host, so every host call the guest makes is
+//! held to the module's capabilities, exactly as a built-in's are.
+//!
+//! Nothing here runs until a WASM action is called: the wasmtime
+//! [`Engine`](wasmtime::Engine) is made on first use, each component is
+//! compiled on its module's first call, and the epoch ticker runs only
+//! while a call is in flight (spec §7: no modules called, no work).
+
+mod budget;
+mod convert;
+mod engine;
+mod wasm;
+
+pub use engine::engine_started;
+pub use wasm::{Limits, WasmModule};
