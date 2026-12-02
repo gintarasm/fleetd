@@ -10,7 +10,7 @@
 use fleet_proto::action_result::Outcome;
 use fleet_proto::param_value::Value;
 use fleet_proto::view::Kind as ViewKind;
-use fleet_proto::{ActionDone, ActionSpec, ParamKind, TextView, View};
+use fleet_proto::{ActionDone, ActionSpec, ParamKind, ParamSpec, TextView, View};
 
 use super::caps::{Piece, pieces};
 use super::manifest::{ActionRun, Package};
@@ -219,6 +219,10 @@ impl Module for ManifestModule {
             .filter(|a| matches!(a.run, Some(ActionRun::Run(_))))
             .map(|a| a.spec.clone())
             .collect()
+    }
+
+    fn settings(&self) -> Vec<ParamSpec> {
+        self.package.core.settings.clone()
     }
 
     fn run<'a>(

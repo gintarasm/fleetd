@@ -7,10 +7,10 @@
 //! A built-in with its own parser (git-worktree, for its `repos` tables)
 //! declares no settings and does not ask.
 //!
-//! TODO(slice 4): a save of the settings reloads the module (spec §2).
-//! The live registry does not exist yet; until then the file is read on
-//! each call, so a change shows at the module's next
-//! [`crate::Host::settings`].
+//! The daemon reads them when it builds its live registry (slice 4), once
+//! per build, and a save of `config.toml` rebuilds it (spec §2): calls in
+//! flight keep the settings they started with, the next call sees the
+//! new ones.
 
 use std::collections::BTreeMap;
 

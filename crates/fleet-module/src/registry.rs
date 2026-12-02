@@ -13,6 +13,9 @@ use crate::host::{BoxFuture, Caller, Host, HostResult, Labels, Storage};
 use crate::manifest::Manifest;
 use crate::params::{Params, validate};
 
+mod live;
+pub use live::Live;
+
 /// What an action returns when it does not fail: `done`, `spawned`, a
 /// `view` or an overridable `refused`.
 pub type ActionOutcome = Outcome;
