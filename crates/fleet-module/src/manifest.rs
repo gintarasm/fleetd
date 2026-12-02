@@ -102,9 +102,33 @@ pub fn plain_absolute(path: &str) -> bool {
     path.starts_with('/') && !path.split('/').any(|c| c == ".." || c == ".")
 }
 
+/// As a manifest writes it: `Capability::parse(&c.to_string()) == Ok(c)`.
+impl std::fmt::Display for Capability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Capability::Exec(b) => write!(f, "exec:{b}"),
+            Capability::FsRead(p) => write!(f, "fs:read:{p}"),
+            Capability::Spawn => f.write_str("spawn"),
+            Capability::Labels(p) => write!(f, "labels:{p}"),
+            Capability::StorageOwn => f.write_str("storage:own"),
+            Capability::Stamp(k) => write!(f, "stamp:{k}"),
+            Capability::Action(p) => write!(f, "action:{p}"),
+            Capability::UiPane => f.write_str("ui:pane"),
+            Capability::Notify => f.write_str("notify"),
+            Capability::Net(h) => write!(f, "net:{h}"),
+        }
+    }
+}
+
 impl Capability {
     pub fn parse(s: &str) -> Result<Capability, String> {
         let bad = || Err(format!("unknown or malformed capability {s:?}"));
+        // Printable ASCII only: a capability is shown for approval and
+        // stored, so it may not hide a newline, a control or a bidi
+        // character (ADR 0182).
+        if !s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return bad();
+        }
         if s == "spawn" {
             return Ok(Capability::Spawn);
         }
@@ -280,6 +304,39 @@ mod tests {
 
     fn manifest(caps: &[&str]) -> Manifest {
         Manifest::parse(caps).unwrap()
+    }
+
+    #[test]
+    fn capabilities_are_printable_ascii() {
+        for bad in [
+            "fs:read:/tmp\nexec:*",
+            "exec:x\rspawn",
+            "exec:g\u{202e}h",
+            "fs:read:/caf\u{e9}",
+            "exec:a\tb",
+        ] {
+            assert!(Capability::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Capability::parse("fs:read:/Users/A B").is_ok());
+    }
+
+    #[test]
+    fn capabilities_print_as_written() {
+        for s in [
+            "exec:git",
+            "exec:*",
+            "fs:read:/home/x",
+            "spawn",
+            "labels:git.",
+            "storage:own",
+            "stamp:project",
+            "action:k8s.*",
+            "ui:pane",
+            "notify",
+            "net:*.example.com:443",
+        ] {
+            assert_eq!(Capability::parse(s).unwrap().to_string(), s);
+        }
     }
 
     #[test]

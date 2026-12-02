@@ -41,6 +41,7 @@ fn main() {
         .boxed(".fleet.v1.Request.kind.spawn_role")
         .boxed(".fleet.v1.Response.kind.role_list")
         .boxed(".fleet.v1.Response.kind.role_detail")
+        .boxed(".fleet.v1.Response.kind.module_plan")
         .compile_fds(fds)
         .expect("generate prost types");
     println!("cargo:rerun-if-changed=proto/fleet.proto");
