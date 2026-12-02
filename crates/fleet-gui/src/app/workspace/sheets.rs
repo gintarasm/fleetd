@@ -713,7 +713,7 @@ impl Workspace {
                 return;
             }
             SheetEvent::SaveAsRole(draft) => {
-                let draft = draft.clone();
+                let draft = SaveDraft::clone(draft);
                 self.close_modal(window, cx);
                 self.open_save_role(draft, window, cx);
                 return;

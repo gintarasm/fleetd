@@ -712,12 +712,12 @@ Not yet verified by hand: connecting to a remote host over ssh, the "Start fleet
 
 [Roles](#roles) replace the old presets. The list is the connected daemon's, so over ssh you see the remote host's roles. With a daemon too old for roles, the GUI falls back to its own `[[gui.presets]]` and the programs on `PATH`. Design: [0135](docs/decisions/0135-m4b-gui-roles.md).
 
-- **New agent** has a button per role. A selected role shows its command, a field for each var (all are needed to spawn), Prompt, Name, extra Labels, the folder and New worktree. Prompt is a text box: Return adds a line and `cmd-return` spawns. A local folder must exist (`~` works); a remote one cannot start with `~`. **Edit as command** copies the command and labels into a plain spawn, with no role.
+- **New agent** has a button per role. A selected role shows its command, a field for each var (all are needed to spawn), a button for each of its [`models`](docs/decisions/0170-role-models.md) (the first is the default), Prompt, Name, extra Labels, the folder and New worktree. Prompt is a text box: Return adds a line and `cmd-return` spawns. A local folder must exist (`~` works); a remote one cannot start with `~`. **Edit as command** copies the command and labels into a plain spawn, with no role.
 - **Split chooser:** keys 4 to 9 are the first six usable roles. A role without vars starts at once; one with vars shows as `Coder…` and opens New agent.
 - **Palette:** "New <role>…" for each usable role, and **Save as Role…** for the focused pane's agent.
 - **Settings › Roles** lists the roles, read-only, by source, with load errors, and can reveal `~/.fleet/roles` in Finder (local daemon only).
-- **Save as role…** (the sidebar and pane menus, the palette and New agent) writes a user role. Replacing a role file loses its comments.
-- An agent's role shows as a chip on its sidebar row, pane header and graph card. The sidebar filter takes `role:<name>`. **Duplicate** reopens New agent with the same role, vars and prompt.
+- **Save as role…** (the sidebar and pane menus, the palette and New agent) writes a user role. Replacing a role file loses its comments. A copy of a role with `models` has a Models field; clear it for a program that takes no model.
+- An agent's role shows as a chip on its sidebar row, pane header and graph card. The sidebar filter takes `role:<name>`. **Duplicate** reopens New agent with the same role, model, vars and prompt ([0177](docs/decisions/0177-gui-model-picker.md)).
 
 ### Changes and worktrees
 

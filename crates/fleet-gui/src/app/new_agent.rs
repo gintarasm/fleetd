@@ -1,6 +1,7 @@
 //! The New agent sheet: the daemon's roles as buttons (ADR 0135; a role is
-//! selected, its vars get a field each, and Spawn sends `SpawnRole`; "Edit
-//! as command" leaves the role for a plain spawn of its command), a directory (typed, picked from the recent ones, or chosen with
+//! selected, its vars get a field each, its models a button each (ADR 0177),
+//! and Spawn sends `SpawnRole`; "Edit as command" leaves the role for a
+//! plain spawn of its command), a directory (typed, picked from the recent ones, or chosen with
 //! the native folder picker for a local daemon), a command, prefilled
 //! from `[gui] default_command` and offered from the recent ones, an
 //! optional first prompt (the command's last argument), a name
@@ -58,7 +59,7 @@ pub enum SheetEvent {
     /// again from it (its project roles).
     FolderChanged(String),
     /// Save as role… with the sheet's fields.
-    SaveAsRole(SaveDraft),
+    SaveAsRole(Box<SaveDraft>),
     /// "N roles have errors · Settings".
     ShowRoleSettings,
     Cancel,
@@ -449,7 +450,7 @@ impl NewAgentSheet {
                         r.selection.role = role;
                         r.unavailable = false;
                     }
-                    self.note = None;
+                    self.note = self.role.as_ref().and_then(|r| r.selection.model_note());
                 }
                 // Other vars: new fields, the values of the same names kept.
                 Some(role) => {
@@ -513,12 +514,19 @@ impl NewAgentSheet {
     }
 
     /// What is typed now, as a prefill for `role`: the prompt, the extra
-    /// labels and the selected role's var values.
+    /// labels, the selected role's var values and, for that same role, its
+    /// model.
     fn typed(&self, role: &Role, cx: &App) -> RolePrefill {
         RolePrefill {
             name: role.name().to_owned(),
             prompt: self.prompt.read(cx).text().to_owned(),
             labels: self.labels.read(cx).text().to_owned(),
+            model: self
+                .role
+                .as_ref()
+                .filter(|r| r.selection.role.name() == role.name())
+                .map(|r| r.selection.asked_model.clone())
+                .unwrap_or_default(),
             vars: self
                 .role
                 .as_ref()
@@ -538,8 +546,9 @@ impl NewAgentSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.note = None;
-        let selection = RoleSelection::new(role, &p.vars);
+        let mut selection = RoleSelection::new(role, &p.vars);
+        selection.asked_model = p.model.clone();
+        self.note = selection.model_note();
         let vars: Vec<Entity<TextField>> = selection
             .role
             .vars()
@@ -601,6 +610,22 @@ impl NewAgentSheet {
             Caret::Var => self.focus(window, cx),
             Caret::Prompt => window.focus(self.prompt.read(cx).focus_handle()),
             Caret::Stay => {}
+        }
+        cx.notify();
+    }
+
+    /// A model button's click.
+    fn pick_model(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.role else {
+            return;
+        };
+        let Some(model) = r.selection.role.spec.models.get(index) else {
+            return;
+        };
+        r.selection.asked_model = model.clone();
+        // An unavailable role keeps its note: that is why Spawn waits.
+        if !r.unavailable {
+            self.note = None;
         }
         cx.notify();
     }
@@ -698,7 +723,7 @@ impl NewAgentSheet {
             self.labels.read(cx).text(),
             &name,
         );
-        cx.emit(SheetEvent::SaveAsRole(draft));
+        cx.emit(SheetEvent::SaveAsRole(Box::new(draft)));
     }
 
     /// The selected role's `SpawnRole`.
@@ -1063,6 +1088,45 @@ impl Render for NewAgentSheet {
                             )
                             .child(f.clone())
                     });
+                let models = &r.selection.role.spec.models;
+                let picker = (!models.is_empty()).then(|| {
+                    let selected = r.selection.model();
+                    div()
+                        .debug_selector(|| "models".to_owned())
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::SM - space::XXS))
+                        .child(field_label("Model", &theme))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(space::XS))
+                                .children(models.iter().enumerate().map(|(i, m)| {
+                                    let kind = if m == selected {
+                                        ButtonKind::Primary
+                                    } else {
+                                        ButtonKind::Secondary
+                                    };
+                                    let label = if i == 0 {
+                                        format!("{m} (default)")
+                                    } else {
+                                        m.clone()
+                                    };
+                                    tab_stop(
+                                        button(("model", i), label, &theme, kind, true),
+                                        &theme,
+                                    )
+                                    .debug_selector(move || format!("model-{i}"))
+                                    .max_w_full()
+                                    .overflow_hidden()
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.pick_model(i, cx)),
+                                    )
+                                })),
+                        )
+                });
                 div()
                     .flex()
                     .flex_col()
@@ -1112,6 +1176,7 @@ impl Render for NewAgentSheet {
                             ),
                     )
                     .children(vars)
+                    .children(picker)
                     .into_any_element()
             }
             None => div()

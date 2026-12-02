@@ -551,3 +551,142 @@ fn a_worktree_role_locks_new_worktree_without_a_slug(cx: &mut TestAppContext) {
     let req = role_spawns(&fake).pop().expect("a role spawn");
     assert!(req.new_worktree);
 }
+
+/// `fixture` with `models` on the built-in Claude (`role-2`) and the
+/// overseer (`role-0`).
+fn modelled() -> RoleList {
+    let mut list = fixture();
+    list.roles[0].spec.as_mut().unwrap().models = vec!["fable".into(), "opus".into()];
+    list.roles[3].spec.as_mut().unwrap().models = vec!["opus".into(), "sonnet".into()];
+    list
+}
+
+fn sheet_note(s: &mut Setup<'_>) -> Option<String> {
+    s.ws.read_with(s.cx, |w, cx| w.sheet().unwrap().read(cx).note.clone())
+}
+
+fn selected_model(s: &mut Setup<'_>) -> String {
+    s.ws.read_with(s.cx, |w, cx| {
+        let sheet = w.sheet().unwrap().read(cx);
+        sheet.role.as_ref().unwrap().selection.model().to_owned()
+    })
+}
+
+#[gpui::test]
+fn the_sheet_offers_the_roles_models_the_first_as_the_default(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    *fake.roles.lock().unwrap() = Some(modelled());
+    let mut s = setup(cx, &fake, dir.path());
+    s.cx.simulate_keystrokes("cmd-n");
+    set_sheet_text(&mut s, |sh| sh.dir.clone(), "/usr");
+    folder_still(&mut s);
+    // A role without models has no picker (checked first: bounds stay).
+    click(&mut s, "role-1");
+    assert!(!drawn(&mut s, "models"));
+    click(&mut s, "role-2");
+    assert!(drawn(&mut s, "models"));
+    assert_eq!(selected_model(&mut s), "opus");
+    click(&mut s, "model-1");
+    assert_eq!(selected_model(&mut s), "sonnet");
+    // A newer list keeps the pick.
+    s.app.update(s.cx, |a, cx| a.fetch_roles("/usr", cx));
+    s.cx.run_until_parked();
+    assert_eq!(selected_model(&mut s), "sonnet");
+    // Another role starts on its own default, even one it also lists.
+    click(&mut s, "role-0");
+    assert_eq!(selected_model(&mut s), "fable");
+    click(&mut s, "role-2");
+    click(&mut s, "model-1");
+    click(&mut s, "new-agent-spawn");
+    let req = role_spawns(&fake).pop().expect("a role spawn");
+    assert_eq!(
+        (req.role.as_str(), req.model.as_str()),
+        ("claude", "sonnet")
+    );
+}
+
+#[gpui::test]
+fn duplicate_keeps_the_snapshots_model(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    *fake.roles.lock().unwrap() = Some(modelled());
+    let snapshot = |model: &str| RoleSnapshot {
+        role: Some(info("claude", RoleSource::RoleBuiltin, &[])),
+        model: model.into(),
+        ..Default::default()
+    };
+    *fake.snapshot.lock().unwrap() = Some(snapshot("sonnet"));
+    let mut s = setup(cx, &fake, dir.path());
+    let mut agent = named(3, "claude-otter", &[("fleet.role", "claude")]);
+    agent.info.program = "claude".into();
+    agent.info.cwd = "/usr".into();
+    agents(&mut s, &fake, vec![agent]);
+    pick_row(&mut s, 3, RowMenuItem::Duplicate);
+    assert_eq!(selected_model(&mut s), "sonnet");
+    assert_eq!(sheet_note(&mut s), None);
+    // The caret is in the prompt box: ⌘↩ spawns.
+    s.cx.simulate_keystrokes("cmd-enter");
+    assert_eq!(role_spawns(&fake).pop().expect("a spawn").model, "sonnet");
+
+    // No longer listed: the default, with a note that a pick clears.
+    *fake.snapshot.lock().unwrap() = Some(snapshot("haiku"));
+    pick_row(&mut s, 3, RowMenuItem::Duplicate);
+    assert_eq!(selected_model(&mut s), "opus");
+    assert!(drawn(&mut s, "sheet-note"));
+    assert!(
+        sheet_note(&mut s)
+            .unwrap()
+            .starts_with("haiku is no longer")
+    );
+    // A newer list keeps the note.
+    s.app.update(s.cx, |a, cx| a.fetch_roles("/usr", cx));
+    s.cx.run_until_parked();
+    assert!(sheet_note(&mut s).is_some());
+    click(&mut s, "model-1");
+    assert_eq!(selected_model(&mut s), "sonnet");
+    // (Not `drawn`: debug bounds outlive an element that is gone.)
+    assert_eq!(sheet_note(&mut s), None);
+    click(&mut s, "new-agent-spawn");
+    assert_eq!(role_spawns(&fake).pop().expect("a spawn").model, "sonnet");
+}
+
+#[gpui::test]
+fn save_as_role_can_clear_the_models_for_another_program(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut snap_info = info("coder", RoleSource::RoleUser, &[]);
+    snap_info.spec.as_mut().unwrap().models = vec!["opus".into(), "sonnet".into()];
+    *fake.snapshot.lock().unwrap() = Some(RoleSnapshot {
+        role: Some(snap_info),
+        model: "opus".into(),
+        ..Default::default()
+    });
+    let mut s = setup(cx, &fake, dir.path());
+    let mut agent = named(3, "coder-otter", &[("fleet.role", "coder")]);
+    agent.info.program = "claude".into();
+    agents(&mut s, &fake, vec![agent]);
+    pick_row(&mut s, 3, RowMenuItem::SaveAsRole);
+    let sheet =
+        s.ws.read_with(s.cx, |w, _| w.save_role_sheet().cloned())
+            .expect("open");
+    assert!(drawn(&mut s, "save-role-models"));
+    let (command, models) = sheet.read_with(s.cx, |sh, _| (sh.command.clone(), sh.models.clone()));
+    assert_eq!(
+        models.read_with(s.cx, |f, _| f.text().to_owned()),
+        "opus, sonnet"
+    );
+    command.update(s.cx, |f, cx| f.set_text("sh".to_owned(), cx));
+    models.update(s.cx, |f, cx| f.set_text(String::new(), cx));
+    click(&mut s, "save-role-save");
+    let saved = fake
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            Call::SaveRole(r) => r.spec,
+            _ => None,
+        })
+        .expect("a save");
+    assert_eq!(saved.program, ["sh"]);
+    assert!(saved.models.is_empty());
+}

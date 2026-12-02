@@ -1,5 +1,6 @@
 //! The Save as role sheet (ADR 0135; the M4b spec §7): Name, Description,
-//! Command, Instructions (multi-line), "Use this folder" and Labels,
+//! Command, Models (only when the copied role lists them, ADR 0177),
+//! Instructions (multi-line), "Use this folder" and Labels,
 //! prefilled from an agent, its role snapshot, or the New agent sheet
 //! (`core::roles::SaveDraft`). Save sends `SaveRole` through the
 //! workspace; a name that exists asks "Replace?" first.
@@ -30,6 +31,9 @@ pub struct SaveRoleSheet {
     pub(crate) command: Entity<TextField>,
     pub(crate) instructions: Entity<TextField>,
     pub(crate) labels: Entity<TextField>,
+    pub(crate) models: Entity<TextField>,
+    /// [`SaveDraft::has_models`]: the Models field is shown.
+    has_models: bool,
     pub(crate) use_folder: bool,
     folder: String,
     /// Kept from a snapshot (fields the sheet does not show).
@@ -48,6 +52,7 @@ impl EventEmitter<SaveRoleEvent> for SaveRoleSheet {}
 
 impl SaveRoleSheet {
     pub fn new(draft: SaveDraft, cx: &mut Context<Self>) -> Self {
+        let has_models = draft.has_models();
         let field = |text: String, placeholder: &str, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_owned();
             cx.new(move |cx| TextField::new(text, &placeholder, cx).tab_stop())
@@ -65,6 +70,7 @@ impl SaveRoleSheet {
             .tab_stop()
         });
         let labels = field(draft.labels, "key=value, key=value", cx);
+        let models = field(draft.models, "None", cx);
         // Another name: the sheet asks again if that one exists too.
         let name_changed = cx.observe(&name, |this: &mut Self, name, cx| {
             if this.replace && name.read(cx).text() != this.replace_name {
@@ -79,6 +85,8 @@ impl SaveRoleSheet {
             command,
             instructions,
             labels,
+            models,
+            has_models,
             use_folder: draft.use_folder,
             folder: draft.folder,
             base: draft.base,
@@ -104,6 +112,7 @@ impl SaveRoleSheet {
             folder: self.folder.clone(),
             use_folder: self.use_folder,
             labels: self.labels.read(cx).text().to_owned(),
+            models: self.models.read(cx).text().to_owned(),
             base: self.base.clone(),
         }
     }
@@ -198,6 +207,16 @@ impl Render for SaveRoleSheet {
                 )))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_folder(cx)))
         });
+        let models = self.has_models.then(|| {
+            field("Models", &self.models)
+                .debug_selector(|| "save-role-models".to_owned())
+                .child(
+                    div()
+                        .type_style(text::SUBHEADLINE)
+                        .text_color(theme.tertiary)
+                        .child("The first is the default. Clear for a program that takes no model"),
+                )
+        });
         let save = if self.replace { "Replace" } else { "Save" };
         return_is_not_a_click(sheet_card("save-role-sheet", 480.0, &theme))
             .debug_selector(|| "save-role-sheet".to_owned())
@@ -214,6 +233,7 @@ impl Render for SaveRoleSheet {
             .child(field("Name", &self.name))
             .child(field("Description", &self.description))
             .child(field("Command", &self.command))
+            .children(models)
             .child(field("Instructions", &self.instructions))
             .children(folder)
             .child(field("Labels", &self.labels))
