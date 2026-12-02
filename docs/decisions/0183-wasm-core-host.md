@@ -30,7 +30,7 @@ ADR 0180 makes a module's core part a WASM component (`fleet:module/core@1`) tha
 
 ## Consequences
 
-- Wiring (a follow-up on slice 4): fleetd builds a `WasmModule` for each enabled installed package with `[core] wasm`, from the bytes it hashed (0182), into the live registry, and implements `notify`, `message` and `run-action` on its host. `fleet module reload` then rebuilds the module, which recompiles it.
+- Wiring (a follow-up PR on slice 4's live registry): fleetd builds a `WasmModule` for each enabled installed package with `[core] wasm`, from the bytes it hashed (0182), into the live registry, and implements `notify`, `message` and `run-action` on its host. `fleet module reload` then rebuilds the module, which recompiles it.
 - Traps and timeouts are `Failed` errors today; slice 7 counts them as faults for auto-disable.
 - `run-action` may reach the module's own actions again; each nested call has its own deadline, so depth is bounded only once slice 7's concurrency slots exist.
 - Clients and docs that list capabilities gain `message`.
