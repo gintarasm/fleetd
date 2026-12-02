@@ -31,7 +31,7 @@ pub fn read(
 ) -> Result<Params, String> {
     let at = format!("config.toml: [modules.{module}]");
     let mut doc: toml::Table = match text {
-        Some(text) => text.parse().map_err(|e| format!("config.toml: {e}"))?,
+        Some(text) => text.parse().map_err(|e| parse_error(text, &e))?,
         None => toml::Table::new(),
     };
     let mut table = match doc.remove("modules") {
@@ -43,6 +43,10 @@ pub fn read(
         },
         Some(_) => return Err("config.toml: modules is not a table".into()),
     };
+    // Before the required ones, so a mistyped key is the error.
+    if let Some(key) = table.keys().find(|k| !specs.iter().any(|p| &p.key == *k)) {
+        return Err(format!("{at} has no setting {key:?}"));
+    }
     let mut out = BTreeMap::new();
     for p in specs {
         let at = format!("{at} {}", p.key);
@@ -56,10 +60,16 @@ pub fn read(
         };
         out.insert(p.key.clone(), value);
     }
-    if let Some(key) = table.keys().next() {
-        return Err(format!("{at} has no setting {key:?}"));
-    }
     Ok(Params::checked(out))
+}
+
+/// A TOML error without the source line its `Display` quotes: an agent may
+/// get it, and the line may be any table's.
+fn parse_error(text: &str, e: &toml::de::Error) -> String {
+    let start = e.span().map_or(0, |s| s.start);
+    let before = text.as_bytes().iter().take(start);
+    let line = 1 + before.filter(|b| **b == b'\n').count();
+    format!("config.toml: line {line}: {}", e.message())
 }
 
 #[cfg(test)]
@@ -198,6 +208,21 @@ t = { kind = "text" }"#,
         refused("not toml [", &["config.toml"]);
         refused("modules = 1\n", &["config.toml", "modules"]);
         refused("[modules]\nk8s = 1\n", &["[modules.k8s]", "table"]);
+    }
+
+    #[test]
+    fn a_parse_error_names_the_line_without_quoting_it() {
+        // Agents may see the error, and the line may be another table's.
+        let e = get(Some("[modules.off]\ntoken = \"sk-secret\n")).unwrap_err();
+        assert!(e.contains("config.toml") && e.contains("line 2"), "{e}");
+        assert!(!e.contains("sk-secret"), "{e}");
+    }
+
+    #[test]
+    fn a_mistyped_required_setting_is_named_as_unknown() {
+        let specs = specs("token = { kind = \"string\", required = true }");
+        let e = read("k8s", &specs, Some("[modules.k8s]\ntokn = \"t\"\n"), NODES).unwrap_err();
+        assert!(e.contains("\"tokn\""), "{e}");
     }
 
     #[test]
