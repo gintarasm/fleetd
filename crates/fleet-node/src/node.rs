@@ -73,7 +73,7 @@ pub use self::mailbox::{
 };
 use crate::scrollback::{self, Scrollback};
 use crate::search::{self as output_search, Hits};
-use crate::store::{self, AgentRecord, Labels, NewAgent, Store};
+use crate::store::{self, AgentRecord, Labels, ModuleRecord, NewAgent, Store};
 use crate::term::{HistoryEvent, Needle, Terminal};
 use crate::token::{self, AgentToken};
 use bytes::{Bytes, BytesMut};
@@ -2169,6 +2169,36 @@ impl Node {
     /// Module `module`'s storage keys starting with `prefix`, sorted.
     pub fn kv_keys(&self, module: &str, prefix: &str) -> io::Result<Vec<String>> {
         lock(&self.store).kv_keys(module, prefix).map_err(store_err)
+    }
+
+    /// Every installed module's record (ADR 0182), by name.
+    pub fn modules(&self) -> io::Result<Vec<ModuleRecord>> {
+        lock(&self.store).modules().map_err(store_err)
+    }
+
+    /// Installed module `name`'s record.
+    pub fn module(&self, name: &str) -> io::Result<Option<ModuleRecord>> {
+        lock(&self.store).module(name).map_err(store_err)
+    }
+
+    /// Records `rec` as installed (replacing its old record).
+    pub fn put_module(&self, rec: &ModuleRecord) -> io::Result<()> {
+        lock(&self.store).put_module(rec).map_err(store_err)
+    }
+
+    /// Enables or disables installed module `name`; whether it is installed.
+    pub fn set_module_enabled(&self, name: &str, enabled: bool) -> io::Result<bool> {
+        lock(&self.store)
+            .set_module_enabled(name, enabled)
+            .map_err(store_err)
+    }
+
+    /// Forgets installed module `name` (and with `purge` its storage);
+    /// whether it was installed.
+    pub fn delete_module(&self, name: &str, purge: bool) -> io::Result<bool> {
+        lock(&self.store)
+            .delete_module(name, purge)
+            .map_err(store_err)
     }
 
     /// Receives every spawn refused by a quota from now on.

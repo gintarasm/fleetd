@@ -94,6 +94,15 @@ message Request {
     // The user only, and user roles only.
     SaveRole save_role = 117;
     SpawnRole spawn_role = 118;
+    // Installed modules (ADR 0182, modules spec §2): 125-134 (132-134
+    // spare). The user only.
+    ModuleList module_list = 125;
+    ModuleAdd module_add = 126;
+    ModuleUpdate module_update = 127;
+    ModuleRemove module_remove = 128;
+    ModuleEnable module_enable = 129;
+    ModuleDisable module_disable = 130;
+    ModuleReload module_reload = 131;
   }
 }
 
@@ -132,6 +141,10 @@ message Response {
     // with `spawned` (or `spawned_attached` with `attach`).
     RoleList role_list = 115;
     RoleDetail role_detail = 116;
+    // Installed modules (ADR 0182): 125-134. ModuleRemove, ModuleEnable and
+    // ModuleDisable are answered with `ack`.
+    InstalledModules installed_modules = 125;
+    ModulePlan module_plan = 126;
   }
 }
 
@@ -982,3 +995,88 @@ message SpawnRole {
   // role without `models`.
   string model = 15;
 }
+
+// Installed modules (ADR 0182; modules spec §2): the packages the user
+// installed in `<state_dir>/modules/<name>/`, their pins and approvals.
+// Only the user's connections may make these requests.
+
+// Answered with `InstalledModules`.
+message ModuleList {}
+
+message InstalledModules { repeated InstalledModule modules = 1; }
+
+message InstalledModule {
+  string name = 1;
+  // The manifest's, as installed.
+  string version = 2;
+  // From module.toml; empty when it cannot be read (see `problem`).
+  string description = 3;
+  // The folder or git URL it was added from.
+  string source = 4;
+  // The commit a git source is pinned at; empty for a folder.
+  string commit = 5;
+  // The package's content hash (`sha256:<hex>`).
+  string hash = 6;
+  // The capabilities the user approved.
+  repeated string capabilities = 7;
+  bool enabled = 8;
+  // Why it cannot be loaded (its files changed since install, its
+  // module.toml is invalid); empty when it can.
+  string problem = 9;
+  int64 installed_unix_ms = 10;
+  int64 updated_unix_ms = 11;
+}
+
+// Installs a package. Two steps: without `approve_hash` (or with one that
+// no longer matches) the daemon copies and checks the package and answers
+// with a `ModulePlan` to approve, installing nothing; the same request
+// with the plan's `hash` installs exactly that content, enabled. `source`
+// is an absolute folder outside any git repository, or a git URL (a local
+// bare repository's path too), cloned and pinned at its head commit.
+message ModuleAdd {
+  string source = 1;
+  string approve_hash = 2;
+}
+
+// Reinstalls module `name` from its recorded source. When the new version
+// declares a capability the user has not approved, it is answered with a
+// `ModulePlan` to approve (nothing changes) until `approve_hash` is its
+// `hash`; otherwise it is applied at once (`done`).
+message ModuleUpdate {
+  string name = 1;
+  string approve_hash = 2;
+}
+
+// What an add or update installs, or installed (`done`).
+message ModulePlan {
+  string name = 1;
+  string version = 2;
+  string description = 3;
+  string source = 4;
+  string commit = 5;
+  string hash = 6;
+  // Every capability the package declares.
+  repeated string capabilities = 7;
+  // Against the approved ones (update only; an add's are all new).
+  repeated string added = 8;
+  repeated string removed = 9;
+  // Installed: nothing is left to approve.
+  bool done = 10;
+}
+
+// Deletes module `name`'s folder and record. Its storage (`module_kv`) is
+// kept, so a reinstall finds it, unless `purge`.
+message ModuleRemove {
+  string name = 1;
+  bool purge = 2;
+}
+
+// Refused while its files no longer match the hash it was installed with.
+message ModuleEnable { string name = 1; }
+message ModuleDisable { string name = 1; }
+
+// Checks module `name` (empty: every enabled one) against its hash and
+// manifest again and answers with `InstalledModules` for those checked;
+// `problem` names what is wrong. (Slice 4 makes it also swap the live
+// registry.)
+message ModuleReload { string name = 1; }

@@ -1,6 +1,7 @@
 //! Module packages (ADR 0180, 0181; modules spec §3): a folder with a
-//! `module.toml`, parsed and validated into a [`Package`]. A pure library:
-//! installing, trusting and running packages are later slices.
+//! `module.toml`, parsed and validated into a [`Package`]; [`install`]
+//! copies, hashes and checks installed packages (ADR 0182). Running them
+//! is later slices'.
 //!
 //! The package's [`Core::manifest`] is the same [`crate::Manifest`] the
 //! built-ins produce, and its actions are the same [`fleet_proto::ActionSpec`]s,
@@ -9,6 +10,7 @@
 use std::path::Path;
 
 mod caps;
+pub mod install;
 mod manifest;
 #[cfg(test)]
 mod tests;

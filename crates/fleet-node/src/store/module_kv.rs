@@ -148,6 +148,7 @@ mod tests {
              {LEGACY_WORKFLOW_KV_DDL}
              INSERT INTO workflow_kv VALUES ('git-worktree', 'wt/a', x'01', 5);
              INSERT INTO workflow_kv VALUES ('projects', 'p/x', x'02', 6);
+             DROP TABLE modules;
              PRAGMA user_version = 14;"
         ))
         .unwrap();
