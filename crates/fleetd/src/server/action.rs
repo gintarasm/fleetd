@@ -1,8 +1,10 @@
 //! Modules in the server (ADR 0092, M4 spec §2): `ListActions`,
 //! `RunAction`, and the [`Host`] that reaches the node for a module.
 //!
-//! The registry is a static list of built-in modules, built on the first
-//! `ListActions` or `RunAction`, never at startup. Each `RunAction` runs on
+//! The registry holds the built-in modules and the enabled installed ones,
+//! built on first use (`ListActions`, `RunAction`, a user's spawn asking
+//! the spawn hooks), never at startup, and replaced whole by `fleet module`
+//! changes and `config.toml` saves ([`Actions`]). Each `RunAction` runs on
 //! a task of its own, as the caller, so a slow action does not block the
 //! connection (like `Wait`): at most [`MAX_PER_CONNECTION`] per connection
 //! and [`MAX_PER_DAEMON`] per daemon run at once, more wait their turn.
@@ -16,15 +18,18 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use fleet_module::git_worktree::{GitWorktree, Settings, SettingsSource};
-use fleet_module::package::LOCAL_NODE;
+use fleet_module::package::install;
+use fleet_module::package::{LOCAL_NODE, ManifestModule};
 use fleet_module::projects::Projects;
 use fleet_module::{
     ActionError, BoxFuture, Caller, CancelFlag, DirEntry, DirListing, EntryKind, ExecOutput,
-    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Module, Params,
+    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Live, Module, Params,
     ReadFileRequest, Registry, Storage,
 };
 use fleet_node::approval as node_approval;
@@ -64,44 +69,295 @@ fn builtin_modules(config: &Path) -> Vec<Arc<dyn Module>> {
     ]
 }
 
-/// The daemon's modules: the registry (built lazily) and the daemon-wide
-/// limit.
+/// The nodes a `node` param or setting may name (until M6, the controller).
+const NODES: &[&str] = &[LOCAL_NODE];
+
+/// What a registry starts from in tests, instead of the built-ins.
+#[cfg(test)]
+type Builtins = Box<dyn Fn() -> Vec<Arc<dyn Module>> + Send + Sync>;
+
+/// An installed module loaded from its folder, or why not.
+type Loading = Result<Arc<dyn Module>, String>;
+
+/// `config.toml` as last seen: a save changes at least one of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ino: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: m.len(),
+        mtime: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+        ino: m.ino(),
+    })
+}
+
+/// One build of the live registry (slice 4): the built-ins plus the
+/// enabled installed modules, and their settings as read for it. A call
+/// keeps the build it started on to the end.
+pub(super) struct Loaded {
+    /// `Err` only when a built-in is malformed, which a test catches
+    /// before it ships.
+    pub(super) registry: Result<Registry, String>,
+    /// Each module's settings (`[modules.<name>]`), read once per build.
+    settings: HashMap<String, Result<Params, String>>,
+    /// `config.toml` as read for `settings`; `None` with no module that
+    /// declares settings, when it is never looked at.
+    config: Option<Option<FileStamp>>,
+    /// Enabled installed modules left out of this build, and why.
+    problems: HashMap<String, String>,
+    /// The installed modules could not be read (built-ins only): the next
+    /// use builds again.
+    incomplete: bool,
+}
+
+impl Loaded {
+    fn failed(why: String) -> Loaded {
+        Loaded {
+            registry: Err(why),
+            settings: HashMap::new(),
+            config: None,
+            problems: HashMap::new(),
+            incomplete: true,
+        }
+    }
+
+    /// Whether a save of `config.toml` replaces this build.
+    #[cfg(test)]
+    pub(super) fn watches_config(&self) -> bool {
+        self.config.is_some()
+    }
+
+    /// Why enabled module `name` is not in this build, if it is not.
+    pub(super) fn problem(&self, name: &str) -> Option<&str> {
+        self.problems.get(name).map(String::as_str)
+    }
+
+    fn settings_of(&self, module: &str) -> Result<Params, String> {
+        self.settings
+            .get(module)
+            .cloned()
+            .unwrap_or(Ok(Params::default()))
+    }
+}
+
+/// `config.toml`'s text (`None`: no file), for module settings.
+fn read_config(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("config.toml: {e}")),
+    }
+}
+
+/// The daemon's modules: the live registry and the daemon-wide limit.
+///
+/// The registry is built on first use, never at startup, and replaced
+/// whole when a module is added, updated, removed, enabled, disabled or
+/// reloaded, and when `config.toml` is saved while a loaded module
+/// declares settings (spec §2). Calls in flight keep the build they
+/// started on.
 pub(super) struct Actions {
-    registry: OnceLock<Result<Registry, String>>,
+    live: Live<Loaded>,
     slots: Arc<Semaphore>,
     /// The node's `config.toml`, which modules read their settings from.
     config: PathBuf,
+    /// Where installed modules are (`<state_dir>/modules`).
+    modules_dir: PathBuf,
+    #[cfg(test)]
+    preset: Mutex<Option<Builtins>>,
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicUsize,
 }
 
 impl Actions {
     pub(super) fn new(config: PathBuf) -> Actions {
+        let state_dir = config.parent().map(Path::to_path_buf).unwrap_or_default();
         Actions {
-            registry: OnceLock::new(),
+            live: Live::new(),
             slots: Arc::new(Semaphore::new(MAX_PER_DAEMON)),
+            modules_dir: install::modules_dir(&state_dir),
             config,
+            #[cfg(test)]
+            preset: Mutex::new(None),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    /// The registry; `Err` (logged once) if a built-in is malformed, which
-    /// a test catches before it ships.
-    pub(super) fn registry(&self) -> Result<&Registry, String> {
-        self.registry
-            .get_or_init(|| {
-                let built = Registry::new(builtin_modules(&self.config));
-                if let Err(e) = &built {
-                    warn!(error = %e, "the module registry is malformed");
-                }
-                built
+    /// The current build, unless it is stale: incomplete, or a save of
+    /// `config.toml` replaced it (one `stat`, only while a loaded module
+    /// declares settings). Never builds.
+    pub(super) fn current(&self) -> Option<Arc<Loaded>> {
+        let loaded = self.live.current()?;
+        let stale = loaded.incomplete
+            || loaded
+                .config
+                .is_some_and(|seen| file_stamp(&self.config) != seen);
+        if stale {
+            self.live.retire(&loaded);
+            return None;
+        }
+        Some(loaded)
+    }
+
+    /// The current build, built now if there is none (reading the node's
+    /// store and hashing the enabled modules' folders). Blocking.
+    pub(super) fn loaded(&self, node: &Node) -> Arc<Loaded> {
+        match self.current() {
+            Some(loaded) => loaded,
+            None => self.live.get_or_build(|| self.build(node)),
+        }
+    }
+
+    /// [`Actions::loaded`] from a task: a build runs on the blocking pool.
+    pub(super) async fn loaded_async(shared: &Arc<Shared>, node: &Arc<Node>) -> Arc<Loaded> {
+        if let Some(loaded) = shared.actions.current() {
+            return loaded;
+        }
+        let (shared, node) = (Arc::clone(shared), Arc::clone(node));
+        match tokio::task::spawn_blocking(move || shared.actions.loaded(&node)).await {
+            Ok(loaded) => loaded,
+            Err(e) => Arc::new(Loaded::failed(format!("loading modules failed: {e}"))),
+        }
+    }
+
+    /// Builds the registry again now and swaps it in. Blocking.
+    pub(super) fn rebuild(&self, node: &Node) -> Arc<Loaded> {
+        self.live.rebuild(|| self.build(node))
+    }
+
+    /// Drops the current build: the next use builds one.
+    pub(super) fn invalidate(&self) {
+        self.live.invalidate();
+    }
+
+    fn builtins(&self) -> Vec<Arc<dyn Module>> {
+        #[cfg(test)]
+        if let Some(preset) = &*self.preset.lock().unwrap() {
+            return preset();
+        }
+        builtin_modules(&self.config)
+    }
+
+    /// The enabled installed modules, each loaded from its folder after
+    /// checking its hash (ADR 0182 §6), or why not; `None` when the store
+    /// could not be read (logged).
+    fn installed(&self, node: &Node) -> Option<Vec<(String, Loading)>> {
+        let records = match node.modules() {
+            Ok(records) => records,
+            Err(e) => {
+                warn!(error = %e, "installed modules unreadable");
+                return None;
+            }
+        };
+        let loaded = records
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| {
+                let module = install::load_installed(&self.modules_dir, &r.name, &r.hash, NODES)
+                    .map(|p| Arc::new(ManifestModule::new(p)) as Arc<dyn Module>);
+                (r.name, module)
             })
-            .as_ref()
-            .map_err(Clone::clone)
+            .collect();
+        Some(loaded)
+    }
+
+    fn build(&self, node: &Node) -> Loaded {
+        #[cfg(test)]
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut modules = self.builtins();
+        if let Err(e) = Registry::new(modules.clone()) {
+            warn!(error = %e, "the module registry is malformed");
+            return Loaded {
+                incomplete: false,
+                ..Loaded::failed(e)
+            };
+        }
+        let mut problems = HashMap::new();
+        let installed = self.installed(node);
+        let incomplete = installed.is_none();
+        // One at a time, so a module that clashes with the ones before it
+        // (a stamped key, ADR 0144) is left out alone.
+        for (name, module) in installed.into_iter().flatten() {
+            let fits = module.and_then(|m| {
+                let mut with = modules.clone();
+                with.push(Arc::clone(&m));
+                Registry::new(with).map(|_| m)
+            });
+            match fits {
+                Ok(m) => modules.push(m),
+                Err(e) => {
+                    warn!(module = %name, error = %e, "module not loaded");
+                    problems.insert(name, e);
+                }
+            }
+        }
+        let declared: Vec<(String, Vec<ParamSpec>)> = modules
+            .iter()
+            .map(|m| (m.id().to_owned(), m.settings()))
+            .filter(|(_, specs)| !specs.is_empty())
+            .collect();
+        let (config, settings) = if declared.is_empty() {
+            (None, HashMap::new())
+        } else {
+            // Stamped before reading: a save meanwhile replaces this build.
+            // (Two same-length saves within one mtime tick of the stamp
+            // look alike until the next save; fine for a hand edit.)
+            let stamp = file_stamp(&self.config);
+            let text = read_config(&self.config);
+            let settings = declared
+                .into_iter()
+                .map(|(id, specs)| {
+                    let read = text.clone().and_then(|text| {
+                        fleet_module::settings::read(&id, &specs, text.as_deref(), NODES)
+                    });
+                    (id, read)
+                })
+                .collect();
+            (Some(stamp), settings)
+        };
+        Loaded {
+            registry: Registry::new(modules),
+            settings,
+            config,
+            problems,
+            incomplete,
+        }
     }
 
     /// Uses `modules` instead of the built-ins (before the first use).
     #[cfg(test)]
     pub(super) fn preset(&self, modules: Vec<Arc<dyn Module>>) {
-        let set = self.registry.set(Registry::new(modules));
-        assert!(set.is_ok(), "the registry was already built");
+        self.preset_with(move || modules.clone());
+    }
+
+    /// Builds each registry from `modules()` instead of the built-ins
+    /// (before the first use).
+    #[cfg(test)]
+    pub(super) fn preset_with(
+        &self,
+        modules: impl Fn() -> Vec<Arc<dyn Module>> + Send + Sync + 'static,
+    ) {
+        assert!(
+            self.live.current().is_none(),
+            "the registry was already built"
+        );
+        *self.preset.lock().unwrap() = Some(Box::new(modules));
+    }
+
+    /// How many times the registry was built.
+    #[cfg(test)]
+    pub(super) fn builds(&self) -> usize {
+        self.builds.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -155,8 +411,13 @@ fn restarting() -> ActionError {
 }
 
 /// Answers `ListActions`: the actions the caller may call.
-pub(super) fn list(shared: &Shared, caller: NodeCaller) -> response::Kind {
-    match shared.actions.registry() {
+pub(super) async fn list(
+    node: &Arc<Node>,
+    shared: &Arc<Shared>,
+    caller: NodeCaller,
+) -> response::Kind {
+    let loaded = Actions::loaded_async(shared, node).await;
+    match &loaded.registry {
         Ok(r) => response::Kind::ActionList(Box::new(ActionList {
             actions: r.list(to_caller(caller)),
         })),
@@ -290,7 +551,9 @@ async fn run(
     req: RunAction,
     role: Option<RoleSpawn>,
 ) -> response::Kind {
-    let registry = match s.shared.actions.registry() {
+    // This build to the end, whatever replaces it meanwhile.
+    let loaded = Actions::loaded_async(&s.shared, &s.node).await;
+    let registry = match &loaded.registry {
         Ok(r) => r,
         Err(e) => return error(format!("modules unavailable: {e}")),
     };
@@ -310,8 +573,7 @@ async fn run(
             shared: Arc::clone(&s.shared),
             caller: s.caller,
             owned_prefix: w.owned_prefix.clone(),
-            module: w.id.clone(),
-            settings: w.settings.clone(),
+            settings: loaded.settings_of(&w.id),
             closed: closed.clone(),
             role: role.clone(),
             storage: NodeStorage {
@@ -366,9 +628,8 @@ struct NodeHost {
     shared: Arc<Shared>,
     caller: NodeCaller,
     owned_prefix: Option<String>,
-    /// The module's id and settings schema, for [`Host::settings`].
-    module: String,
-    settings: Vec<ParamSpec>,
+    /// The module's settings, as read for the registry's build.
+    settings: Result<Params, String>,
     closed: watch::Receiver<()>,
     /// A role spawned through the module (ADR 0133).
     role: Option<RoleSpawn>,
@@ -635,19 +896,10 @@ impl Host for NodeHost {
     }
 
     fn settings(&self) -> BoxFuture<'_, HostResult<Params>> {
-        // Read on each call, never at startup. TODO(slice 4): a save
-        // reloads the module (see `fleet_module::settings`).
-        let path = self.shared.actions.config.clone();
-        let (module, specs) = (self.module.clone(), self.settings.clone());
-        Box::pin(blocking(&self.node, move |_| {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => Some(text),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(io::Error::other(format!("config.toml: {e}"))),
-            };
-            fleet_module::settings::read(&module, &specs, text.as_deref(), &[LOCAL_NODE])
-                .map_err(io::Error::other)
-        }))
+        // Read when the registry was built; a save of `config.toml`
+        // replaces the build (see `Actions`).
+        let settings = self.settings.clone().map_err(ActionError::Failed);
+        Box::pin(std::future::ready(settings))
     }
 
     fn storage(&self) -> &dyn Storage {
@@ -1025,7 +1277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_module_reads_its_own_settings_from_config_toml_on_each_call() {
+    async fn a_module_reads_its_own_settings_from_config_toml_after_each_save() {
         let mut f = fixture(Quotas::default());
         let config = f._dir.path().join("config.toml");
         let mut read = async |id| call(&mut f, id, run_req("t.settings", vec![])).await;
@@ -1774,5 +2026,310 @@ run = ["printf", "mine"]
         assert_eq!(theirs, ["say.it"]);
         let e = error_text(call(&mut f, 5, at_root(run_req("say.mine", vec![]))).await);
         assert!(e.starts_with("forbidden:"), "{e}");
+    }
+
+    /// Instance `generation` of module `g` (slice 4): `g.which` says which
+    /// instance ran it, and the first instance's waits for `gate`; later
+    /// instances also have `g.new`.
+    struct Gen {
+        generation: usize,
+        gate: Arc<Semaphore>,
+        started: Arc<AtomicUsize>,
+    }
+
+    impl Module for Gen {
+        fn id(&self) -> &str {
+            "g"
+        }
+        fn manifest(&self) -> Result<Manifest, String> {
+            Manifest::parse(&[])
+        }
+        fn actions(&self) -> Vec<ActionSpec> {
+            let named = |name: &str| ActionSpec {
+                name: format!("g.{name}"),
+                callers: ActionCallers::UserAndAgents as i32,
+                ..Default::default()
+            };
+            let mut all = vec![named("which")];
+            if self.generation > 1 {
+                all.push(named("new"));
+            }
+            all
+        }
+        fn run<'a>(
+            &'a self,
+            _host: &'a dyn Host,
+            _call: ActionCall,
+        ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
+            Box::pin(async move {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                if self.generation == 1 {
+                    self.gate.acquire().await.unwrap().forget();
+                }
+                Ok(done(format!("instance {}", self.generation)))
+            })
+        }
+    }
+
+    fn message(kind: response::Kind) -> String {
+        match outcome(kind) {
+            Outcome::Done(d) => d.message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn list_req() -> request::Kind {
+        request::Kind::ListActions(ListActions {})
+    }
+
+    fn reload_req() -> request::Kind {
+        request::Kind::ModuleReload(fleet_proto::ModuleReload::default())
+    }
+
+    #[tokio::test]
+    async fn a_call_in_flight_during_a_reload_finishes_on_the_old_instance() {
+        let mut f = fixture(Quotas::default());
+        let gate = Arc::new(Semaphore::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let generations = AtomicUsize::new(0);
+        let (g, s) = (Arc::clone(&gate), Arc::clone(&started));
+        f._server.shared.actions.preset_with(move || {
+            let generation = generations.fetch_add(1, Ordering::SeqCst) + 1;
+            vec![Arc::new(Gen {
+                generation,
+                gate: Arc::clone(&g),
+                started: Arc::clone(&s),
+            }) as Arc<dyn Module>]
+        });
+        assert_eq!(names(call(&mut f, 1, list_req()).await), ["g.which"]);
+
+        // A call that waits inside the first instance.
+        let first = Request {
+            id: 2,
+            kind: Some(run_req("g.which", vec![])),
+        };
+        assert!(f.conn.handle(first).await);
+        wait_until(|| started.load(Ordering::SeqCst) == 1).await;
+
+        let response::Kind::InstalledModules(_) = call(&mut f, 3, reload_req()).await else {
+            panic!("reload failed");
+        };
+        let all = names(call(&mut f, 4, list_req()).await);
+        assert_eq!(all, ["g.which", "g.new"], "new calls see the new actions");
+        let next = call(&mut f, 5, run_req("g.which", vec![])).await;
+        assert_eq!(message(next), "instance 2");
+
+        gate.add_permits(1);
+        let r = next_response(&mut f.rx).await;
+        assert_eq!(r.id, 2);
+        assert_eq!(message(r.kind.unwrap()), "instance 1");
+    }
+
+    #[tokio::test]
+    async fn the_registry_is_not_built_until_the_first_list_actions() {
+        let mut f = fixture(Quotas::default());
+        // Requests that are not about modules build nothing (a user's
+        // spawn does, to ask the spawn hooks, as before slice 4).
+        let ls = request::Kind::List(fleet_proto::ListAgents::default());
+        let response::Kind::Agents(_) = call(&mut f, 1, ls).await else {
+            panic!("not listed");
+        };
+        assert_eq!(f._server.shared.actions.builds(), 0);
+        names(call(&mut f, 2, list_req()).await);
+        assert_eq!(f._server.shared.actions.builds(), 1);
+        names(call(&mut f, 3, list_req()).await);
+        assert_eq!(f._server.shared.actions.builds(), 1, "built once");
+    }
+
+    /// Installs the package in `module.toml` text `text` through
+    /// `ModuleAdd`, approving its plan (requests `id` and `id + 1`).
+    async fn install(f: &mut Fixture, id: u64, text: &str) -> (tempfile::TempDir, response::Kind) {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("module.toml"), text).unwrap();
+        let source = src.path().to_string_lossy().into_owned();
+        let add = |approve_hash: String| {
+            request::Kind::ModuleAdd(fleet_proto::ModuleAdd {
+                source: source.clone(),
+                approve_hash,
+            })
+        };
+        let response::Kind::ModulePlan(plan) = call(f, id, add(String::new())).await else {
+            panic!("no plan");
+        };
+        let answer = call(f, id + 1, add(plan.hash)).await;
+        (src, answer)
+    }
+
+    fn enable_req(name: &str) -> request::Kind {
+        request::Kind::ModuleEnable(fleet_proto::ModuleEnable { name: name.into() })
+    }
+
+    fn disable_req(name: &str) -> request::Kind {
+        request::Kind::ModuleDisable(fleet_proto::ModuleDisable { name: name.into() })
+    }
+
+    fn has_say(all: Vec<String>) -> bool {
+        all.iter().any(|a| a.starts_with("say."))
+    }
+
+    #[tokio::test]
+    async fn enable_disable_and_reload_swap_installed_modules_live() {
+        let mut f = fixture(Quotas::default());
+        assert!(!has_say(names(call(&mut f, 1, list_req()).await)));
+        let (_src, added) = install(&mut f, 2, PRINTF).await;
+        let response::Kind::ModulePlan(p) = added else {
+            panic!("{added:?}");
+        };
+        assert!(p.done);
+        assert!(
+            has_say(names(call(&mut f, 4, list_req()).await)),
+            "installed"
+        );
+
+        let response::Kind::Ack(_) = call(&mut f, 5, disable_req("say")).await else {
+            panic!("not disabled");
+        };
+        assert!(
+            !has_say(names(call(&mut f, 6, list_req()).await)),
+            "disabled"
+        );
+        let e = error_text(call(&mut f, 7, at_root(run_req("say.mine", vec![]))).await);
+        assert!(e.contains("no action"), "{e}");
+
+        let response::Kind::Ack(_) = call(&mut f, 8, enable_req("say")).await else {
+            panic!("not enabled");
+        };
+        assert!(has_say(names(call(&mut f, 9, list_req()).await)), "enabled");
+        let ran = call(&mut f, 10, at_root(run_req("say.mine", vec![]))).await;
+        let Outcome::View(_) = outcome(ran) else {
+            panic!("did not run");
+        };
+
+        // A folder edited in place: reload drops the module and says why;
+        // put back, the next reload loads it again.
+        let installed = f._dir.path().join("modules/say/module.toml");
+        let original = std::fs::read_to_string(&installed).unwrap();
+        std::fs::write(&installed, format!("{original}\n# edited\n")).unwrap();
+        let response::Kind::InstalledModules(m) = call(&mut f, 11, reload_req()).await else {
+            panic!("reload failed");
+        };
+        assert!(m.modules[0].problem.contains("changed"), "{m:?}");
+        assert!(
+            !has_say(names(call(&mut f, 12, list_req()).await)),
+            "unloaded"
+        );
+        std::fs::write(&installed, original).unwrap();
+        let response::Kind::InstalledModules(m) = call(&mut f, 13, reload_req()).await else {
+            panic!("reload failed");
+        };
+        assert_eq!(m.modules[0].problem, "");
+        assert!(
+            has_say(names(call(&mut f, 14, list_req()).await)),
+            "reloaded"
+        );
+
+        let rm = request::Kind::ModuleRemove(fleet_proto::ModuleRemove {
+            name: "say".into(),
+            purge: false,
+        });
+        let response::Kind::Ack(_) = call(&mut f, 15, rm).await else {
+            panic!("not removed");
+        };
+        assert!(
+            !has_say(names(call(&mut f, 16, list_req()).await)),
+            "removed"
+        );
+    }
+
+    /// Stamps `project`, as the built-in projects module does: it loads,
+    /// but does not fit a registry with that module (ADR 0144).
+    const CLASH: &str = r#"
+schema = 1
+name = "clash"
+version = "1"
+api = "fleet:module@1"
+
+[core]
+capabilities = ["stamp:project", "exec:printf"]
+
+[[core.actions]]
+name = "clash.it"
+run = ["printf", "x"]
+"#;
+
+    #[tokio::test]
+    async fn a_module_that_does_not_fit_the_registry_is_refused_and_left_disabled() {
+        let mut f = fixture(Quotas::default());
+        let flow = Arc::clone(&f.flow);
+        f._server.shared.actions.preset_with(move || {
+            vec![
+                Arc::clone(&flow) as Arc<dyn Module>,
+                Arc::new(Projects::on_this_host()),
+            ]
+        });
+        let (_src, added) = install(&mut f, 1, CLASH).await;
+        let e = error_text(added);
+        assert!(
+            e.contains("\"project\"") && e.contains("left disabled"),
+            "{e}"
+        );
+        let enabled = |f: &Fixture| f.node.module("clash").unwrap().unwrap().enabled;
+        assert!(!enabled(&f), "installed, but disabled");
+        assert!(!names(call(&mut f, 3, list_req()).await).contains(&"clash.it".to_string()));
+
+        let e = error_text(call(&mut f, 4, enable_req("clash")).await);
+        assert!(e.contains("left disabled"), "{e}");
+        assert!(!enabled(&f));
+
+        // Turned on behind the daemon's back: listed with why it is out.
+        f.node.set_module_enabled("clash", true).unwrap();
+        let response::Kind::InstalledModules(m) = call(&mut f, 5, reload_req()).await else {
+            panic!("reload failed");
+        };
+        assert!(m.modules[0].problem.contains("\"project\""), "{m:?}");
+        let ls = request::Kind::ModuleList(fleet_proto::ModuleList::default());
+        let response::Kind::InstalledModules(m) = call(&mut f, 6, ls).await else {
+            panic!("ls failed");
+        };
+        assert!(m.modules[0].problem.contains("\"project\""), "{m:?}");
+        assert!(!names(call(&mut f, 7, list_req()).await).contains(&"clash.it".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_settings_save_reloads_only_when_config_toml_changes() {
+        let mut f = fixture(Quotas::default());
+        let config = f._dir.path().join("config.toml");
+        let builds = |f: &Fixture| f._server.shared.actions.builds();
+        let read = || run_req("t.settings", vec![]);
+        assert_eq!(message(call(&mut f, 1, read()).await), "Some(5)");
+        assert_eq!(message(call(&mut f, 2, read()).await), "Some(5)");
+        assert_eq!(builds(&f), 1, "an unchanged file reloads nothing");
+        std::fs::write(&config, "[modules.t]\nlimit = 9\n").unwrap();
+        assert_eq!(message(call(&mut f, 3, read()).await), "Some(9)");
+        assert_eq!(builds(&f), 2, "the save reloaded the registry");
+        assert_eq!(message(call(&mut f, 4, read()).await), "Some(9)");
+        assert_eq!(builds(&f), 2);
+        // An edit of the file that is there.
+        std::fs::write(&config, "[modules.t]\nlimit = 12\n").unwrap();
+        assert_eq!(message(call(&mut f, 5, read()).await), "Some(12)");
+        assert_eq!(builds(&f), 3);
+    }
+
+    #[tokio::test]
+    async fn without_a_module_declaring_settings_config_toml_is_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::open(dir.path()).unwrap());
+        let (server, _conn, _rx) = test_server_conn_in(Arc::clone(&node), dir.path());
+        server.shared.actions.preset_with(|| {
+            vec![Arc::new(Gen {
+                generation: 2,
+                gate: Arc::new(Semaphore::new(1)),
+                started: Arc::new(AtomicUsize::new(0)),
+            }) as Arc<dyn Module>]
+        });
+        let loaded = server.shared.actions.loaded(&node);
+        assert!(loaded.registry.is_ok());
+        assert!(!loaded.watches_config(), "no stat of config.toml per call");
+        node.shutdown();
     }
 }

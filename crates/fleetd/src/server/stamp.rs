@@ -140,7 +140,8 @@ pub(super) fn labels_for(
     if caller != Caller::User || labels.contains_key(PARENT_LABEL) {
         return Labels::new();
     }
-    let Ok(registry) = shared.actions.registry() else {
+    let loaded = shared.actions.loaded(node);
+    let Ok(registry) = &loaded.registry else {
         return Labels::new();
     };
     if !registry.stamps(labels) {
