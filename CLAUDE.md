@@ -10,3 +10,7 @@ Agent fleet manager in Rust. Read `docs/plan.md` and `docs/decisions/` before ma
 - Before finishing any change, run `fleet-perf run --suite wall` and `fleet-perf compare` (see `bench/README.md`); if anything regresses, stop and ask the user.
 - **Perf switch (ADR 0041):** while the repository variable `PERF_CI` is `off` (`gh variable get PERF_CI`), skip the wall and instr suites, locally and in CI: run tests, clippy and format only, and say "perf not measured (PERF_CI off)" in the PR. The baseline rules above still apply, and only the user sets or clears `PERF_CI`.
 - This Mac is also the self-hosted `perf-wall` runner: do not run the wall suite locally while a `perf-wall` CI job is running (check `gh run list --workflow ci.yml --status in_progress`). Wall numbers from a local run are advisory; CI is authoritative.
+
+## GUI screenshots
+
+To see or screenshot the GUI, run `scripts/gui-shot.sh` (see `.claude/skills/gui-screenshot/SKILL.md`, ADR 0193); never `screencapture`. Screenshots stay outside the repo.

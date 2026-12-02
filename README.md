@@ -680,6 +680,16 @@ The bundle holds `fleet-gui`, plus `fleetd` and `fleet` as siblings, so "Start f
 
 The bundle is unsigned. A copy that was downloaded (quarantined) is blocked by Gatekeeper on first open: right-click it and choose Open, or run `xattr -d com.apple.quarantine fleetd.app`. A bundle you built yourself is not quarantined. `scripts/bundle-macos.sh --icon-only` regenerates `assets/logo/fleetd.icns` (macOS 13–15) from `assets/logo/fleetd-icon.svg`; on macOS 26 the icon comes from `assets/logo/fleetd.icon`, compiled with Xcode 26's `actool` while bundling ([ADR 0104](docs/decisions/0104-macos-app-icon.md)).
 
+### Screenshots (for agents)
+
+`scripts/gui-shot.sh` builds the GUI, starts a throwaway fleetd with fixture agents, and saves a PNG of the window, with no Screen Recording prompt, also after a rebuild: the app captures its own window ([ADR 0193](docs/decisions/0193-gui-screenshots-self-capture.md)).
+
+```sh
+scripts/gui-shot.sh --theme dark --glass window --open 1,3 --out /tmp/shots/after.png
+```
+
+`--theme light|dark|system` and `--glass off|window|chrome` apply to that shot only; `--open` shows agents in panes (fixtures: 1 `lead` with child 2 `helper`, 3 `asker` with a question, 4 `done`); `--setup SCRIPT` replaces the fixtures. Shots go to `--out`, by default `$TMPDIR/fleet-gui-shots/`, never into the repository. `--help` has the rest. Underneath it is `fleet-gui --snapshot <png>`.
+
 ### Connecting
 
 On launch the GUI connects to the saved target. If that fails, or nothing is saved and no local daemon answers, a connect sheet offers:
