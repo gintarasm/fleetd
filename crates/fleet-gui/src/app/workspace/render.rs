@@ -494,6 +494,8 @@ impl Render for Workspace {
             pending,
             fresh: &fresh,
             role_chips: app.role_chips(),
+            finished_prefs: app.config().finished_prefs(),
+            dismissed: app.finishing(0).dismissed,
         };
         #[cfg(test)]
         {
@@ -880,6 +882,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::save_as_role_pane))
             .on_action(cx.listener(Self::remove_pane))
             .on_action(cx.listener(Self::restart))
+            .on_action(cx.listener(Self::dismiss_finished))
             .on_action(cx.listener(Self::remove))
             .on_action(cx.listener(Self::remove_exited))
             .on_action(cx.listener(Self::kill_selected))

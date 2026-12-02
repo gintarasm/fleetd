@@ -9,7 +9,7 @@
 //! checkout and branch when the node reports one.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use fleet_client::names::name_of;
@@ -23,7 +23,7 @@ use gpui::{
 
 use super::agent_mark::{MARK_SLOT, agent_mark};
 use super::controls::{self, ButtonKind, Tip};
-use super::keymap::{Kill, Remove, Restart};
+use super::keymap::{DismissFinished, Kill, Remove, RemoveExited, Restart};
 use super::question_view::{Click, question_block};
 use super::status_dot::{dot_color, status_dot};
 use super::tail_text::{head_text, tail_text};
@@ -31,6 +31,10 @@ use super::text_field::TextField;
 use super::theme::{Theme, Typography};
 use super::workspace::Workspace;
 use crate::core::approval::pending_text;
+use crate::core::finished::{
+    Finish, FinishedEntry, FinishedList, FinishedPrefs, ago, badged, finish_of, first_link,
+    result_note,
+};
 use crate::core::git;
 use crate::core::icons::Icon;
 use crate::core::kill::{AgentButtons, agent_buttons};
@@ -155,6 +159,10 @@ pub struct SidebarData<'a> {
     pub fresh: &'a HashMap<u64, f32>,
     /// Each agent's role chip text (ADR 0135).
     pub role_chips: &'a HashMap<u64, SharedString>,
+    /// What decides a badged finish (ADR 0193).
+    pub finished_prefs: FinishedPrefs,
+    /// Badged finishes the user dismissed.
+    pub dismissed: &'a BTreeSet<u64>,
 }
 
 /// What has the sidebar's keyboard focus ring.
@@ -473,7 +481,7 @@ fn render_filter(
 
 /// A group's header (a click collapses or expands it), then its tabs.
 fn render_group(
-    group: SidebarGroup,
+    mut group: SidebarGroup,
     data: &SidebarData<'_>,
     theme: &Theme,
     cx: &Context<Workspace>,
@@ -490,6 +498,9 @@ fn render_group(
         )
         .map(|(row, layout)| render_tab(row, layout, data, theme, cx))
         .collect();
+    let finished = std::mem::take(&mut group.finished);
+    let finished = (finished.count > 0)
+        .then(|| render_finished(&group.title, group.finished_open, finished, data, theme, cx));
     let title = group.title.clone();
     let selector = format!("group-{}", group.title);
     let count = group.collapsed.then(|| {
@@ -547,6 +558,232 @@ fn render_group(
         .gap(px(space::XXS))
         .child(header)
         .children(tabs)
+        .children(finished)
+}
+
+/// A group's Finished list (ADR 0193): a header with the count and Clear,
+/// then, while open, one compact line per finished agent under the live
+/// agent that spawned it.
+fn render_finished(
+    title: &str,
+    open: bool,
+    list: FinishedList,
+    data: &SidebarData<'_>,
+    theme: &Theme,
+    cx: &Context<Workspace>,
+) -> Div {
+    let toggle_title = title.to_owned();
+    let selector = format!("finished-{title}");
+    let count = list.count;
+    let clear = controls::icon_button(
+        SharedString::from(format!("finished-clear-{title}")),
+        Icon::Trash,
+        theme,
+        true,
+        Tip::new("Clear finished agents…"),
+    )
+    .debug_selector({
+        let title = title.to_owned();
+        move || format!("finished-{title}-clear")
+    })
+    .on_click(cx.listener(|_, _, window, cx| {
+        // Not also the header's click.
+        cx.stop_propagation();
+        window.dispatch_action(Box::new(RemoveExited), cx);
+    }));
+    let header = div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(space::XS))
+        .px(px(space::SM))
+        .py(px(space::XXS))
+        .rounded(px(radius::MD))
+        .cursor_pointer()
+        .type_style(text::CAPTION)
+        .text_color(theme.tertiary)
+        .hover(|s| s.bg(theme.hover))
+        .child(
+            div()
+                .flex_none()
+                .w(px(space::SM + space::XXS))
+                .child(if open { "▾" } else { "▸" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(SharedString::from(format!("Finished ({count})"))),
+        )
+        .child(clear)
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_finished(&toggle_title, cx)));
+    let lines: Vec<gpui::AnyElement> = if open {
+        list.owners
+            .into_iter()
+            .flat_map(|(owner, entries)| {
+                let n = entries.iter().filter(|e| e.depth == 0).count();
+                let owner_line = owner
+                    .and_then(|o| data.all_rows.iter().find(|r| r.info.id == o))
+                    .map(|r| {
+                        let id = r.info.id;
+                        div()
+                            .debug_selector(move || format!("finished-owner-{id}"))
+                            .pl(px(space::SM))
+                            .pt(px(space::XXS))
+                            .type_style(text::CAPTION)
+                            .text_color(theme.tertiary)
+                            .truncate()
+                            .child(SharedString::from(format!(
+                                "{} · {n} finished",
+                                tab_title(r, data.titles)
+                            )))
+                            .into_any_element()
+                    });
+                owner_line.into_iter().chain(
+                    entries
+                        .into_iter()
+                        .map(|e| finished_line(e, data, theme, cx)),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::XXS))
+        .pt(px(space::XS))
+        .child(header)
+        .children(lines)
+}
+
+/// One finished agent: its mark, how it finished, name, role, how long
+/// ago, and its last report's note with its link; a click peeks at it
+/// (read-only, transient, ADR 0103).
+fn finished_line(
+    e: FinishedEntry,
+    data: &SidebarData<'_>,
+    theme: &Theme,
+    cx: &Context<Workspace>,
+) -> gpui::AnyElement {
+    let id = e.row.info.id;
+    let (glyph, color) = match e.finish {
+        Finish::Clean => ("✓", theme.success),
+        Finish::Unreported => ("!", theme.warning),
+        Finish::Failed => ("✕", theme.danger),
+    };
+    let note = result_note(&e.row).to_owned();
+    let link = first_link(&note).map(str::to_owned);
+    let disclosure = (e.children > 0).then(|| {
+        let open = e.open;
+        let n = e.children;
+        div()
+            .id(("finished-disclose", id))
+            .debug_selector(move || format!("finished-disclose-{id}"))
+            .flex_none()
+            .cursor_pointer()
+            .child(SharedString::from(if open {
+                "▾".to_owned()
+            } else {
+                format!("▸ {n}")
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_disclosure(id, open, cx);
+                cx.stop_propagation();
+            }))
+    });
+    let link_el = link.map(|url| {
+        let shown = url.clone();
+        div()
+            .id(("finished-link", id))
+            .debug_selector(move || format!("finished-{id}-link"))
+            .flex_none()
+            .max_w(px(chrome::SIDEBAR_WIDTH * 0.4))
+            .truncate()
+            .cursor_pointer()
+            .text_color(theme.accent)
+            .hover(|s| s.underline())
+            .child(SharedString::from(shown))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_finished_link(&url, cx);
+                cx.stop_propagation();
+            }))
+    });
+    let role = data.role_chips.get(&id).cloned();
+    let rest = match &link_el {
+        // The note without its link, which shows on its own.
+        Some(_) => String::new(),
+        None => note,
+    };
+    div()
+        .id(("finished", id))
+        .debug_selector(move || format!("finished-{id}"))
+        .flex()
+        .flex_col()
+        .px(px(space::SM))
+        .py(px(space::XXS))
+        .ml(px(TREE_INDENT * (e.depth as f32 + 1.0)))
+        .rounded(px(radius::MD))
+        .cursor_pointer()
+        .type_style(text::CAPTION)
+        .text_color(theme.tertiary)
+        .hover(|s| s.bg(theme.hover))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(space::XS))
+                .children(disclosure)
+                .child(agent_mark(id, theme, data.agent_emoji))
+                .child(
+                    div()
+                        .debug_selector(move || format!("finished-{id}-{glyph}"))
+                        .flex_none()
+                        .text_color(color)
+                        .child(glyph),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .type_style(text::CALLOUT)
+                        .text_color(theme.secondary)
+                        .child(SharedString::from(tab_title(&e.row, data.titles))),
+                )
+                .children(role)
+                .child(
+                    div()
+                        .flex_none()
+                        .child(SharedString::from(ago(&e.row, data.now_ms))),
+                ),
+        )
+        .when(!rest.is_empty() || link_el.is_some(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(space::XS))
+                    .pl(px(MARK_SLOT + space::XS))
+                    .children(link_el)
+                    .when(!rest.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .debug_selector(move || format!("finished-{id}-note"))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(rest)),
+                        )
+                    }),
+            )
+        })
+        .on_click(cx.listener(move |this, _, window, cx| this.open_peek(id, window, cx)))
+        .into_any_element()
 }
 
 fn render_tab(
@@ -596,7 +833,9 @@ fn render_tab(
     let rang = data.bells.contains(&id);
     let fresh = data.fresh.get(&id).copied().filter(|f| *f > 0.0);
     let picked = data.selected.contains(&id);
-    let buttons: Vec<RowButton> = match agent_buttons(true, ended(row)) {
+    let badge =
+        finish_of(row).filter(|f| badged(*f, data.dismissed.contains(&id), data.finished_prefs));
+    let mut buttons: Vec<RowButton> = match agent_buttons(true, ended(row)) {
         AgentButtons::None => Vec::new(),
         AgentButtons::Stop => vec![(
             "stop",
@@ -619,6 +858,21 @@ fn render_tab(
             ),
         ],
     };
+    // A badged finish stays until dismissed (ADR 0193).
+    if let Some(f) = badge {
+        buttons.insert(
+            0,
+            (
+                "dismiss",
+                Icon::Check,
+                Box::new(DismissFinished { agent_id: id }),
+                match f {
+                    Finish::Unreported => "Dismiss: ended without a report",
+                    _ => "Dismiss the failure",
+                },
+            ),
+        );
+    }
     let children = layout.children;
     let compact = layout.compact();
     let disclosure = (layout.disclosure != Disclosure::Leaf).then(|| {

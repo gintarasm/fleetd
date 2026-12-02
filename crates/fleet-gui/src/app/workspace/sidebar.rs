@@ -123,6 +123,7 @@ impl Workspace {
             &app.statuses,
             &app.collapsed_groups(),
             app.disclosure(),
+            app.finishing(super::now_ms()),
         )
     }
 
@@ -388,6 +389,16 @@ impl Workspace {
         }
         self.app
             .update(cx, |a, cx| a.toggle_disclosure(id, open_now, cx));
+    }
+
+    /// A group's Finished header: opens or closes its list (ADR 0193).
+    pub(crate) fn toggle_finished(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.app.update(cx, |a, cx| a.toggle_finished(title, cx));
+    }
+
+    /// The link in a finished agent's note (a PR), in the browser.
+    pub(crate) fn open_finished_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        cx.open_url(url);
     }
 
     pub(crate) fn toggle_group(&mut self, title: &str, cx: &mut Context<Self>) {

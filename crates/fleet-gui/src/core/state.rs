@@ -76,6 +76,12 @@ pub struct GuiState {
     /// dropped.
     #[serde(deserialize_with = "lenient_tree_choices")]
     pub tree_disclosure: BTreeMap<String, TreeChoices>,
+    /// Keyed by target string: failed or unreported agents the user
+    /// dismissed, which fold like clean ones (ADR 0193).
+    pub dismissed_finished: BTreeMap<String, BTreeSet<u64>>,
+    /// Keyed by target string: the sidebar groups whose Finished list is
+    /// open (ADR 0193).
+    pub finished_open: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The sidebar tree's parents the user opened or folded, on one target

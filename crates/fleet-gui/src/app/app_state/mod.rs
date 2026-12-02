@@ -5,6 +5,9 @@
 mod actions;
 mod agents;
 mod events;
+mod finished;
+#[cfg(test)]
+pub use finished::CLOSE_GRACE;
 mod panes;
 mod projects;
 mod roles;
@@ -194,6 +197,9 @@ pub struct AppState {
     pub(super) exit_toasts: ExitToasts,
     /// Removes the oldest exit toast when its time is up (no ticking).
     exit_expiry: Option<Task<()>>,
+    /// Cleanly finished agents whose panes close, and when (ADR 0193).
+    finished_to_close: Vec<(u64, Instant)>,
+    finished_close: Option<Task<()>>,
     /// The agent whose success is being celebrated, and since when.
     pub(super) celebrating: Option<(u64, Instant)>,
     /// A config error from launch, still shown after the first connect.
@@ -338,6 +344,8 @@ impl AppState {
             config_error: None,
             exit_toasts: ExitToasts::default(),
             exit_expiry: None,
+            finished_to_close: Vec::new(),
+            finished_close: None,
             celebrating: None,
             pane_sync: PaneSync::default(),
             detected_presets: None,
@@ -479,6 +487,8 @@ impl AppState {
         self.since.clear();
         self.exit_toasts = ExitToasts::default();
         self.exit_expiry = None;
+        self.finished_to_close.clear();
+        self.finished_close = None;
         self.celebrating = None;
         self.pane_sync = PaneSync::default();
         self.reconnect_at = None;

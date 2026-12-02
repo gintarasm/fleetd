@@ -170,6 +170,9 @@ pub struct CardContent {
     pub waiting: bool,
     /// While collapsed: "3 children".
     pub hidden: Option<String>,
+    /// Agents it spawned that finished and folded away (ADR 0193):
+    /// "3 finished".
+    pub finished: Option<String>,
     /// The open question's text (ADR 0078): shown in place of the last
     /// line, with a Reply… button.
     pub question: Option<String>,
@@ -206,7 +209,23 @@ pub fn card_content(
             n => format!("{n} children"),
         }),
         question: open_question(&row.info).map(|q| q.text),
+        finished: None,
     }
+}
+
+/// How many of each agent's children (in `rows`) are in `folded`: the
+/// count its card shows in their place (ADR 0193).
+pub fn finished_children(
+    rows: &[AgentRow],
+    folded: &HashSet<u64>,
+) -> std::collections::HashMap<u64, usize> {
+    let mut out = std::collections::HashMap::new();
+    for r in rows.iter().filter(|r| folded.contains(&r.info.id)) {
+        if let Some(p) = parent_of(&r.info).filter(|p| !folded.contains(p)) {
+            *out.entry(p).or_insert(0) += 1;
+        }
+    }
+    out
 }
 
 /// The pane already showing `agent`, as `(tab, pane)`: the shown tab's

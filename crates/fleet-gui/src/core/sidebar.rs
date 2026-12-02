@@ -9,6 +9,7 @@ use fleet_client::names::{NAME_LABEL, name_of};
 use fleet_proto::{AgentInfo, AgentState};
 use serde::{Deserialize, Serialize};
 
+use super::finished::{FinishedList, FinishedPrefs, finished_list, folded};
 use super::git;
 
 use super::session::AgentRow;
@@ -236,6 +237,39 @@ pub struct SidebarGroup {
     pub agents: Vec<AgentRow>,
     /// How each of `agents` sits in the tree.
     pub layout: Vec<RowLayout>,
+    /// The agents folded out of the tree (ADR 0193); empty while a filter
+    /// is set or the group is collapsed.
+    pub finished: FinishedList,
+    /// Its Finished list is open.
+    pub finished_open: bool,
+}
+
+/// What decides which agents fold into a group's Finished list (ADR 0193).
+#[derive(Clone, Copy)]
+pub struct Finishing<'a> {
+    pub prefs: FinishedPrefs,
+    /// Failed or unreported agents the user dismissed.
+    pub dismissed: &'a BTreeSet<u64>,
+    /// The groups whose Finished list is open, by title.
+    pub open: &'a BTreeSet<String>,
+    pub now_ms: i64,
+}
+
+impl Finishing<'_> {
+    /// Nothing folds: every agent keeps its row.
+    pub fn off() -> Finishing<'static> {
+        static NONE_IDS: BTreeSet<u64> = BTreeSet::new();
+        static NONE_TITLES: BTreeSet<String> = BTreeSet::new();
+        Finishing {
+            prefs: FinishedPrefs {
+                fold: false,
+                keep_failed: true,
+            },
+            dismissed: &NONE_IDS,
+            open: &NONE_TITLES,
+            now_ms: 0,
+        }
+    }
 }
 
 /// [`group_agents`] narrowed by `filter`: groups with no agent passing it
@@ -261,11 +295,15 @@ pub fn sidebar_groups(
         statuses,
         collapsed,
         disclosure,
+        Finishing::off(),
     )
 }
 
 /// [`sidebar_groups`] for `groups` already made, as
-/// [`group_agents_by`] groups by folder or repository (ADR 0085).
+/// [`group_agents_by`] groups by folder or repository (ADR 0085). Without
+/// a filter, finished agents fold into each group's Finished list as
+/// `finishing` says (ADR 0193); a filter shows every match in the tree.
+#[allow(clippy::too_many_arguments)]
 pub fn narrow_groups(
     groups: Vec<Group>,
     home: &Path,
@@ -274,6 +312,7 @@ pub fn narrow_groups(
     statuses: &HashMap<u64, AgentStatus>,
     collapsed: &BTreeSet<String>,
     disclosure: &HashMap<u64, bool>,
+    finishing: Finishing<'_>,
 ) -> Vec<SidebarGroup> {
     groups
         .into_iter()
@@ -283,17 +322,38 @@ pub fn narrow_groups(
                     && query_matches(&filter.query, r, &name(r), home)
             };
             let count = g.agents.iter().filter(|r| passes(r)).count();
-            let (agents, layout) =
-                arrange(&g.agents, &passes, filter.is_active(), disclosure, statuses);
+            let is_collapsed = collapsed.contains(&g.title) && !filter.has_query();
+            let gone = if filter.is_active() || is_collapsed {
+                Default::default()
+            } else {
+                folded(
+                    &g.agents,
+                    &|id| finishing.dismissed.contains(&id),
+                    finishing.prefs,
+                )
+            };
+            let (agents, layout) = if gone.is_empty() {
+                arrange(&g.agents, &passes, filter.is_active(), disclosure, statuses)
+            } else {
+                let live: Vec<AgentRow> = g
+                    .agents
+                    .iter()
+                    .filter(|r| !gone.contains(&r.info.id))
+                    .cloned()
+                    .collect();
+                arrange(&live, &passes, false, disclosure, statuses)
+            };
             if agents.is_empty() && filter.is_active() {
                 return None;
             }
-            let is_collapsed = collapsed.contains(&g.title) && !filter.has_query();
+            let finished = finished_list(&g.agents, &gone, finishing.now_ms, disclosure);
             Some(SidebarGroup {
                 count,
                 agents: if is_collapsed { Vec::new() } else { agents },
                 layout: if is_collapsed { Vec::new() } else { layout },
                 collapsed: is_collapsed,
+                finished_open: finishing.open.contains(&g.title),
+                finished,
                 title: g.title,
             })
         })

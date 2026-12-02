@@ -209,6 +209,20 @@ impl Tabs {
         Some(pane)
     }
 
+    /// Closes `pane` in whichever tab holds it; that tab's focus moves to
+    /// its sibling if it had it. A tab's last pane stays, empty (as
+    /// [`Layout::close`]). Returns the pane that tab now focuses; `None`
+    /// for an unknown pane.
+    pub fn close_pane(&mut self, pane: PaneId) -> Option<PaneId> {
+        let i = self.tab_of(pane)?;
+        let tab = &mut self.tabs[i];
+        let next = tab.layout.close(pane)?;
+        if tab.focused == pane {
+            tab.focused = next;
+        }
+        Some(next)
+    }
+
     /// A new tab with one empty pane, right of the shown one, and shown.
     /// Returns its pane; `None` at [`MAX_TABS`].
     pub fn new_tab(&mut self) -> Option<PaneId> {
@@ -379,6 +393,23 @@ mod tests {
         assert_eq!(new, PaneId(3));
         assert_eq!(t.focused(), new);
         assert_eq!(t.layout().panes(), [PaneId(3), PaneId(2)]);
+    }
+
+    #[test]
+    fn close_pane_works_in_a_hidden_tab_and_keeps_a_last_pane() {
+        let mut t = Tabs::single();
+        let b = t.split(Axis::Horizontal).unwrap(); // 2, focused in tab 0
+        t.set_agent(b, Some(7));
+        t.new_tab().unwrap(); // pane 3, shown
+        assert_eq!(t.close_pane(b), Some(PaneId(1)));
+        assert_eq!(t.tab_layout(0).unwrap().panes(), [PaneId(1)]);
+        assert_eq!(t.tab_focused(0), Some(PaneId(1)));
+        assert_eq!(t.focused(), PaneId(3), "the shown tab keeps its focus");
+        // A tab's last pane stays, empty.
+        t.set_agent(PaneId(3), Some(8));
+        assert_eq!(t.close_pane(PaneId(3)), Some(PaneId(3)));
+        assert_eq!(t.agent(PaneId(3)), None);
+        assert_eq!(t.close_pane(PaneId(9)), None);
     }
 
     #[test]

@@ -264,6 +264,11 @@ pub enum Change {
     /// colour (ADR 0064).
     AgentEmoji(bool),
     AgentClipboard(bool),
+    /// `[gui] fold_finished`, `keep_failed`, `close_finished_panes`
+    /// (ADR 0193).
+    FoldFinished(bool),
+    KeepFailed(bool),
+    CloseFinishedPanes(bool),
 }
 
 impl Change {
@@ -288,13 +293,16 @@ impl Change {
             Change::Editor(_) => "editor",
             Change::AgentEmoji(_) => "agent_emoji",
             Change::AgentClipboard(_) => "agent_clipboard",
+            Change::FoldFinished(_) => "fold_finished",
+            Change::KeepFailed(_) => "keep_failed",
+            Change::CloseFinishedPanes(_) => "close_finished_panes",
         }
     }
 }
 
 /// The `[gui]` keys a Settings row writes, each with a Reset to default
 /// (#259). `connection` (the Connect sheet's) and `presets` are not here.
-pub const RESETTABLE: [&str; 18] = [
+pub const RESETTABLE: [&str; 21] = [
     "theme",
     "blur",
     "window_opacity",
@@ -313,6 +321,9 @@ pub const RESETTABLE: [&str; 18] = [
     "editor",
     "agent_emoji",
     "agent_clipboard",
+    "fold_finished",
+    "keep_failed",
+    "close_finished_panes",
 ];
 
 /// The change that sets `key` back to its default (`GuiConfig::default()`);
@@ -338,6 +349,9 @@ pub fn default_change(key: &str) -> Option<Change> {
         "editor" => Change::Editor(d.editor),
         "agent_emoji" => Change::AgentEmoji(d.agent_emoji),
         "agent_clipboard" => Change::AgentClipboard(d.agent_clipboard),
+        "fold_finished" => Change::FoldFinished(d.fold_finished),
+        "keep_failed" => Change::KeepFailed(d.keep_failed),
+        "close_finished_panes" => Change::CloseFinishedPanes(d.close_finished_panes),
         _ => return None,
     })
 }
@@ -454,6 +468,11 @@ impl Change {
             Change::Editor(v) => set(&mut c.editor, v.trim().to_owned(), "editor"),
             Change::AgentEmoji(v) => set(&mut c.agent_emoji, v, "agent_emoji"),
             Change::AgentClipboard(v) => set(&mut c.agent_clipboard, v, "agent_clipboard"),
+            Change::FoldFinished(v) => set(&mut c.fold_finished, v, "fold_finished"),
+            Change::KeepFailed(v) => set(&mut c.keep_failed, v, "keep_failed"),
+            Change::CloseFinishedPanes(v) => {
+                set(&mut c.close_finished_panes, v, "close_finished_panes")
+            }
         }
     }
 }
@@ -492,6 +511,9 @@ fn value_of(c: &GuiConfig, key: &str) -> Option<toml_edit::Value> {
         "editor" => c.editor.as_str().into(),
         "agent_emoji" => c.agent_emoji.into(),
         "agent_clipboard" => c.agent_clipboard.into(),
+        "fold_finished" => c.fold_finished.into(),
+        "keep_failed" => c.keep_failed.into(),
+        "close_finished_panes" => c.close_finished_panes.into(),
         _ => return None,
     })
 }
