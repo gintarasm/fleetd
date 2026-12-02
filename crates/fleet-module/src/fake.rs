@@ -13,6 +13,10 @@ pub struct FakeHost {
     pub agents: Vec<AgentInfo>,
     pub calls: Mutex<Vec<String>>,
     pub store: FakeStorage,
+    /// Every exec request, whole.
+    pub execs: Mutex<Vec<ExecRequest>>,
+    /// What exec answers (default: exit 0, stdout `out`).
+    pub exec_output: Option<ExecOutput>,
 }
 
 #[derive(Default)]
@@ -34,6 +38,8 @@ impl FakeHost {
             agents: Vec::new(),
             calls: Mutex::new(Vec::new()),
             store: FakeStorage::default(),
+            execs: Mutex::new(Vec::new()),
+            exec_output: None,
         }
     }
     pub fn with_agents(mut self, agents: Vec<AgentInfo>) -> Self {
@@ -58,11 +64,12 @@ impl Host for FakeHost {
     }
     fn exec(&self, req: ExecRequest) -> BoxFuture<'_, HostResult<ExecOutput>> {
         self.record(format!("exec {}", req.argv.join(" ")));
-        ready(Ok(ExecOutput {
+        self.execs.lock().unwrap().push(req);
+        ready(Ok(self.exec_output.clone().unwrap_or(ExecOutput {
             exit_code: Some(0),
             stdout: b"out".to_vec(),
             ..Default::default()
-        }))
+        })))
     }
     fn read_file(&self, req: ReadFileRequest) -> BoxFuture<'_, HostResult<FileData>> {
         self.record(format!("read {}", req.path));
