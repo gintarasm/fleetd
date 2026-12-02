@@ -379,7 +379,13 @@ impl Workspace {
     }
 
     /// Opens or folds `id`'s children; `open_now`: they are drawn.
+    /// Not while a filter holds every branch open: nothing would change
+    /// on screen, yet the fold would be saved (ADR 0172, 0192).
     pub(crate) fn toggle_disclosure(&mut self, id: u64, open_now: bool, cx: &mut Context<Self>) {
+        let typed = !self.filter_field.read(cx).text().trim().is_empty();
+        if typed || self.status_filter != StatusFilter::All {
+            return;
+        }
         self.app
             .update(cx, |a, cx| a.toggle_disclosure(id, open_now, cx));
     }

@@ -98,20 +98,15 @@ fn more_urgent(a: Option<AgentStatus>, b: Option<AgentStatus>) -> Option<AgentSt
 }
 
 /// Whether a parent at `depth` with `children` shows them: what the user
-/// chose (kept across launches, ADR 0192), else open when something below
-/// needs you; else a root is open up to [`COLLAPSE_OVER`] children and a
-/// deeper parent (its children are helpers) is folded.
-pub fn is_open(
-    id: u64,
-    children: usize,
-    depth: usize,
-    below: Option<AgentStatus>,
-    chosen: &HashMap<u64, bool>,
-) -> bool {
-    if let Some(&open) = chosen.get(&id) {
-        return open;
-    }
-    below == Some(AgentStatus::NeedsYou) || (depth == 0 && children <= COLLAPSE_OVER)
+/// chose (kept across launches, ADR 0192), else a root is open up to
+/// [`COLLAPSE_OVER`] children and a deeper parent (its children are
+/// helpers) is folded. Never from a status: a fold that opened and closed
+/// as a guessed status flickers would move the rows under the pointer.
+pub fn is_open(id: u64, children: usize, depth: usize, chosen: &HashMap<u64, bool>) -> bool {
+    chosen
+        .get(&id)
+        .copied()
+        .unwrap_or(depth == 0 && children <= COLLAPSE_OVER)
 }
 
 /// Opens or folds `id`'s children: the opposite of `open_now`, what is
@@ -198,8 +193,9 @@ pub fn arrange(
         } = step;
         let kids = tree.children(id).iter().filter(|k| keep.contains(k));
         let n = kids.clone().count();
-        let worst = if n == 0 || filtering { None } else { below(id) };
-        let open = filtering || is_open(id, n, depth, worst, chosen);
+        let open = filtering || is_open(id, n, depth, chosen);
+        // Only a folded parent shows what is below it.
+        let worst = if n == 0 || open { None } else { below(id) };
         out.0.push(row_of[&id].clone());
         out.1.push(RowLayout {
             depth,
@@ -212,7 +208,7 @@ pub fn arrange(
             context: filtering && !hits.contains(&id),
             last,
             guides,
-            folded: if open { None } else { worst },
+            folded: worst,
         });
         if open {
             // This row's own line goes on past its children when it has
@@ -331,7 +327,7 @@ mod tests {
         // A small family can be collapsed by hand too.
         let mut chosen = HashMap::new();
         toggle_disclosure(&mut chosen, 1, true);
-        assert!(!is_open(1, 2, 0, None, &chosen));
+        assert!(!is_open(1, 2, 0, &chosen));
     }
 
     #[test]
@@ -449,15 +445,38 @@ mod tests {
     }
 
     #[test]
-    fn a_helper_that_needs_you_opens_its_fold_unless_the_user_closed_it() {
+    fn a_helper_that_needs_you_bubbles_but_does_not_open_its_fold() {
         let rows = macro_tree();
         let statuses: HashMap<u64, AgentStatus> = [(22, AgentStatus::NeedsYou)].into();
-        let (out, _) = arrange(&rows, &all, false, &HashMap::new(), &statuses);
-        assert_eq!(ids(&out), [1, 10, 20, 21, 22, 30]);
-        let chosen: HashMap<u64, bool> = [(20, false)].into();
-        let (out, layout) = arrange(&rows, &all, false, &chosen, &statuses);
+        let (out, layout) = arrange(&rows, &all, false, &HashMap::new(), &statuses);
         assert_eq!(ids(&out), [1, 10, 20, 30]);
         assert_eq!(layout[2].folded, Some(AgentStatus::NeedsYou));
+    }
+
+    #[test]
+    fn deep_guides_pass_at_every_level_and_follow_the_filter() {
+        // 1 ─ 2 ─ 3 ─ 4, with 5 after 2 and 6 after 3.
+        let rows = [
+            run(1, None),
+            run(2, Some(1)),
+            run(3, Some(2)),
+            run(4, Some(3)),
+            run(6, Some(2)),
+            run(5, Some(1)),
+        ];
+        let chosen: HashMap<u64, bool> = [(2, true), (3, true)].into();
+        let got = layout_of(&rows, &chosen);
+        let at = |id: u64| got.iter().find(|(i, _)| *i == id).unwrap().1;
+        assert_eq!(at(4).depth, 3);
+        // Level 0 (under 1) goes on to 5; level 1 (under 2) to 6.
+        assert!(at(4).guide_at(0) && at(4).guide_at(1) && at(4).last);
+        assert!(at(6).guide_at(0) && at(6).last);
+        assert!(at(5).last && at(5).guides == 0);
+        // A filter that drops 5 and 6 makes 2 and 3 the last ones drawn.
+        let hit = |r: &AgentRow| r.info.id == 4;
+        let (out, layout) = arrange(&rows, &hit, true, &HashMap::new(), &HashMap::new());
+        assert_eq!(ids(&out), [1, 2, 3, 4]);
+        assert!(layout[1..].iter().all(|l| l.last && l.guides == 0));
     }
 
     #[test]
