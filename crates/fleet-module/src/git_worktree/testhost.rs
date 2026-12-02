@@ -2,6 +2,7 @@
 //! (git on temp repositories, never the network), reads real files, keeps
 //! agents and storage in memory.
 
+use crate::params::Params;
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -229,6 +230,10 @@ impl Host for LocalHost {
         }))
     }
 
+    fn settings(&self) -> BoxFuture<'_, HostResult<Params>> {
+        // git-worktree parses its own table.
+        ready(Ok(Params::default()))
+    }
     fn storage(&self) -> &dyn Storage {
         &self.store
     }

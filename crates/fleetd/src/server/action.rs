@@ -20,11 +20,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fleet_module::git_worktree::{GitWorktree, Settings, SettingsSource};
+use fleet_module::package::LOCAL_NODE;
 use fleet_module::projects::Projects;
 use fleet_module::{
     ActionError, BoxFuture, Caller, CancelFlag, DirEntry, DirListing, EntryKind, ExecOutput,
-    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Module, ReadFileRequest,
-    Registry, Storage,
+    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Module, Params,
+    ReadFileRequest, Registry, Storage,
 };
 use fleet_node::approval as node_approval;
 use fleet_node::lease::now_ms;
@@ -35,8 +36,8 @@ use fleet_node::scope::{Caller as NodeCaller, FORBIDDEN_PREFIX, Reach, forbidden
 use fleet_proto::action_result::Outcome;
 use fleet_proto::param_value::Value;
 use fleet_proto::{
-    ActionList, ActionResult, AgentInfo, AgentState, Forgotten, Frame, ParamValue, Response,
-    RunAction, SpawnAgent, StringList, StringMap, response,
+    ActionList, ActionResult, AgentInfo, AgentState, Forgotten, Frame, ParamSpec, ParamValue,
+    Response, RunAction, SpawnAgent, StringList, StringMap, response,
 };
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{info, warn};
@@ -309,6 +310,8 @@ async fn run(
             shared: Arc::clone(&s.shared),
             caller: s.caller,
             owned_prefix: w.owned_prefix.clone(),
+            module: w.id.clone(),
+            settings: w.settings.clone(),
             closed: closed.clone(),
             role: role.clone(),
             storage: NodeStorage {
@@ -363,6 +366,9 @@ struct NodeHost {
     shared: Arc<Shared>,
     caller: NodeCaller,
     owned_prefix: Option<String>,
+    /// The module's id and settings schema, for [`Host::settings`].
+    module: String,
+    settings: Vec<ParamSpec>,
     closed: watch::Receiver<()>,
     /// A role spawned through the module (ADR 0133).
     role: Option<RoleSpawn>,
@@ -628,6 +634,22 @@ impl Host for NodeHost {
         }))
     }
 
+    fn settings(&self) -> BoxFuture<'_, HostResult<Params>> {
+        // Read on each call, never at startup. TODO(slice 4): a save
+        // reloads the module (see `fleet_module::settings`).
+        let path = self.shared.actions.config.clone();
+        let (module, specs) = (self.module.clone(), self.settings.clone());
+        Box::pin(blocking(&self.node, move |_| {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(io::Error::other(format!("config.toml: {e}"))),
+            };
+            fleet_module::settings::read(&module, &specs, text.as_deref(), &[LOCAL_NODE])
+                .map_err(io::Error::other)
+        }))
+    }
+
     fn storage(&self) -> &dyn Storage {
         &self.storage
     }
@@ -674,14 +696,14 @@ mod tests {
     use fleet_proto::action_result::Outcome;
     use fleet_proto::param_value::Value;
     use fleet_proto::{
-        ActionCallers, ActionDone, ActionSpawned, ActionSpec, ListActions, ParamKind, ParamSpec,
-        ParamValue, Request, StringMap, request,
+        ActionCallers, ActionDone, ActionSpawned, ActionSpec, ListActions, ParamKind, Request,
+        StringMap, request,
     };
 
     use super::*;
     use crate::scope::Scope;
     use crate::server::Connection;
-    use crate::server::tests::{next_response, test_server_conn};
+    use crate::server::tests::{next_response, test_server_conn, test_server_conn_in};
 
     /// A module for tests (id `t`, owning `t.`): its actions say what
     /// they got and what the host did.
@@ -753,10 +775,21 @@ mod tests {
                 spec("spawn", Both, &[("labels", ParamKind::ParamLabels)]),
                 spec("block", Both, &[]),
                 spec("store", Both, &[]),
+                spec("settings", Both, &[]),
                 spec("exec", Both, &[("argv", ParamKind::ParamArgv)]),
                 spec("read", Both, &[("path", ParamKind::ParamPath)]),
                 spec("ls", Both, &[("path", ParamKind::ParamPath)]),
             ]
+        }
+        fn settings(&self) -> Vec<ParamSpec> {
+            vec![ParamSpec {
+                key: "limit".into(),
+                kind: ParamKind::ParamInt as i32,
+                default: Some(ParamValue {
+                    value: Some(Value::Int(5)),
+                }),
+                ..Default::default()
+            }]
         }
         fn run<'a>(
             &'a self,
@@ -765,6 +798,7 @@ mod tests {
         ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
             Box::pin(async move {
                 match call.action.as_str() {
+                    "settings" => Ok(done(format!("{:?}", host.settings().await?.int("limit")))),
                     "echo" | "mine" => Ok(done(format!(
                         "{:?} {:?} {}",
                         host.caller(),
@@ -894,7 +928,7 @@ mod tests {
     fn fixture(quotas: Quotas) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let node = Arc::new(Node::open(dir.path()).unwrap().with_quotas(quotas));
-        let (server, conn, rx) = test_server_conn(Arc::clone(&node));
+        let (server, conn, rx) = test_server_conn_in(Arc::clone(&node), dir.path());
         let flow = Arc::new(TestFlow::default());
         server.shared.actions.preset(vec![flow.clone()]);
         Fixture {
@@ -988,6 +1022,28 @@ mod tests {
         let theirs = names(call(&mut f, 2, request::Kind::ListActions(ListActions {})).await);
         assert_eq!(theirs.len(), all.len() - 1);
         assert!(!theirs.contains(&"t.mine".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_module_reads_its_own_settings_from_config_toml_on_each_call() {
+        let mut f = fixture(Quotas::default());
+        let config = f._dir.path().join("config.toml");
+        let mut read = async |id| call(&mut f, id, run_req("t.settings", vec![])).await;
+        let message = |kind| match outcome(kind) {
+            Outcome::Done(d) => d.message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(message(read(1).await), "Some(5)", "no file: the default");
+        // `off` is not an enabled module: its table is never checked.
+        std::fs::write(&config, "[modules.off]\nx = 1\n[modules.t]\nlimit = 9\n").unwrap();
+        assert_eq!(message(read(2).await), "Some(9)");
+        std::fs::write(&config, "[modules.t]\nlimit = \"no\"\n").unwrap();
+        let e = error_text(read(3).await);
+        assert!(e.contains("[modules.t] limit"), "{e}");
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        let e = error_text(read(4).await);
+        assert!(e.contains("config.toml"), "{e}");
     }
 
     #[tokio::test]

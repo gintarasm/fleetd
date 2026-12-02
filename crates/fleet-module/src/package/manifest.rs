@@ -470,7 +470,18 @@ fn param(key: String, raw: RawParam, nodes: &[&str]) -> Result<ParamSpec, String
         return Err(format!("{key:?}: a choice needs choices"));
     }
     let default = match raw.default {
-        Some(v) => Some(default(&key, k, v, &raw.choices, nodes)?),
+        // A default skips the call's scope check, so an agent param has none.
+        Some(_) if k == ParamKind::ParamAgent => {
+            return Err(format!("{key:?}: an agent param takes no default"));
+        }
+        Some(v) => Some(toml_value(
+            &format!("{key:?}"),
+            "the default",
+            k,
+            v,
+            &raw.choices,
+            nodes,
+        )?),
         None => None,
     };
     Ok(ParamSpec {
@@ -486,41 +497,38 @@ fn param(key: String, raw: RawParam, nodes: &[&str]) -> Result<ParamSpec, String
     })
 }
 
-/// A default as the param's [`ParamValue`], checked as a call's value
-/// would be (`agent` defaults are names or ids, resolved per call).
-fn default(
-    key: &str,
+/// A TOML value (a param's default, a setting) as a [`ParamValue`],
+/// checked as a call's value would be. `Err` starts with `at` and calls
+/// the value `what` ("the default"). An `agent` has no TOML value.
+pub(crate) fn toml_value(
+    at: &str,
+    what: &str,
     kind: ParamKind,
     v: toml::Value,
     choices: &[String],
     nodes: &[&str],
 ) -> Result<ParamValue, String> {
     use toml::Value as T;
-    let wrong = || format!("{key:?}: the default is not a {} value", kind_name(kind));
+    let wrong = || format!("{at}: {what} is not a {} value", kind_name(kind));
     let value = match (kind, v) {
         (ParamKind::ParamString | ParamKind::ParamText, T::String(s)) => Value::String(s),
         (ParamKind::ParamChoice, T::String(s)) => {
             if !choices.contains(&s) {
-                return Err(format!(
-                    "{key:?}: the default {s:?} is not one of its choices"
-                ));
+                return Err(format!("{at}: {what} {s:?} is not one of its choices"));
             }
             Value::String(s)
         }
         (ParamKind::ParamPath, T::String(s)) => {
             if !plain_absolute(&s) {
                 return Err(format!(
-                    "{key:?}: the default {s:?} is not an absolute path without `..`"
+                    "{at}: {what} {s:?} is not an absolute path without `..`"
                 ));
             }
             Value::String(s)
         }
         (ParamKind::ParamNode, T::String(s)) => {
             if !nodes.contains(&s.as_str()) {
-                return Err(format!(
-                    "{key:?}: no node {s:?} (known: {})",
-                    nodes.join(", ")
-                ));
+                return Err(format!("{at}: no node {s:?} (known: {})", nodes.join(", ")));
             }
             Value::String(s)
         }
@@ -531,10 +539,6 @@ fn default(
             let d = parse_duration(&s).ok_or_else(wrong)?;
             Value::Int(i64::try_from(d.as_millis()).map_err(|_| wrong())?)
         }
-        // A default skips the call's scope check, so an agent param has none.
-        (ParamKind::ParamAgent, _) => {
-            return Err(format!("{key:?}: an agent param takes no default"));
-        }
         (ParamKind::ParamArgv, T::Array(items)) => {
             let items = items
                 .into_iter()
@@ -544,7 +548,7 @@ fn default(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if items.is_empty() {
-                return Err(format!("{key:?}: the default command line is empty"));
+                return Err(format!("{at}: {what} command line is empty"));
             }
             Value::List(StringList { items })
         }
@@ -552,9 +556,7 @@ fn default(
             let entries = t
                 .into_iter()
                 .map(|(k, v)| match v {
-                    _ if k.starts_with("fleet.") => {
-                        Err(format!("{key:?}: label {k:?} is reserved"))
-                    }
+                    _ if k.starts_with("fleet.") => Err(format!("{at}: label {k:?} is reserved")),
                     T::String(s) => Ok((k, s)),
                     _ => Err(wrong()),
                 })

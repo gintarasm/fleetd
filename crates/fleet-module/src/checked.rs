@@ -13,6 +13,7 @@ use crate::host::{
     ListDirRequest, ReadFileRequest, Storage,
 };
 use crate::manifest::Manifest;
+use crate::params::Params;
 
 /// Set when the caller's connection closes; the action sees it at its next
 /// host call.
@@ -197,6 +198,13 @@ impl Host for Checked<'_> {
         }
     }
 
+    fn settings(&self) -> BoxFuture<'_, HostResult<Params>> {
+        match self.admit(false, Ok(())) {
+            Ok(()) => self.inner.settings(),
+            Err(e) => refused(e),
+        }
+    }
+
     fn storage(&self) -> &dyn Storage {
         &self.storage
     }
@@ -369,6 +377,18 @@ mod tests {
             Err(ActionError::Cancelled)
         );
         assert_eq!(fake.calls(), ["exec git a", "exec git worktree remove"]);
+    }
+
+    #[tokio::test]
+    async fn settings_are_the_modules_own_and_need_no_capability() {
+        let fake = FakeHost::new(Caller::Agent(1));
+        let none = manifest(&[]);
+        let cancel = CancelFlag::default();
+        let host = Checked::new(&fake, &none, cancel.clone());
+        assert!(host.settings().await.is_ok());
+        cancel.cancel();
+        assert_eq!(host.settings().await, Err(ActionError::Cancelled));
+        assert_eq!(fake.calls(), ["settings"]);
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ use std::pin::Pin;
 use fleet_proto::{AgentInfo, Forgotten, SpawnAgent};
 
 use crate::error::ActionError;
+use crate::params::Params;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type HostResult<T> = Result<T, ActionError>;
@@ -138,6 +139,10 @@ pub trait Host: Send + Sync {
     ) -> BoxFuture<'_, HostResult<()>>;
     /// Forgets exited agents in the caller's scope (capability `spawn`).
     fn forget(&self, ids: Vec<u64>) -> BoxFuture<'_, HostResult<Forgotten>>;
+    /// The module's own settings ([`crate::settings`]): `[modules.<name>]`
+    /// in `config.toml`, checked against its `[core.settings]`, defaults
+    /// filled in. Needs no capability.
+    fn settings(&self) -> BoxFuture<'_, HostResult<Params>>;
     /// The module's own storage (capability `storage:own`).
     fn storage(&self) -> &dyn Storage;
 }
@@ -190,6 +195,9 @@ impl<H: Host + ?Sized> Host for &H {
     }
     fn forget(&self, ids: Vec<u64>) -> BoxFuture<'_, HostResult<Forgotten>> {
         (**self).forget(ids)
+    }
+    fn settings(&self) -> BoxFuture<'_, HostResult<Params>> {
+        (**self).settings()
     }
     fn storage(&self) -> &dyn Storage {
         (**self).storage()
