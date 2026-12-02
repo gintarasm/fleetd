@@ -32,6 +32,7 @@ use fleet_module::{
     ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Live, Module, PaneCommand,
     Params, ReadFileRequest, Registry, Storage,
 };
+use fleet_module_host::{Limits, WasmModule};
 use fleet_node::approval as node_approval;
 use fleet_node::lease::now_ms;
 use fleet_node::node::{Node, ROLE_LABEL};
@@ -99,6 +100,17 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
+/// An installed package as a module: a [`WasmModule`] when `[core]` names
+/// a component (built from the bytes that were hashed; nothing is compiled
+/// until its first call, ADR 0183 §8), else manifest-only.
+fn module_of(installed: install::Installed) -> Loading {
+    match installed.wasm {
+        Some(wasm) => WasmModule::new(installed.package, wasm, Limits::default())
+            .map(|m| Arc::new(m) as Arc<dyn Module>),
+        None => Ok(Arc::new(ManifestModule::new(installed.package))),
+    }
+}
+
 /// One build of the live registry (slice 4): the built-ins plus the
 /// enabled installed modules, and their settings as read for it. A call
 /// keeps the build it started on to the end.
@@ -116,6 +128,9 @@ pub(super) struct Loaded {
     /// The installed modules could not be read (built-ins only): the next
     /// use builds again.
     incomplete: bool,
+    /// The modules of this build, for tests to tell builds apart.
+    #[cfg(test)]
+    modules: Vec<Arc<dyn Module>>,
 }
 
 impl Loaded {
@@ -126,7 +141,15 @@ impl Loaded {
             config: None,
             problems: HashMap::new(),
             incomplete: true,
+            #[cfg(test)]
+            modules: Vec::new(),
         }
+    }
+
+    /// Module `id` of this build.
+    #[cfg(test)]
+    pub(super) fn module(&self, id: &str) -> Option<Arc<dyn Module>> {
+        self.modules.iter().find(|m| m.id() == id).cloned()
     }
 
     /// Whether a save of `config.toml` replaces this build.
@@ -262,8 +285,9 @@ impl Actions {
             .into_iter()
             .filter(|r| r.enabled)
             .map(|r| {
-                let module = install::load_installed(&self.modules_dir, &r.name, &r.hash, NODES)
-                    .map(|p| Arc::new(ManifestModule::new(p)) as Arc<dyn Module>);
+                let module =
+                    install::load_installed_code(&self.modules_dir, &r.name, &r.hash, NODES)
+                        .and_then(module_of);
                 (r.name, module)
             })
             .collect();
@@ -326,6 +350,8 @@ impl Actions {
             (Some(stamp), settings)
         };
         Loaded {
+            #[cfg(test)]
+            modules: modules.clone(),
             registry: Registry::new(modules),
             settings,
             config,
@@ -588,10 +614,9 @@ async fn run(
 ) -> response::Kind {
     // This build to the end, whatever replaces it meanwhile.
     let loaded = Actions::loaded_async(&s.shared, &s.node).await;
-    let registry = match &loaded.registry {
-        Ok(r) => r,
-        Err(e) => return error(format!("modules unavailable: {e}")),
-    };
+    if let Err(e) = &loaded.registry {
+        return error(format!("modules unavailable: {e}"));
+    }
     // Per connection first, so one connection's queue cannot hold daemon
     // slots it is not using.
     let Ok(_conn_slot) = conn_slots.acquire_owned().await else {
@@ -602,22 +627,16 @@ async fn run(
     };
     let name = req.name.clone();
     info!(conn = s.conn, action = ?name, "action started");
-    let outcome = registry
-        .run(req, cancel, |w| NodeHost {
-            node: Arc::clone(&s.node),
-            shared: Arc::clone(&s.shared),
-            caller: s.caller,
-            owned_prefix: w.owned_prefix.clone(),
-            settings: loaded.settings_of(&w.id),
-            closed: closed.clone(),
-            role: role.clone(),
-            storage: NodeStorage {
-                node: Arc::clone(&s.node),
-                shared: Arc::clone(&s.shared),
-                module: w.id.clone(),
-            },
-        })
-        .await;
+    let call = Call {
+        node: Arc::clone(&s.node),
+        shared: Arc::clone(&s.shared),
+        caller: s.caller,
+        loaded: Arc::clone(&loaded),
+        cancel,
+        closed,
+        depth: 0,
+    };
+    let outcome = run_in(call, req, role).await;
     match outcome {
         Ok(outcome) => {
             info!(conn = s.conn, action = ?name, "action finished");
@@ -630,6 +649,53 @@ async fn run(
             error(e.to_string())
         }
     }
+}
+
+/// How deep `run-action` calls may nest (a module calling its own actions
+/// again): each level is a module instance of its own.
+const MAX_NESTED: u32 = 8;
+
+/// One action call, and what the calls it makes through `run-action`
+/// share with it: the caller, the registry build, the cancel flag and the
+/// connection.
+#[derive(Clone)]
+struct Call {
+    node: Arc<Node>,
+    shared: Arc<Shared>,
+    caller: NodeCaller,
+    loaded: Arc<Loaded>,
+    cancel: CancelFlag,
+    closed: watch::Receiver<()>,
+    /// How many `run-action` calls this one is nested in.
+    depth: u32,
+}
+
+/// Runs `req` as `call`'s caller on `call`'s registry build.
+fn run_in(
+    call: Call,
+    req: RunAction,
+    role: Option<RoleSpawn>,
+) -> BoxFuture<'static, HostResult<Outcome>> {
+    Box::pin(async move {
+        let registry = match &call.loaded.registry {
+            Ok(r) => r,
+            Err(e) => return Err(ActionError::failed(format!("modules unavailable: {e}"))),
+        };
+        registry
+            .run(req, call.cancel.clone(), |w| NodeHost {
+                module: w.id.clone(),
+                owned_prefix: w.owned_prefix.clone(),
+                settings: call.loaded.settings_of(&w.id),
+                role,
+                storage: NodeStorage {
+                    node: Arc::clone(&call.node),
+                    shared: Arc::clone(&call.shared),
+                    module: w.id.clone(),
+                },
+                call: call.clone(),
+            })
+            .await
+    })
 }
 
 /// Runs `f` on the blocking pool; a node error becomes the module's.
@@ -659,13 +725,14 @@ async fn admitted<T: Send + 'static>(
 
 /// The node, as one module's host for one call of `caller`'s.
 struct NodeHost {
-    node: Arc<Node>,
-    shared: Arc<Shared>,
-    caller: NodeCaller,
+    /// The call this host serves (its caller, node and connection), and
+    /// what the calls it makes through `run-action` share.
+    call: Call,
+    /// The module's id.
+    module: String,
     owned_prefix: Option<String>,
     /// The module's settings, as read for the registry's build.
     settings: Result<Params, String>,
-    closed: watch::Receiver<()>,
     /// A role spawned through the module (ADR 0133).
     role: Option<RoleSpawn>,
     storage: NodeStorage,
@@ -721,7 +788,7 @@ impl NodeHost {
     /// `Spawn` request does: the quotas and labels are checked first, then
     /// the request waits, and is withdrawn if the connection closes.
     async fn approve(&self, a: u64, req: &SpawnAgent, timeout_secs: u32) -> HostResult<()> {
-        let caller = self.caller;
+        let caller = self.call.caller;
         let spawn = req.clone();
         let owned = self.owned_prefix.clone();
         let role = self.role.as_ref().map(|r| {
@@ -731,7 +798,7 @@ impl NodeHost {
                 fleet_node::roles::ends_on_done(&r.stamp.snapshot),
             )
         });
-        let mut pending = blocking(&self.node, move |n| match &owned {
+        let mut pending = blocking(&self.call.node, move |n| match &owned {
             Some(prefix) => n.precheck_spawn_for_module(caller, &spawn, prefix),
             None => n.precheck_spawn(caller, &spawn),
         })
@@ -742,7 +809,7 @@ impl NodeHost {
             pending.model = model;
             pending.ends_on_done = ends_on_done;
         }
-        let approvals = self.node.approvals();
+        let approvals = self.call.node.approvals();
         if approvals.list().iter().filter(|p| p.parent == a).count() >= MAX_PENDING_PER_AGENT {
             return Err(from_io(&forbidden(format!(
                 "{MAX_PENDING_PER_AGENT} spawns of agent {a} already wait for approval"
@@ -757,7 +824,7 @@ impl NodeHost {
             pending = ticket.id(),
             "an action's spawn waits for approval"
         );
-        let mut closed = self.closed.clone();
+        let mut closed = self.call.closed.clone();
         let wait = Duration::from_secs(u64::from(timeout_secs));
         let decided = tokio::select! {
             r = tokio::time::timeout(wait, ticket.decision()) => r.ok(),
@@ -780,14 +847,14 @@ impl NodeHost {
 
 impl Host for NodeHost {
     fn caller(&self) -> Caller {
-        to_caller(self.caller)
+        to_caller(self.call.caller)
     }
 
     fn exec(&self, req: ExecRequest) -> BoxFuture<'_, HostResult<ExecOutput>> {
         // The node's own Exec (ADR 0091): its concurrency limit, process
         // group and timeout; dropping the future (the action's task ends)
         // kills the child.
-        let env = self.node.login_env();
+        let env = self.call.node.login_env();
         Box::pin(async move {
             primitives::exec(to_exec(req), env)
                 .await
@@ -797,7 +864,7 @@ impl Host for NodeHost {
     }
 
     fn read_file(&self, req: ReadFileRequest) -> BoxFuture<'_, HostResult<FileData>> {
-        Box::pin(blocking(&self.node, move |_| {
+        Box::pin(blocking(&self.call.node, move |_| {
             let d = primitives::read_file(&primitives::ReadFileRequest {
                 path: PathBuf::from(req.path),
                 offset: req.offset,
@@ -813,7 +880,7 @@ impl Host for NodeHost {
     }
 
     fn list_dir(&self, req: ListDirRequest) -> BoxFuture<'_, HostResult<DirListing>> {
-        Box::pin(blocking(&self.node, move |_| {
+        Box::pin(blocking(&self.call.node, move |_| {
             primitives::list_dir(&primitives::ListDirRequest {
                 path: PathBuf::from(req.path),
                 max_entries: req.max_entries as usize,
@@ -831,15 +898,16 @@ impl Host for NodeHost {
                     req.cwd = inside.to_string_lossy().into_owned();
                 }
             }
-            if let (NodeCaller::Agent(a), Some(timeout)) = (self.caller, self.node.spawn_approval())
+            if let (NodeCaller::Agent(a), Some(timeout)) =
+                (self.call.caller, self.call.node.spawn_approval())
             {
                 self.approve(a, &req, timeout).await?;
             }
-            let caller = self.caller;
+            let caller = self.call.caller;
             let owned = self.owned_prefix.clone();
             let stamp = self.role.as_ref().map(|r| r.stamp.clone());
-            let shared = Arc::clone(&self.shared);
-            let info = admitted(&self.shared, &self.node, move |n| {
+            let shared = Arc::clone(&self.call.shared);
+            let info = admitted(&self.call.shared, &self.call.node, move |n| {
                 // The user's spawn, in the folder it starts in (a new
                 // worktree): the modules' spawn hooks (ADR 0144).
                 super::stamp::stamp(&shared, n, caller, &mut req);
@@ -859,20 +927,22 @@ impl Host for NodeHost {
     }
 
     fn check_spawn(&self) -> BoxFuture<'_, HostResult<()>> {
-        let caller = self.caller;
-        Box::pin(blocking(&self.node, move |n| n.check_spawn(caller)))
+        let caller = self.call.caller;
+        Box::pin(blocking(&self.call.node, move |n| n.check_spawn(caller)))
     }
 
     fn list_agents(&self, selector: Labels) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
-        let caller = self.caller;
-        Box::pin(blocking(&self.node, move |n| n.list_for(caller, &selector)))
+        let caller = self.call.caller;
+        Box::pin(blocking(&self.call.node, move |n| {
+            n.list_for(caller, &selector)
+        }))
     }
 
     fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
         // Unscoped on purpose (safety checks only), so stripped to what
         // such a check needs: the `name` and the module's own labels.
         let owned = self.owned_prefix.clone();
-        Box::pin(blocking(&self.node, move |n| {
+        Box::pin(blocking(&self.call.node, move |n| {
             Ok(n.list()?
                 .into_iter()
                 .filter(|a| a.state() == AgentState::Running)
@@ -899,8 +969,8 @@ impl Host for NodeHost {
         set: Labels,
         remove: Vec<String>,
     ) -> BoxFuture<'_, HostResult<()>> {
-        let caller = self.caller;
-        Box::pin(admitted(&self.shared, &self.node, move |n| {
+        let caller = self.call.caller;
+        Box::pin(admitted(&self.call.shared, &self.call.node, move |n| {
             if let NodeCaller::Agent(a) = caller {
                 let reach = n.reach(a)?;
                 if !n.tree()?.reaches(a, &reach, agent) {
@@ -919,8 +989,8 @@ impl Host for NodeHost {
     }
 
     fn forget(&self, ids: Vec<u64>) -> BoxFuture<'_, HostResult<Forgotten>> {
-        let caller = self.caller;
-        Box::pin(admitted(&self.shared, &self.node, move |n| {
+        let caller = self.call.caller;
+        Box::pin(admitted(&self.call.shared, &self.call.node, move |n| {
             n.forget_by(caller, &ids, false, &Labels::new(), None)
                 .map(|o| Forgotten {
                     ids: o.forgotten,
@@ -939,6 +1009,55 @@ impl Host for NodeHost {
 
     fn storage(&self) -> &dyn Storage {
         &self.storage
+    }
+
+    /// A notification is a message to the user's mailbox, from the caller,
+    /// naming the module (ADR 0189).
+    fn notify(&self, title: String, body: String) -> BoxFuture<'_, HostResult<()>> {
+        let caller = self.call.caller;
+        let text = if body.is_empty() {
+            format!("[{}] {title}", self.module)
+        } else {
+            format!("[{}] {title}\n{body}", self.module)
+        };
+        Box::pin(admitted(&self.call.shared, &self.call.node, move |n| {
+            let req = fleet_proto::SendMessage {
+                body: text,
+                to_user: true,
+                ..Default::default()
+            };
+            n.send_message(caller, &req).map(|_| ())
+        }))
+    }
+
+    /// `fleet message <agent>` as the caller: the node holds it to the
+    /// caller's scope (and `Checked` to what `list_agents` shows).
+    fn message(&self, agent: u64, text: String) -> BoxFuture<'_, HostResult<()>> {
+        let caller = self.call.caller;
+        Box::pin(admitted(&self.call.shared, &self.call.node, move |n| {
+            let req = fleet_proto::SendMessage {
+                body: text,
+                agent_ids: vec![agent],
+                ..Default::default()
+            };
+            n.send_message(caller, &req).map(|_| ())
+        }))
+    }
+
+    /// Another action, as the caller, on this call's registry build and
+    /// cancel flag; it takes no slot of its own (its caller holds one).
+    fn run_action(&self, req: RunAction) -> BoxFuture<'_, HostResult<Outcome>> {
+        if self.call.depth >= MAX_NESTED {
+            let e = ActionError::failed(format!(
+                "{}: run-action nested more than {MAX_NESTED} deep",
+                req.name
+            ));
+            return Box::pin(std::future::ready(Err(e)));
+        }
+        let mut call = self.call.clone();
+        call.depth += 1;
+        info!(action = ?req.name, depth = call.depth, "action called by a module");
+        run_in(call, req, None)
     }
 }
 
@@ -1003,6 +1122,8 @@ mod tests {
         after_gate: Mutex<Vec<String>>,
         /// The module's `fs:read:` prefix.
         read_root: String,
+        /// How many `nest` calls ran.
+        nested: AtomicUsize,
     }
 
     impl Default for TestFlow {
@@ -1013,6 +1134,7 @@ mod tests {
                 most_running: AtomicUsize::new(0),
                 after_gate: Mutex::new(Vec::new()),
                 read_root: "/nowhere".into(),
+                nested: AtomicUsize::new(0),
             }
         }
     }
@@ -1049,6 +1171,7 @@ mod tests {
                 "spawn",
                 "labels:t.",
                 "storage:own",
+                "action:t.nest",
                 &read,
             ])
         }
@@ -1066,6 +1189,7 @@ mod tests {
                 spec("exec", Both, &[("argv", ParamKind::ParamArgv)]),
                 spec("read", Both, &[("path", ParamKind::ParamPath)]),
                 spec("ls", Both, &[("path", ParamKind::ParamPath)]),
+                spec("nest", Both, &[]),
             ]
         }
         fn settings(&self) -> Vec<ParamSpec> {
@@ -1085,6 +1209,15 @@ mod tests {
         ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
             Box::pin(async move {
                 match call.action.as_str() {
+                    // Calls itself through `run-action`, for ever.
+                    "nest" => {
+                        self.nested.fetch_add(1, Ordering::SeqCst);
+                        let req = RunAction {
+                            name: "t.nest".into(),
+                            ..Default::default()
+                        };
+                        host.run_action(req).await
+                    }
                     "settings" => Ok(done(format!("{:?}", host.settings().await?.int("limit")))),
                     "echo" | "mine" => Ok(done(format!(
                         "{:?} {:?} {}",
@@ -2274,6 +2407,99 @@ run = ["printf", "mine"]
             !has_say(names(call(&mut f, 16, list_req()).await)),
             "removed"
         );
+    }
+
+    #[tokio::test]
+    async fn run_action_runs_as_the_caller_and_nests_only_so_deep() {
+        let mut f = fixture(Quotas::default());
+        let flow = Arc::new(TestFlow::default());
+        f._server
+            .shared
+            .actions
+            .preset(vec![Arc::clone(&flow) as Arc<dyn Module>]);
+        let e = error_text(call(&mut f, 1, at_root(run_req("t.nest", vec![]))).await);
+        assert!(e.contains("nested more than 8 deep"), "{e}");
+        assert_eq!(
+            flow.nested.load(Ordering::SeqCst),
+            9,
+            "the call and 8 nested"
+        );
+    }
+
+    /// A WASM package (the host crate's test component) with one action.
+    const WASM: &str = r#"
+schema = 1
+name = "fixture"
+version = "1"
+api = "fleet:module@1"
+
+[core]
+wasm = "fixture.wasm"
+
+[[core.actions]]
+name = "fixture.echo"
+"#;
+
+    /// The test component. Never call one of its actions in this test
+    /// binary: the engine is process-wide, and
+    /// `installed_wasm_modules_load_lazily_and_reload_swaps_them` checks
+    /// that nothing started it (WASM calls are in `tests/modules.rs`).
+    const FIXTURE_WASM: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fleet-module-host/tests/fixtures/fixture.wasm"
+    );
+
+    /// No WASM call runs in this test binary (they are in
+    /// `tests/modules.rs`, against a real daemon), so the process-wide
+    /// engine tells whether loading, listing or reloading one started it.
+    #[tokio::test]
+    async fn installed_wasm_modules_load_lazily_and_reload_swaps_them() {
+        let mut f = fixture(Quotas::default());
+        names(call(&mut f, 1, list_req()).await);
+        assert!(
+            !fleet_module_host::engine_started(),
+            "no modules: no engine"
+        );
+
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("module.toml"), WASM).unwrap();
+        std::fs::copy(FIXTURE_WASM, src.path().join("fixture.wasm")).unwrap();
+        let source = src.path().to_string_lossy().into_owned();
+        let add = |approve_hash: String| {
+            request::Kind::ModuleAdd(fleet_proto::ModuleAdd {
+                source: source.clone(),
+                approve_hash,
+            })
+        };
+        let response::Kind::ModulePlan(plan) = call(&mut f, 2, add(String::new())).await else {
+            panic!("no plan");
+        };
+        let response::Kind::ModulePlan(done) = call(&mut f, 3, add(plan.hash)).await else {
+            panic!("not added");
+        };
+        assert!(done.done);
+        let all = names(call(&mut f, 4, list_req()).await);
+        assert!(all.contains(&"fixture.echo".to_string()), "{all:?}");
+        let actions = &f._server.shared.actions;
+        let first = actions.current().unwrap().module("fixture").unwrap();
+
+        let response::Kind::InstalledModules(m) = call(&mut f, 5, reload_req()).await else {
+            panic!("reload failed");
+        };
+        assert_eq!(m.modules[0].problem, "");
+        let actions = &f._server.shared.actions;
+        let second = actions.current().unwrap().module("fixture").unwrap();
+        assert!(
+            !std::ptr::addr_eq(Arc::as_ptr(&first), Arc::as_ptr(&second)),
+            "reload built a new instance"
+        );
+
+        let response::Kind::Ack(_) = call(&mut f, 6, disable_req("fixture")).await else {
+            panic!("not disabled");
+        };
+        let all = names(call(&mut f, 7, list_req()).await);
+        assert!(!all.iter().any(|a| a.starts_with("fixture.")), "{all:?}");
+        assert!(!fleet_module_host::engine_started(), "nothing was called");
     }
 
     /// Stamps `project`, as the built-in projects module does: it loads,

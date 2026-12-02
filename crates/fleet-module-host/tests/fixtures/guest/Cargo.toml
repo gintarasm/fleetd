@@ -1,0 +1,23 @@
+# The test component of `fleet-module-host` (ADR 0183). Not a workspace
+# member: built by `build.sh` for `wasm32-unknown-unknown` and committed
+# as `../fixture.wasm`, so CI needs no wasm toolchain.
+[package]
+name = "fleet-module-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

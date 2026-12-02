@@ -321,6 +321,28 @@ pub fn load_installed(
     hash: &str,
     nodes: &[&str],
 ) -> Result<Package, String> {
+    load_installed_code(modules_dir, name, hash, nodes).map(|i| i.package)
+}
+
+/// An installed package as checked against its hash, with its WASM
+/// component when `[core]` names one.
+#[derive(Clone, Debug)]
+pub struct Installed {
+    pub package: Package,
+    /// The component's bytes, as hashed: never read again after the check,
+    /// so what runs is what was approved (ADR 0189). `package` is parsed
+    /// from `module.toml`'s hashed bytes too.
+    pub wasm: Option<Vec<u8>>,
+}
+
+/// [`load_installed`], also keeping the bytes of the package's `[core]
+/// wasm` component, read in the same pass that hashed them.
+pub fn load_installed_code(
+    modules_dir: &Path,
+    name: &str,
+    hash: &str,
+    nodes: &[&str],
+) -> Result<Installed, String> {
     let dir = modules_dir.join(name);
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return Err(format!(
@@ -328,21 +350,61 @@ pub fn load_installed(
             dir.display()
         ));
     }
-    let now = hash_dir(&dir).map_err(|e| format!("module {name}: {e}"))?;
+    // Which files to keep: `module.toml`, and the component the manifest
+    // names now. The package is parsed from the kept, hashed bytes, which
+    // must name the same component.
+    let wasm_of = |p: &Package| match &p.core.code {
+        Code::Wasm(path) => Some(normal(path)),
+        _ => None,
+    };
+    let first = super::load(&dir, nodes).ok();
+    let wasm_path = first.as_ref().and_then(wasm_of);
+    let manifest_path = Path::new(super::MANIFEST_FILE);
+    let mut keep = vec![manifest_path];
+    keep.extend(wasm_path.as_deref());
+    let (now, mut kept) =
+        hash_dir_keeping(&dir, &keep).map_err(|e| format!("module {name}: {e}"))?;
     if now != hash {
         return Err(format!(
             "module {name}: its files changed since it was installed (fleet module update \
              {name} reinstalls it from its source)"
         ));
     }
-    let package = super::load(&dir, nodes).map_err(|e| format!("module {name}: {e}"))?;
+    let manifest_file = dir.join(super::MANIFEST_FILE);
+    let text = kept[0]
+        .take()
+        .ok_or_else(|| format!("module {name}: {} is missing", manifest_file.display()))?;
+    let package = String::from_utf8(text)
+        .map_err(|e| e.to_string())
+        .and_then(|text| super::parse(&text, nodes))
+        .map_err(|e| format!("module {name}: {}: {e}", manifest_file.display()))?;
     if package.name != name {
         return Err(format!(
             "module {name}: its module.toml names {:?}",
             package.name
         ));
     }
-    Ok(package)
+    if wasm_of(&package) != wasm_path {
+        return Err(format!(
+            "module {name}: its module.toml changed while it was read"
+        ));
+    }
+    let wasm =
+        match wasm_path {
+            None => None,
+            Some(path) => Some(kept.pop().flatten().ok_or_else(|| {
+                format!("module {name}: {} is not in the package", path.display())
+            })?),
+        };
+    Ok(Installed { package, wasm })
+}
+
+/// `path` without its `.` parts, as [`walk`] spells a file's path.
+fn normal(path: &str) -> PathBuf {
+    Path::new(path)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
 }
 
 /// What an update changes in the approved capabilities.
@@ -376,6 +438,25 @@ pub fn cap_diff(approved: &[String], declared: &[String]) -> CapDiff {
 /// their files. A symlink or any other kind of file is an error, so a
 /// package cannot point outside its folder.
 pub fn hash_dir(dir: &Path) -> Result<String, String> {
+    hash_dir_keeping(dir, &[]).map(|(hash, _)| hash)
+}
+
+/// The relative paths of the regular files under `dir`, as [`hash_dir`]
+/// spells them (byte for byte).
+fn files_of(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    walk(dir, Path::new(""), &mut files)?;
+    Ok(files
+        .into_iter()
+        .map(|(rel, _, _)| PathBuf::from(std::ffi::OsStr::from_bytes(&rel)))
+        .collect())
+}
+
+/// [`hash_dir`], also returning the bytes of the files at the relative
+/// paths `keep`, in their order (`None` for one that is not there).
+#[allow(clippy::type_complexity)]
+fn hash_dir_keeping(dir: &Path, keep: &[&Path]) -> Result<(String, Vec<Option<Vec<u8>>>), String> {
+    let mut kept = vec![None; keep.len()];
     let mut files = Vec::new();
     walk(dir, Path::new(""), &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -384,6 +465,10 @@ pub fn hash_dir(dir: &Path) -> Result<String, String> {
     for (rel, path, exec) in files {
         let (mut f, meta) = open_regular(&path)?;
         let len = meta.len();
+        let at = keep
+            .iter()
+            .position(|k| *k == Path::new(std::ffi::OsStr::from_bytes(&rel)));
+        let mut keeping = at.map(|_| Vec::with_capacity(usize::try_from(len).unwrap_or(0)));
         if (meta.permissions().mode() & 0o111 != 0) != exec {
             return Err(format!("{}: changed while it was read", path.display()));
         }
@@ -400,9 +485,15 @@ pub fn hash_dir(dir: &Path) -> Result<String, String> {
             }
             read += n as u64;
             h.update(&buf[..n]);
+            if let Some(k) = keeping.as_mut() {
+                k.extend_from_slice(&buf[..n]);
+            }
         }
         if read != len {
             return Err(format!("{}: changed while it was read", path.display()));
+        }
+        if let Some(at) = at {
+            kept[at] = keeping;
         }
     }
     let digest = h.finalize();
@@ -411,7 +502,7 @@ pub fn hash_dir(dir: &Path) -> Result<String, String> {
     for b in digest {
         out.push_str(&format!("{b:02x}"));
     }
-    Ok(out)
+    Ok((out, kept))
 }
 
 /// Collects `(relative path bytes, path, executable)` of the regular files
@@ -540,11 +631,14 @@ fn check_files(dir: &Path, package: &Package) -> Result<(), String> {
         Code::Command(argv) if argv[0].contains('/') => named.push(&argv[0]),
         _ => {}
     }
+    // Spelled exactly as the file is (a case-insensitive file system would
+    // find `Core.wasm` as `core.wasm`, which the load then cannot).
+    let files = files_of(dir)?;
     for rel in named {
-        let path = dir.join(rel);
-        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        if !files.contains(&normal(rel)) {
             return Err(format!(
-                "module.toml names {rel:?}, which is not a file in the package"
+                "module.toml names {rel:?}, which is not a file in the package \
+                 (names are matched exactly, case included)"
             ));
         }
     }
