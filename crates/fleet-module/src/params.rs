@@ -13,6 +13,10 @@ use crate::error::ActionError;
 use crate::host::{Caller, Host, Labels};
 use crate::manifest::plain_absolute;
 
+/// The controller's own node: until M6 the only one a `node` param may
+/// name (modules spec §4).
+pub const LOCAL_NODE: &str = "local";
+
 /// The label an agent's name is in (ADR 0052).
 const NAME_LABEL: &str = "name";
 
@@ -25,7 +29,7 @@ impl Params {
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0.get(key)?.value.as_ref()
     }
-    /// A `string`, `text`, `choice` or `path` param.
+    /// A `string`, `text`, `choice`, `path` or `node` param.
     pub fn string(&self, key: &str) -> Option<&str> {
         match self.get(key)? {
             Value::String(s) => Some(s),
@@ -81,6 +85,7 @@ fn kind_name(kind: ParamKind) -> &'static str {
         ParamKind::ParamAgent => "agent",
         ParamKind::ParamArgv => "argv",
         ParamKind::ParamLabels => "labels",
+        ParamKind::ParamNode => "node",
     }
 }
 
@@ -170,6 +175,10 @@ async fn check_value(
         (ParamKind::ParamPath, Value::String(s)) => {
             Err(bad(format!("{s:?} is not an absolute path without `..`")))
         }
+        (ParamKind::ParamNode, Value::String(s)) if s == LOCAL_NODE => Ok(value.clone()),
+        (ParamKind::ParamNode, Value::String(s)) => Err(bad(format!(
+            "no node {s:?} (the only node is {LOCAL_NODE:?})"
+        ))),
         (ParamKind::ParamArgv, Value::List(l)) if !l.items.is_empty() => Ok(value.clone()),
         (ParamKind::ParamArgv, Value::List(_)) => Err(bad("the command line is empty".into())),
         (ParamKind::ParamLabels, Value::Map(m)) => {
@@ -277,6 +286,7 @@ mod tests {
                 param("command", ParamKind::ParamArgv),
                 param("labels", ParamKind::ParamLabels),
                 param("note", ParamKind::ParamText),
+                param("on", ParamKind::ParamNode),
             ],
             ..Default::default()
         }
@@ -351,6 +361,7 @@ mod tests {
                 ("command", list(&["claude", "-p"])),
                 ("labels", map(&[("role", "rev"), ("git.base", "main")])),
                 ("note", s("a\nb")),
+                ("on", s(LOCAL_NODE)),
             ],
         )
         .await
@@ -371,6 +382,7 @@ mod tests {
             Some("rev")
         );
         assert_eq!(p.string("note"), Some("a\nb"));
+        assert_eq!(p.string("on"), Some(LOCAL_NODE));
         assert_eq!(p.string("nothing"), None);
         assert_eq!(p.bool("slug"), None, "the wrong getter is None");
     }
@@ -427,6 +439,13 @@ mod tests {
         );
         assert!(invalid(
             check(&host, vec![("slug", s("x")), ("agent", b(true))]).await
+        ));
+        assert!(
+            invalid(check(&host, vec![("slug", s("x")), ("on", s("mac-mini"))]).await),
+            "an unknown node"
+        );
+        assert!(invalid(
+            check(&host, vec![("slug", s("x")), ("on", i(1))]).await
         ));
     }
 

@@ -302,6 +302,7 @@ fn kind_name(kind: ParamKind) -> &'static str {
         ParamKind::ParamAgent => "agent",
         ParamKind::ParamArgv => "argv",
         ParamKind::ParamLabels => "labels",
+        ParamKind::ParamNode => "node",
     }
 }
 

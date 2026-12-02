@@ -83,10 +83,12 @@ struct Client {
 impl Client {
     fn connect(dir: &Path) -> Self {
         let stream = UnixStream::connect(dir.join("fleetd.sock")).expect("connect");
-        // Set once: macOS refuses the option after the peer has closed.
-        stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        // Set once: macOS refuses the option after the peer has closed. A
+        // rejected connection may be closed already, and then reads don't block.
+        match stream.set_read_timeout(Some(Duration::from_millis(100))) {
+            Err(e) if e.kind() != ErrorKind::InvalidInput => panic!("read timeout: {e}"),
+            _ => {}
+        }
         Client {
             stream,
             buf: BytesMut::new(),
@@ -110,9 +112,13 @@ impl Client {
     }
 
     fn send(&mut self, frame: Frame) {
+        self.try_send(frame).unwrap();
+    }
+
+    fn try_send(&mut self, frame: Frame) -> std::io::Result<()> {
         let mut out = BytesMut::new();
         FrameCodec::default().encode(frame, &mut out).unwrap();
-        self.stream.write_all(&out).unwrap();
+        self.stream.write_all(&out)
     }
 
     fn send_raw(&mut self, bytes: &[u8]) {
@@ -670,7 +676,12 @@ fn too_many_connections_rejected() {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let mut c = Client::connect(dir.path());
-        c.send(hello(PROTOCOL_VERSION));
+        // While the slot is still taken, fleetd rejects and closes without
+        // reading, so it may be gone before the hello is written.
+        match c.try_send(hello(PROTOCOL_VERSION)) {
+            Err(e) if e.kind() != ErrorKind::BrokenPipe => panic!("send hello: {e}"),
+            _ => {}
+        }
         match c.next_frame() {
             Some(Frame::HelloOk(_)) => break,
             Some(Frame::Reject(_)) | None => {

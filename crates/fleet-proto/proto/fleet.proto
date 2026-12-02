@@ -658,7 +658,9 @@ enum ActionCallers {
 // string, text (multi-line), choice (one of `choices`), path (an absolute
 // directory on the node): `string`; bool: `bool`; int, duration
 // (milliseconds): `int`; agent: an id (`int`) or an id or name (`string`),
-// passed to the workflow as the id (`int`); argv: `list`; labels: `map`.
+// passed to the workflow as the id (`int`); argv: `list`; labels: `map`;
+// node (a node's name; until M6 only the controller's local node, `local`):
+// `string`.
 enum ParamKind {
   PARAM_KIND_UNSPECIFIED = 0;
   PARAM_STRING = 1;
@@ -671,6 +673,7 @@ enum ParamKind {
   PARAM_AGENT = 8;
   PARAM_ARGV = 9;
   PARAM_LABELS = 10;
+  PARAM_NODE = 11;
 }
 
 message StringList { repeated string items = 1; }

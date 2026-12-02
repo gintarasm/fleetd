@@ -192,14 +192,10 @@ pub struct Registry {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    crate::manifest::valid_name(id)
 }
 
-fn check_spec(spec: &ActionSpec) -> Result<(), String> {
+pub(crate) fn check_spec(spec: &ActionSpec) -> Result<(), String> {
     let mut keys = HashSet::new();
     for p in &spec.params {
         if p.key.is_empty() || !keys.insert(p.key.as_str()) {

@@ -11,7 +11,7 @@ workspace = true
 fleet-proto = { version = "0.1.0", path = "../fleet-proto" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-toml = "1.2.1"
+toml = { version = "1.2.1", features = ["preserve_order"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
