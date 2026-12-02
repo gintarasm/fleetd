@@ -1,4 +1,4 @@
-//! The host a workflow actually gets: every call checked against its
+//! The host a module actually gets: every call checked against its
 //! [`Manifest`] before it reaches the real host, and cancelled once the
 //! caller's connection closes (ADR 0092).
 
@@ -28,9 +28,9 @@ impl CancelFlag {
     }
 }
 
-/// Cancellation as the workflow sees it: once cancelled, its next host call
+/// Cancellation as the module sees it: once cancelled, its next host call
 /// fails with [`ActionError::Cancelled`]. Calls after that run again, so
-/// the workflow can roll back what it did (remove a worktree it just made),
+/// the module can roll back what it did (remove a worktree it just made),
 /// except those that start something new: `spawn` and `check_spawn` stay
 /// cancelled.
 struct Gate {
@@ -90,7 +90,7 @@ impl<'a> Checked<'a> {
         if self.manifest.allows_spawn() {
             Ok(())
         } else {
-            Err("the workflow did not declare the capability `spawn`".into())
+            Err("the module did not declare the capability `spawn`".into())
         }
     }
 
@@ -98,7 +98,7 @@ impl<'a> Checked<'a> {
         if self.manifest.allows_read(path) {
             Ok(())
         } else {
-            Err(format!("the workflow may not read {path:?}"))
+            Err(format!("the module may not read {path:?}"))
         }
     }
 }
@@ -116,7 +116,7 @@ impl Host for Checked<'_> {
             Ok(())
         } else {
             Err(format!(
-                "the workflow may not run {argv0:?} (no `exec:{argv0}`)"
+                "the module may not run {argv0:?} (no `exec:{argv0}`)"
             ))
         };
         match self.admit(false, allowed) {
@@ -180,7 +180,7 @@ impl Host for Checked<'_> {
         let allowed = match outside {
             None => Ok(()),
             Some(key) => Err(format!(
-                "label {key:?} is not in the workflow's own prefix ({})",
+                "label {key:?} is not in the module's own prefix ({})",
                 self.manifest.owned_prefix().unwrap_or("none")
             )),
         };
@@ -202,7 +202,7 @@ impl Host for Checked<'_> {
     }
 }
 
-/// The workflow's storage, behind `storage:own` and the gate.
+/// The module's storage, behind `storage:own` and the gate.
 struct CheckedStorage<'a> {
     inner: &'a dyn Storage,
     allowed: bool,
@@ -216,7 +216,7 @@ impl CheckedStorage<'_> {
             Ok(())
         } else {
             Err(ActionError::forbidden(
-                "the workflow did not declare the capability `storage:own`",
+                "the module did not declare the capability `storage:own`",
             ))
         }
     }
@@ -355,7 +355,7 @@ mod tests {
             host.exec(exec(&["git", "b"])).await,
             Err(ActionError::Cancelled)
         );
-        // The workflow now rolls back: plain calls run again...
+        // The module now rolls back: plain calls run again...
         assert!(
             host.exec(exec(&["git", "worktree", "remove"]))
                 .await

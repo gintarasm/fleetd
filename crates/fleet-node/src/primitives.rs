@@ -1,7 +1,7 @@
 //! Node primitives (ADR 0091): `Exec`, `ReadFile` and `ListDir`.
 //!
 //! Plain Rust types and functions, so the daemon's request handler and the
-//! workflow host (in process, ADR 0092) call the same code. Everything here
+//! module host (in process, ADR 0092) call the same code. Everything here
 //! blocks, so it runs on blocking threads, never on the PTY output path;
 //! nothing starts a thread or timer until a call is made.
 

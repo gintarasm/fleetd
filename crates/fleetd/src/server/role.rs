@@ -240,7 +240,7 @@ impl Connection {
         let prepared = blocking(&self.node, move |n| {
             let mut p = prepare(n, &state_dir, caller, &req);
             // The user's: stamped before it starts (ADR 0144). A worktree
-            // spawn is stamped by the workflow's host, in its new worktree.
+            // spawn is stamped by the module's host, in its new worktree.
             if let Ok(p) = &mut p
                 && !p.worktree
             {
@@ -859,7 +859,7 @@ mod tests {
         let (approved_tx, mut approved_rx) = mpsc::unbounded_channel();
         f.conn.approved_tx = approved_tx;
         // 1: as asked; 2: the command changed; 3: only `worktree` changed
-        // (it must be refused, not sent on to ask again in the workflow).
+        // (it must be refused, not sent on to ask again in the module).
         for (id, edit) in [
             (1, None),
             (2, Some(r#"program = ["/bin/sh", "-c", "exec sleep 601"]"#)),
@@ -1178,7 +1178,7 @@ mod tests {
                 })
                 .await
         );
-        // Asked inside the workflow's host (server/action.rs).
+        // Asked inside the module's host (server/action.rs).
         let pending = wait_pending(&f.node).await;
         assert_eq!(pending.role, "coder");
         assert_eq!(pending.model, "sonnet");
@@ -1207,7 +1207,7 @@ mod tests {
         );
     }
 
-    /// A repository with one commit, and the git-worktree workflow putting
+    /// A repository with one commit, and the git-worktree module putting
     /// worktrees under `<tmp>/wt`.
     fn worktree_fx(f: &Fx, tmp: &Path) -> String {
         git(tmp, &["init", "-q", "-b", "main", "repo"]);
@@ -1218,7 +1218,7 @@ mod tests {
         std::fs::write(
             f.state.path().join("config.toml"),
             format!(
-                "[workflows.git-worktree]\nroot = \"{}/wt\"\nfetch_base = false\n",
+                "[modules.git-worktree]\nroot = \"{}/wt\"\nfetch_base = false\n",
                 tmp.display()
             ),
         )
@@ -1314,7 +1314,7 @@ mod tests {
                 })
                 .await
         );
-        // Approval is asked once, inside the workflow's host, naming the
+        // Approval is asked once, inside the module's host, naming the
         // role; the worktree exists while it waits.
         let pending = wait_pending(&f.node).await;
         assert_eq!(pending.role, "coder");

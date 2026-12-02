@@ -41,7 +41,7 @@ impl Daemon {
         std::fs::write(
             root.join("config.toml"),
             format!(
-                "[workflows.git-worktree]\nroot = \"{}/wts\"\nfetch_base = false\n",
+                "[modules.git-worktree]\nroot = \"{}/wts\"\nfetch_base = false\n",
                 root.display()
             ),
         )

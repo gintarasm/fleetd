@@ -1,7 +1,7 @@
-//! The host's checks on every call, before the workflow sees it (ADR 0092,
+//! The host's checks on every call, before the module sees it (ADR 0092,
 //! M4 spec §2): who may call the action, unknown and missing params, kinds,
 //! choices, user-only params, and the scope rule: an `agent` param names
-//! an agent the caller may see, else `forbidden:`. Workflows therefore
+//! an agent the caller may see, else `forbidden:`. Modules therefore
 //! never re-implement scope.
 
 use std::collections::{BTreeMap, HashMap};
@@ -85,8 +85,8 @@ fn kind_name(kind: ParamKind) -> &'static str {
 }
 
 /// Checks a call of `spec` by `host`'s caller with `given` params (see the
-/// module). `owned` is the workflow's owned label prefix: an agent may not
-/// put keys of it in a `labels` param (only the workflow writes them).
+/// module). `owned` is the module's owned label prefix: an agent may not
+/// put keys of it in a `labels` param (only the module writes them).
 pub async fn validate(
     spec: &ActionSpec,
     host: &dyn Host,
@@ -181,7 +181,7 @@ async fn check_value(
                     && key.starts_with(prefix)
                 {
                     return Err(ActionError::forbidden(format!(
-                        "label {key:?} is in prefix {prefix:?}, which only the workflow writes (agent {a} set it)"
+                        "label {key:?} is in prefix {prefix:?}, which only the module writes (agent {a} set it)"
                     )));
                 }
             }

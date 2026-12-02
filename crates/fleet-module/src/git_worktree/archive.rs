@@ -272,7 +272,7 @@ pub async fn prune(
     made.sort_by(|a, b| a.0.cmp(&b.0));
     let agents = git.host.list_agents(Labels::new()).await?;
     let everyone = git.host.running_agents().await?;
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = config.note.iter().cloned().collect();
     if config.fetch_base {
         let bases: BTreeSet<&str> = made.iter().map(|(_, r)| r.base.as_str()).collect();
         for base in bases.into_iter().filter(|b| !b.is_empty()) {

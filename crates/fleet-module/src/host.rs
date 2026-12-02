@@ -1,5 +1,5 @@
-//! What a workflow may call: the [`Host`] trait, shaped like the M5
-//! `workflow` WIT world's imports, and the [`Storage`] it owns.
+//! What a module may call: the [`Host`] trait, shaped like the M5
+//! `module` WIT world's imports, and the [`Storage`] it owns.
 //!
 //! Async methods return boxed futures, so `dyn Host` works (a WASM host is
 //! another implementation, behind the same pointer).
@@ -100,8 +100,8 @@ pub struct DirListing {
     pub truncated: bool,
 }
 
-/// What a workflow may call. One host serves one action call of one
-/// workflow: it knows the caller and the workflow (its storage, its owned
+/// What a module may call. One host serves one action call of one
+/// module: it knows the caller and the module (its storage, its owned
 /// label prefix). Everything acts as the caller: spawns are the caller's
 /// spawns (parent, narrowed labels, quotas, approval), lists and forgets
 /// stay in the caller's scope.
@@ -115,21 +115,21 @@ pub trait Host: Send + Sync {
     /// `ListDir` on the node (capability `fs:read:<prefix>`).
     fn list_dir(&self, req: ListDirRequest) -> BoxFuture<'_, HostResult<DirListing>>;
     /// Starts an agent as the caller (capability `spawn`). Keys of the
-    /// workflow's owned label prefix replace inherited ones (ADR 0092).
+    /// module's owned label prefix replace inherited ones (ADR 0092).
     fn spawn(&self, req: SpawnAgent) -> BoxFuture<'_, HostResult<AgentInfo>>;
     /// Whether the caller may spawn one more agent now (the quotas), as a
-    /// dry run before the workflow makes side effects.
+    /// dry run before the module makes side effects.
     fn check_spawn(&self) -> BoxFuture<'_, HostResult<()>>;
     /// The agents in the caller's scope whose labels contain `selector`.
     fn list_agents(&self, selector: Labels) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>>;
     /// Every running agent on the node, whatever the caller's scope (the
     /// user's root shells included), for safety checks only: "does anyone
     /// run inside this path?". Each has only its id, state, cwd, its `name`
-    /// label and the labels of the workflow's owned prefix. A workflow must
+    /// label and the labels of the module's owned prefix. A module must
     /// not show a caller more of them than it could list.
     fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>>;
     /// Sets and removes labels of an agent in the caller's scope; only keys
-    /// of the workflow's owned prefix (capability `labels:<prefix>`).
+    /// of the module's owned prefix (capability `labels:<prefix>`).
     fn set_labels(
         &self,
         agent: u64,
@@ -138,12 +138,12 @@ pub trait Host: Send + Sync {
     ) -> BoxFuture<'_, HostResult<()>>;
     /// Forgets exited agents in the caller's scope (capability `spawn`).
     fn forget(&self, ids: Vec<u64>) -> BoxFuture<'_, HostResult<Forgotten>>;
-    /// The workflow's own storage (capability `storage:own`).
+    /// The module's own storage (capability `storage:own`).
     fn storage(&self) -> &dyn Storage;
 }
 
-/// A workflow's key-value storage (ADR 0092: `workflow_kv`, 64 KiB per
-/// value, 10,000 keys per workflow).
+/// A module's key-value storage (ADR 0092: `module_kv`, 64 KiB per
+/// value, 10,000 keys per module).
 pub trait Storage: Send + Sync {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HostResult<Option<Vec<u8>>>>;
     fn put<'a>(&'a self, key: &'a str, value: Vec<u8>) -> BoxFuture<'a, HostResult<()>>;

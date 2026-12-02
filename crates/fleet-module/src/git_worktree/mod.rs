@@ -1,10 +1,10 @@
-//! The built-in `git-worktree` workflow (ADR 0093, M4 spec §3): a new agent
+//! The built-in `git-worktree` module (ADR 0093, M4 spec §3): a new agent
 //! in a new worktree, the read-only diff of what an agent changed, archive,
 //! list and prune.
 //!
 //! Everything git is `git` through the host's `Exec` ([`git`]); output is
 //! parsed by pure functions ([`parse`]). The core never learns about git
-//! (ADR 0025): the workflow finds an agent's worktree by the `git.*` labels
+//! (ADR 0025): the module finds an agent's worktree by the `git.*` labels
 //! it put on the agent when it spawned it.
 
 mod archive;
@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ActionError;
 use crate::host::{BoxFuture, Caller, Host, HostResult, Labels};
 use crate::manifest::Manifest;
-use crate::registry::{ActionCall, ActionOutcome, Workflow};
+use crate::registry::{ActionCall, ActionOutcome, Module};
 use config::Config;
 use git::Git;
 
@@ -43,10 +43,10 @@ pub const LABEL_REPO: &str = "git.repo";
 pub const LABEL_WORKTREE: &str = "git.worktree";
 /// The base ref the worktree was made from (`origin/main`).
 pub const LABEL_BASE: &str = "git.base";
-/// Storage keys of the worktrees this workflow made: `wt/<path>`.
+/// Storage keys of the worktrees this module made: `wt/<path>`.
 const RECORD_PREFIX: &str = "wt/";
 
-/// What the workflow reads each time an action runs: the config file's
+/// What the module reads each time an action runs: the config file's
 /// text (`None`: no file) and the user's home (for `~` in `root`).
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
@@ -72,7 +72,7 @@ impl GitWorktree {
     }
 }
 
-/// A record of a worktree this workflow made (`wt/<path>` in storage).
+/// A record of a worktree this module made (`wt/<path>` in storage).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// The main checkout.
@@ -281,7 +281,7 @@ pub async fn target(git: &Git<'_>, call: &ActionCall) -> HostResult<Target> {
 }
 
 /// The base a worktree is compared with: the agent's `git.base`, else the
-/// workflow's record, else the repository's default branch.
+/// module's record, else the repository's default branch.
 pub async fn base_of(git: &Git<'_>, t: &Target, main: &str) -> HostResult<String> {
     let base = if let Some(b) = t.agent.as_ref().and_then(|a| a.labels.get(LABEL_BASE)) {
         b.clone()
@@ -390,7 +390,7 @@ fn repo_param() -> ParamSpec {
     )
 }
 
-/// The workflow's actions (M4 spec §3): names and params are what clients
+/// The module's actions (M4 spec §3): names and params are what clients
 /// call (the GUI and `fleet wt`), so they do not change.
 pub fn specs() -> Vec<ActionSpec> {
     use ActionCallers::{User, UserAndAgents as Both};
@@ -531,7 +531,7 @@ pub fn specs() -> Vec<ActionSpec> {
         action(
             "prune",
             "Prune Worktrees",
-            "Archives every worktree this workflow made that is clean, merged and has no running agent",
+            "Archives every worktree this module made that is clean, merged and has no running agent",
             User,
             true,
             "",
@@ -562,7 +562,7 @@ pub async fn repo_param_or_cwd(git: &Git<'_>, call: &ActionCall) -> HostResult<R
     resolve_repo(git, dir).await
 }
 
-impl Workflow for GitWorktree {
+impl Module for GitWorktree {
     fn id(&self) -> &str {
         ID
     }

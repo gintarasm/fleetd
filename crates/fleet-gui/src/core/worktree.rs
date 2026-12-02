@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn the_gui_calls_match_the_git_worktree_workflows_specs() {
-        let specs = fleet_workflow::git_worktree::specs();
+        let specs = fleet_module::git_worktree::specs();
         let wt = NewWorktree {
             slug: "fix-1".into(),
             branch: "feat/x".into(),

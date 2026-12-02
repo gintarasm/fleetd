@@ -223,8 +223,8 @@ fn unified_diff_10k_lines() -> Vec<u8> {
 #[library_benchmark]
 #[bench::lines_10k(setup = unified_diff_10k_lines)]
 fn diff_view_build_10k_lines(patch: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
-    use fleet_workflow::git_worktree::diff::{Caps, apply_caps, view};
-    use fleet_workflow::git_worktree::parse::parse_unified_diff;
+    use fleet_module::git_worktree::diff::{Caps, apply_caps, view};
+    use fleet_module::git_worktree::parse::parse_unified_diff;
     use prost::Message;
     let mut files = parse_unified_diff(black_box(&patch));
     apply_caps(&mut files, Caps::REPLY);

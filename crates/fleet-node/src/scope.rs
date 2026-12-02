@@ -22,7 +22,7 @@ pub const NAME_LABEL: &str = "name";
 pub const FORBIDDEN_PREFIX: &str = "forbidden:";
 
 /// The label a project's agents carry (ADR 0025, 0142). The core compares
-/// its value and nothing more: what a project is stays a workflow's.
+/// its value and nothing more: what a project is stays a module's.
 pub const PROJECT_LABEL: &str = "project";
 
 /// How far an agent's scope reaches (ADR 0134, 0142): its descendants (the
@@ -191,7 +191,7 @@ pub fn child_labels(parent: u64, parent_labels: &Labels, requested: Labels) -> i
     Ok(labels)
 }
 
-/// Whether `prefix` may be a workflow's owned label prefix (ADR 0092):
+/// Whether `prefix` may be a module's owned label prefix (ADR 0092):
 /// ASCII letters, digits, `-`, `_` and `.`, ending in `.`, not starting
 /// with one, at most 32 bytes, and not the core's `fleet.`.
 pub fn check_owned_prefix(prefix: &str) -> io::Result<()> {
@@ -208,16 +208,16 @@ pub fn check_owned_prefix(prefix: &str) -> io::Result<()> {
         Ok(())
     } else {
         Err(forbidden(format!(
-            "{prefix:?} cannot be a workflow's label prefix"
+            "{prefix:?} cannot be a module's label prefix"
         )))
     }
 }
 
-/// A child's labels when a workflow spawns it for agent `parent` (ADR 0092,
-/// the one exception to [`child_labels`]): the workflow owns `prefix`
+/// A child's labels when a module spawns it for agent `parent` (ADR 0092,
+/// the one exception to [`child_labels`]): the module owns `prefix`
 /// (from its manifest), so its `owned` keys, all in that prefix, replace
 /// every inherited key of the prefix. That is safe because the values come
-/// from the workflow, not the agent. Everything else is [`child_labels`]:
+/// from the module, not the agent. Everything else is [`child_labels`]:
 /// `requested` (the caller's labels) may only add keys, and may not touch
 /// the prefix.
 pub fn child_labels_owned(
@@ -230,12 +230,12 @@ pub fn child_labels_owned(
     check_owned_prefix(prefix)?;
     if let Some(key) = owned.keys().find(|k| !k.starts_with(prefix)) {
         return Err(forbidden(format!(
-            "label {key:?} is outside the workflow's prefix {prefix:?}"
+            "label {key:?} is outside the module's prefix {prefix:?}"
         )));
     }
     if let Some(key) = requested.keys().find(|k| k.starts_with(prefix)) {
         return Err(forbidden(format!(
-            "label {key:?} is in prefix {prefix:?}, which only its workflow writes"
+            "label {key:?} is in prefix {prefix:?}, which only its module writes"
         )));
     }
     let inherited: Labels = parent_labels
@@ -706,7 +706,7 @@ mod tests {
         assert!(!got.contains_key("name"));
     }
 
-    // The owned-prefix exception (ADR 0092): a workflow spawning for an
+    // The owned-prefix exception (ADR 0092): a module spawning for an
     // agent sets the keys of the prefix it owns, replacing inherited ones.
 
     fn owned_parent() -> Labels {
@@ -740,7 +740,7 @@ mod tests {
                 ("git.worktree", "/r-wt/b"),
                 ("fleet.parent", "2"),
             ]),
-            "git.base is dropped: the prefix is the workflow's, all of it"
+            "git.base is dropped: the prefix is the module's, all of it"
         );
     }
 
@@ -762,7 +762,7 @@ mod tests {
 
     #[test]
     fn requested_labels_may_not_use_the_owned_prefix() {
-        // Only the workflow writes its prefix; what the caller asks for is
+        // Only the module writes its prefix; what the caller asks for is
         // narrowed as always.
         let e = child_labels_owned(
             2,

@@ -1,5 +1,5 @@
-//! The built-in `projects` workflow (ADR 0140, projects spec §1): named
-//! sets of folders, kept in the workflow's storage, listed as data
+//! The built-in `projects` module (ADR 0140, projects spec §1): named
+//! sets of folders, kept in the module's storage, listed as data
 //! (`projects.ls` answers `Data`, ADR 0141) for clients to place agents in
 //! projects (`fleet_client::projects::project_of`). The core never learns
 //! what a project is: membership is the `project` label, else the folder.
@@ -21,7 +21,7 @@ use fleet_proto::{ActionCallers, ActionData, ActionDone, ActionSpec, ParamKind, 
 use crate::error::ActionError;
 use crate::host::{BoxFuture, Host, HostResult, Labels, Storage};
 use crate::manifest::Manifest;
-use crate::registry::{ActionCall, ActionOutcome, SpawnContext, Workflow};
+use crate::registry::{ActionCall, ActionOutcome, Module, SpawnContext};
 pub use store::Project;
 
 pub const ID: &str = "projects";
@@ -41,7 +41,7 @@ pub struct Projects {
     /// check, then write, so two at once could both pass the overlap check.
     busy: AtomicBool,
     /// The projects as last read, for the spawn hook (ADR 0144): a spawn
-    /// reads storage only after a change. Only this workflow writes its
+    /// reads storage only after a change. Only this module writes its
     /// storage, and every change drops it.
     cache: Mutex<Cache>,
 }
@@ -161,7 +161,7 @@ const NAME_HELP: &str = "1–40 characters of a-z, 0-9 and -";
 const FOLDERS_HELP: &str = "1–20 folders (absolute or ~/…), usually repository roots";
 const DEFAULT_HELP: &str = "Where a new agent starts: one of the folders (else the first)";
 
-/// The workflow's actions (projects spec §1): clients call them by these
+/// The module's actions (projects spec §1): clients call them by these
 /// names and params.
 pub fn specs() -> Vec<ActionSpec> {
     use ActionCallers::{User, UserAndAgents};
@@ -435,7 +435,7 @@ impl Projects {
     }
 }
 
-impl Workflow for Projects {
+impl Module for Projects {
     fn id(&self) -> &str {
         ID
     }

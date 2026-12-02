@@ -82,7 +82,7 @@ pub async fn all(host: &dyn Host) -> HostResult<Vec<Project>> {
     all_in(host.storage()).await
 }
 
-/// [`all`], from the workflow's storage itself (its spawn hook has no
+/// [`all`], from the module's storage itself (its spawn hook has no
 /// host).
 pub async fn all_in(storage: &dyn Storage) -> HostResult<Vec<Project>> {
     let mut out = Vec::new();

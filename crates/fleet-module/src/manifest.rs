@@ -1,5 +1,5 @@
-//! What a workflow declares it uses (ADR 0007's plugin capabilities, ADR
-//! 0092): the host holds every workflow to it, built-ins too.
+//! What a module declares it uses (ADR 0007's plugin capabilities, ADR
+//! 0092): the host holds every module to it, built-ins too.
 
 /// One capability, as a manifest writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,9 +12,9 @@ pub enum Capability {
     FsRead(String),
     /// `spawn`: start agents (as the caller) and forget them.
     Spawn,
-    /// `labels:<prefix>`: the label prefix the workflow owns (at most one).
+    /// `labels:<prefix>`: the label prefix the module owns (at most one).
     Labels(String),
-    /// `storage:own`: the workflow's own key-value storage.
+    /// `storage:own`: the module's own key-value storage.
     StorageOwn,
     /// `stamp:<key>`: the spawn hook may add label `key` (exactly that
     /// key, not a prefix) to the user's spawns (ADR 0144).
@@ -89,7 +89,7 @@ impl Capability {
     }
 }
 
-/// A workflow's declared capabilities.
+/// A module's declared capabilities.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Manifest {
     capabilities: Vec<Capability>,
@@ -107,7 +107,7 @@ impl Manifest {
             .filter(|c| matches!(c, Capability::Labels(_)))
             .count();
         if prefixes > 1 {
-            return Err("a workflow owns at most one label prefix".into());
+            return Err("a module owns at most one label prefix".into());
         }
         Ok(Manifest { capabilities })
     }
@@ -149,7 +149,7 @@ impl Manifest {
         self.capabilities.contains(&Capability::StorageOwn)
     }
 
-    /// The label prefix the workflow owns.
+    /// The label prefix the module owns.
     pub fn owned_prefix(&self) -> Option<&str> {
         self.capabilities.iter().find_map(|c| match c {
             Capability::Labels(p) => Some(p.as_str()),
@@ -157,7 +157,7 @@ impl Manifest {
         })
     }
 
-    /// Whether the workflow may write label `key`.
+    /// Whether the module may write label `key`.
     pub fn allows_label(&self, key: &str) -> bool {
         self.owned_prefix().is_some_and(|p| key.starts_with(p))
     }
