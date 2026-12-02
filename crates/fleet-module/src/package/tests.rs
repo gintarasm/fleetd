@@ -290,7 +290,7 @@ fn an_action_without_run_or_pane_needs_code() {
 fn placeholders_name_declared_params() {
     let ok = action(
         "name = \"k8s.v\"\nrun = [\"gh\", \"pr\", \"view\", \"{pr}\", \"--repo={repo}\", \"{{literal}}\"]\n\
-         params = [{ key = \"pr\", kind = \"int\" }, { key = \"repo\", kind = \"string\" }]",
+         params = [{ key = \"pr\", kind = \"int\", required = true }, { key = \"repo\", kind = \"string\", default = \"o/r\" }]",
     );
     assert!(parse(&ok).is_ok(), "{:?}", parse(&ok));
     refused(
@@ -654,4 +654,95 @@ fn load_reads_module_toml_from_the_folder() {
     assert_eq!(load(dir.path(), NODES).unwrap().name, "k8s");
     std::fs::write(dir.path().join(MANIFEST_FILE), "schema = ").unwrap();
     assert!(load(dir.path(), NODES).unwrap_err().contains(MANIFEST_FILE));
+}
+
+#[test]
+fn defaults_the_call_checks_would_refuse_are_refused() {
+    let one = |param: &str| {
+        action(&format!(
+            "name = \"k8s.a\"\nrun = [\"gh\"]\nparams = [{param}]"
+        ))
+    };
+    // An agent default would skip the call's scope check: none in schema 1.
+    refused(
+        &one(r#"{ key = "who", kind = "agent", default = "bob" }"#),
+        &["\"who\"", "agent"],
+    );
+    refused(
+        &one(r#"{ key = "who", kind = "agent", default = 2 }"#),
+        &["\"who\"", "agent"],
+    );
+    refused(
+        &one(r#"{ key = "l", kind = "labels", default = { "fleet.role" = "x" } }"#),
+        &["\"l\"", "fleet.role", "reserved"],
+    );
+}
+
+#[test]
+fn a_placeholder_names_a_param_that_always_has_a_value() {
+    let run = |param: &str| {
+        action(&format!(
+            "name = \"k8s.a\"\nrun = [\"gh\", \"{{x}}\"]\nparams = [{param}]"
+        ))
+    };
+    refused(
+        &run(r#"{ key = "x", kind = "string" }"#),
+        &["k8s.a", "{x}", "required", "default"],
+    );
+    assert!(parse(&run(r#"{ key = "x", kind = "string", required = true }"#)).is_ok());
+    assert!(parse(&run(r#"{ key = "x", kind = "string", default = "" }"#)).is_ok());
+}
+
+#[test]
+fn paths_name_files_and_programs_are_not_empty() {
+    for bad in [".", "./", "a/", "a//b.wasm", "a/./b.wasm"] {
+        refused(&with_header(&format!("[core]\nwasm = {bad:?}")), &["wasm"]);
+    }
+    refused(&format!("roles = [\"./\"]\n{HEADER}"), &["roles"]);
+    assert!(parse(&with_header("[core]\nwasm = \"./core.wasm\"")).is_ok());
+    for bad in ["", ".", ".."] {
+        refused(
+            &with_header(&format!("[core]\ncommand = [{bad:?}]")),
+            &["command"],
+        );
+    }
+    assert!(parse(&with_header("[core]\ncommand = [\"python3\", \"core.py\"]")).is_ok());
+}
+
+#[test]
+fn cron_numbers_are_plain_digits() {
+    let timer = |cron: &str| {
+        with_header(&format!(
+            "[core]\nwasm = \"c.wasm\"\n[[core.timers]]\nname = \"t\"\ncron = {cron:?}"
+        ))
+    };
+    for bad in ["+5 * * * *", "*/+2 * * * *", "1-+3 * * * *"] {
+        refused(&timer(bad), &["cron"]);
+    }
+}
+
+#[test]
+fn setting_keys_are_names() {
+    for bad in ["\"\"", "\"a b\"", "\"A\""] {
+        refused(
+            &with_header(&format!("[core.settings]\n{bad} = {{ kind = \"string\" }}")),
+            &["setting"],
+        );
+    }
+}
+
+#[test]
+fn selector_pairs_have_keys_and_values() {
+    let event = |sel: &str| {
+        with_header(&format!(
+            "[core]\nwasm = \"c.wasm\"\n[[core.events]]\non = \"agent.state\"\nselector = {sel:?}"
+        ))
+    };
+    for bad in ["k=", "a b=c", "k=v,=x"] {
+        refused(&event(bad), &["selector"]);
+    }
+    assert!(
+        parse(&event("fleet.role=rev")).is_ok(),
+        "fleet. keys are readable"
+    );
 }

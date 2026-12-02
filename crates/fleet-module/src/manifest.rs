@@ -85,9 +85,14 @@ fn valid_net_host(host: &str) -> bool {
     };
     let name = name.strip_prefix("*.").unwrap_or(name);
     !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
         && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p > 0))
 }
 
@@ -362,6 +367,14 @@ mod tests {
             "action:k8s.*.x",
             "action:k*.exec",
             "action:k8s.ex*",
+            "net:..",
+            "net:-",
+            "net:a..b",
+            "net:.a",
+            "net:a.*.b",
+            "net:*",
+            "net:a:0",
+            "net:a:x",
         ] {
             assert!(Capability::parse(bad).is_err(), "{bad:?}");
         }

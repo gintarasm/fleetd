@@ -283,13 +283,15 @@ fn check_header(table: &toml::Table) -> Result<(), String> {
     }
 }
 
-/// `path` is relative and stays inside the package folder: no absolute
-/// path, no `..`, no backslash.
+/// `path` names a file inside the package folder: relative, no backslash,
+/// and no empty, `.` or `..` component (a leading `./` is fine). Text
+/// only: symlinks are install's to check (ADR 0181 §5).
 fn check_inside(what: &str, path: &str) -> Result<(), String> {
-    let inside = !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && path.split('/').all(|c| c != "..");
+    let rest = path.strip_prefix("./").unwrap_or(path);
+    let inside = !path.contains('\\')
+        && rest
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..");
     if inside {
         Ok(())
     } else {
@@ -312,6 +314,8 @@ fn core(module: &str, raw: RawCore, nodes: &[&str]) -> Result<Core, String> {
             };
             if program.contains('/') {
                 check_inside("command", program)?;
+            } else if matches!(program.as_str(), "" | "." | "..") {
+                return Err(format!("command: {program:?} is not a program"));
             }
             Code::Command(argv)
         }
@@ -362,6 +366,9 @@ fn core(module: &str, raw: RawCore, nodes: &[&str]) -> Result<Core, String> {
         let raw: RawParam = value.try_into().map_err(|e| format!("{what}: {e}"))?;
         if raw.key.is_some() {
             return Err(format!("{what}: its key is its name; drop `key`"));
+        }
+        if !valid_name(&key) {
+            return Err(format!("{what}: a setting's name is a-z, 0-9 and -"));
         }
         let p = param(key, raw, nodes).map_err(|e| format!("setting {e}"))?;
         if p.kind() == ParamKind::ParamAgent {
@@ -524,8 +531,10 @@ fn default(
             let d = parse_duration(&s).ok_or_else(wrong)?;
             Value::Int(i64::try_from(d.as_millis()).map_err(|_| wrong())?)
         }
-        (ParamKind::ParamAgent, T::Integer(i)) => Value::Int(i),
-        (ParamKind::ParamAgent, T::String(s)) => Value::String(s),
+        // A default skips the call's scope check, so an agent param has none.
+        (ParamKind::ParamAgent, _) => {
+            return Err(format!("{key:?}: an agent param takes no default"));
+        }
         (ParamKind::ParamArgv, T::Array(items)) => {
             let items = items
                 .into_iter()
@@ -543,6 +552,9 @@ fn default(
             let entries = t
                 .into_iter()
                 .map(|(k, v)| match v {
+                    _ if k.starts_with("fleet.") => {
+                        Err(format!("{key:?}: label {k:?} is reserved"))
+                    }
                     T::String(s) => Ok((k, s)),
                     _ => Err(wrong()),
                 })
@@ -629,7 +641,9 @@ fn check_cron(cron: &str) -> Result<(), String> {
     for (field, (what, lo, hi)) in fields.iter().zip(FIELDS) {
         let bad = || format!("bad {what} {field:?} ({lo}-{hi}, *, a-b, /step, lists)");
         let num = |s: &str| {
-            s.parse::<u32>()
+            digits(s)
+                .ok_or_else(bad)?
+                .parse::<u32>()
                 .ok()
                 .filter(|n| (lo..=hi).contains(n))
                 .ok_or_else(bad)
@@ -640,7 +654,9 @@ fn check_cron(cron: &str) -> Result<(), String> {
                 None => (item, None),
             };
             if let Some(step) = step
-                && step.parse::<u32>().ok().is_none_or(|s| s == 0)
+                && digits(step)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_none_or(|s| s == 0)
             {
                 return Err(bad());
             }
@@ -657,6 +673,11 @@ fn check_cron(cron: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `s` when it is all ASCII digits (`u32::from_str` takes a `+`).
+fn digits(s: &str) -> Option<&str> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then_some(s)
 }
 
 fn event(raw: RawEvent) -> Result<EventSub, String> {
@@ -682,8 +703,12 @@ fn event(raw: RawEvent) -> Result<EventSub, String> {
             )
         };
         let (k, v) = item.split_once('=').ok_or_else(bad)?;
-        let k = k.trim();
-        if k.is_empty() || selector.insert(k.into(), v.trim().into()).is_some() {
+        let (k, v) = (k.trim(), v.trim());
+        if k.is_empty()
+            || v.is_empty()
+            || k.contains(char::is_whitespace)
+            || selector.insert(k.into(), v.into()).is_some()
+        {
             return Err(bad());
         }
     }

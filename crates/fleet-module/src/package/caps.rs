@@ -88,6 +88,11 @@ pub fn check_run(spec: &ActionSpec, run: &ActionRun, manifest: &Manifest) -> Res
                     kind_name(p.kind())
                 ));
             }
+            if !p.required && p.default.is_none() {
+                return Err(format!(
+                    "{name}: {{{key}}} names a param that may be missing: make it required or give it a default"
+                ));
+            }
         }
     }
     Ok(())
