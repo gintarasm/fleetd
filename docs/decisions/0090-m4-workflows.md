@@ -2,6 +2,8 @@
 
 **Status:** accepted · 2026-11-23 (overseer's design, accepted with the user's answers to its open questions in [#166](https://github.com/gintarasm/fleetd/issues/166), below; the detailed design and work breakdown are in [the M4 spec](../superpowers/specs/2026-11-23-m4-workflows-design.md))
 
+**Amended by:** [0180](0180-modules.md) — `fleet-workflow`/`Workflow` become `fleet-module`/`Module`; M5 is Modules.
+
 **Builds on:** [0025](0025-core-knows-agents-workflows-own-hierarchy.md) (core knows nodes and agents; workflows own the hierarchy), [0007](0007-plugin-system.md) (plugins, declarative UI), [0010](0010-storage-and-layout.md) (worktree layout, archive rule), [0033](0033-satellite-milestone.md) / [0072](0072-agent-identity-by-session.md) (agents spawn agents; scope), [0085](0085-gui-git-branch.md) (`AgentInfo.git`).
 
 **Amends:**

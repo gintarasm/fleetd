@@ -2,6 +2,8 @@
 
 **Status:** accepted · 2026-11-23 (M4 workstream B, issue #162; design in [the M4 spec](../superpowers/specs/2026-11-23-m4-workflows-design.md) §2)
 
+**Amended by:** [0180](0180-modules.md) — `Workflow`, `workflow_kv` and the registry become the module host's `Module`, `module_kv`; actions and views keep their names.
+
 **Builds on:** [0025](0025-core-knows-agents-workflows-own-hierarchy.md) (workflows own the hierarchy), [0007](0007-plugin-system.md) (plugins, capabilities, declarative views), [0072](0072-agent-identity-by-session.md) (callers and scope), [0079](0079-spawn-approval.md) (spawn approval), [0090](0090-m4-workflows.md) (M4).
 
 **Amends:** [0025](0025-core-knows-agents-workflows-own-hierarchy.md)'s "an agent spawned by another agent … may only narrow [labels]": a workflow spawning for an agent replaces the keys of the label prefix it owns (below). Nothing else about narrowing changes.

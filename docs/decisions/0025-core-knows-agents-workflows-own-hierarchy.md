@@ -7,6 +7,8 @@
 **Amended by:** [0052](0052-agent-names.md) — the `name` label is grant-safe: an agent's spawner (another agent included) may set it, and a child never inherits it.
 [0092](0092-workflow-host-and-run-action.md) — a workflow spawning for an agent replaces the keys of the label prefix it owns (its manifest's `labels:`); narrowing holds everywhere else.
 
+**Amended by:** [0180](0180-modules.md) — workflows are the core parts of modules; git-worktree and projects are built-in modules.
+
 **Amends:**
 - [0007](0007-plugin-system.md): new plugin kind `workflow`;
 - [0010](0010-storage-and-layout.md): worktree layout and archive cleanup move to the git-worktree workflow;

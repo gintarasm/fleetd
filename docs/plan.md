@@ -9,7 +9,7 @@ A fast, reliable agent fleet manager — in the same space as [Orca](https://git
 - **Start:** orchestrate existing CLI coding agents (Claude Code, Codex, Gemini CLI, …) running locally and on remote machines.
 - **End goal:** also host a built-in agent runtime, plugged in as a native adapter ([0015](decisions/0015-scope-positioning-roadmap.md)).
 
-**Positioning:** a small, opinionated core done extremely well, extensible through plugins, leaning server/headless-first. We win on exactly where Orca hurts: daemon that survives UI crashes, no lag with many agents, solid remote connectivity, no leaked daemons.
+**Positioning:** a small, opinionated core done extremely well, extensible through modules, leaning server/headless-first. We win on exactly where Orca hurts: daemon that survives UI crashes, no lag with many agents, solid remote connectivity, no leaked daemons.
 
 **User:** a single developer (the author). Data model and protocol must not preclude multi-user later.
 
@@ -42,7 +42,7 @@ Any regression fails CI and requires explicit approval by the user. See [0014](d
 - **Transport:** controller → node over SSH (`ssh host fleetd --stdio` / forwarded socket). No open ports, no relay. TLS/QUIC listener later. ([0004](decisions/0004-ssh-transport.md))
 - **Protocol:** protobuf (prost) messages, length-framed over any byte stream, custom light RPC, dedicated binary frames for terminal output, version handshake. Same protocol GUI↔daemon and controller↔node. ([0006](decisions/0006-wire-protocol.md))
 - **Terminal state:** each node keeps a headless `alacritty_terminal` grid + bounded on-disk scrollback per agent. Reattach = instant snapshot + live stream. ([0005](decisions/0005-terminal-state-on-node.md))
-- **Plugins:** WASM components (wasmtime + WIT), subprocess-over-stdio escape hatch, no native dylibs. UI plugins return a declarative view tree rendered natively. ([0007](decisions/0007-plugin-system.md))
+- **Modules** (were plugins): one package with a core part in fleetd and a UI part in fleet-gui; WASM components (wasmtime + WIT), a subprocess escape hatch for core parts, or manifest-only; no native code. UI is rich native views, a sandboxed canvas and terminal panes. ([0007](decisions/0007-plugin-system.md), [0180](decisions/0180-modules.md))
 - **Status detection:** agent CLI hooks first, PTY heuristics fallback; status carries source + confidence. ([0008](decisions/0008-agent-status-detection.md))
 - **Control-plane direction:** the controller as a control plane that runs on any host, an MCP channel per agent for messaging and spawning, and credentials split into a core broker plus secret-provider plugins ([0019](decisions/0019-control-plane-direction.md)).
 
@@ -50,7 +50,7 @@ Any regression fails CI and requires explicit approval by the user. See [0014](d
 
 - **The core knows nodes and agents only.** An agent is a process on a node with a cwd, env, terminal and history.
 - **Labels:** agents carry opaque key/value labels (`project=fleetd`, `git.worktree=…`). The core stores and filters them without interpreting them. Only user clients and workflows write them; agents cannot.
-- **Workflows:** projects, workspaces, worktrees and tasks are higher-level concepts owned by **workflows**, a controller plugin kind.
+- **Workflows:** projects, workspaces, worktrees and tasks are higher-level concepts owned by **workflows**, since [0180](decisions/0180-modules.md) the core parts of **modules**.
   - Each workflow exposes named actions that any interface (CLI, GUI, iOS, web) calls with `RunAction`.
   - They are built on generic node primitives (`Exec`, `ReadFile`, `ListDir`) and labels.
 - **The built-in git-worktree workflow** owns worktree-per-agent, the read-only diff, archive, clone and fetch-back.
@@ -74,23 +74,22 @@ Any regression fails CI and requires explicit approval by the user. See [0014](d
 - Browser/OAuth flows on nodes (MCP OAuth, `claude login`): controller opens the URL on the Mac and sets up an SSH reverse port-forward for the localhost callback.
 - ssh-agent forwarding: opt-in per node.
 
-## Plugins ([0007](decisions/0007-plugin-system.md))
+## Modules ([0180](decisions/0180-modules.md), amends [0007](decisions/0007-plugin-system.md); [spec](superpowers/specs/2026-12-02-modules-design.md))
 
-| Kind | Runs on | v1 |
+A **module** is one package (`~/.fleet/modules/<name>/module.toml`, one approval) with up to two parts:
+
+| Part | Runs in | Contributes |
 |---|---|---|
-| Agent adapter | node | yes |
-| Node provider (`node-provider` world, [0026](decisions/0026-node-providers-and-transports.md)) | controller | yes |
-| Lifecycle hooks | where the event fires | yes |
-| UI (declarative) | controller → rendered by GUI | yes |
-| Integrations (GitHub, Linear, Slack) | — | later |
+| Core | fleetd on the controller (WASM, subprocess or manifest-only) | actions (also MCP tools for agents), observe-only events, timers, settings, roles, terminal panes, storage |
+| UI | fleet-gui's own wasmtime (WASM or manifest-only) | rich native views, canvas, slots, keys, palette, link handlers, themes, sidebar grouping |
 
-Manifest declares kind + capabilities (`pty:read`, `pty:write`, `fs:worktree`, `net:<host>`, `exec:<bin>`, `notify`, `storage:own`); approved at install, re-approved on new capabilities. Controller distributes pinned `.wasm` to nodes.
+git-worktree and projects are built-in modules. Capabilities are declared per part, approved at install, re-approved on new ones; only the user manages modules. Agent adapters (M5c) and node providers ([0026](decisions/0026-node-providers-and-transports.md), M6) join the package format in their own milestones.
 
 ## v1 scope
 
-**In:** spawn/manage CLI agents in PTYs · agent labels + workflows (built-in git-worktree) · live terminal + fleet sidebar (grouped by label, status badge, last line) · up to 4 splits · command palette · status detection · native notifications via menu-bar app · read-only diff view · local + remote nodes · plugins (adapters, providers, hooks, declarative UI) · credential forwarding.
+**In:** spawn/manage CLI agents in PTYs · agent labels + workflows (built-in git-worktree) · live terminal + fleet sidebar (grouped by label, status badge, last line) · up to 4 splits · command palette · status detection · native notifications via menu-bar app · read-only diff view · local + remote nodes · modules (core and UI parts) · credential forwarding.
 
-**Later:** chat UI · diff line comments → agent · agent roles are now on the roadmap (M4b, M4c, M5b, M7b; [0130](decisions/0130-roles-v1.md), [0035](decisions/0035-agent-roles.md)) · built-in browser / computer use · mobile apps · scheduled automations · usage/account tracking · integrations · TLS/QUIC transport · agents surviving a fleetd crash (holder process per agent, [0032](decisions/0032-daemon-restart-handoff.md)) · non-git snapshot diffs · built-in agent runtime · multi-user.
+**Later:** chat UI · diff line comments → agent · agent roles are now on the roadmap (M4b, M4c, M5b, M7b; [0130](decisions/0130-roles-v1.md), [0035](decisions/0035-agent-roles.md)) · built-in browser / computer use · mobile apps · scheduled automations (now module timers, M5) · usage/account tracking · integrations · TLS/QUIC transport · agents surviving a fleetd crash (holder process per agent, [0032](decisions/0032-daemon-restart-handoff.md)) · non-git snapshot diffs · built-in agent runtime · multi-user.
 
 **Platforms:** controller + GUI on macOS; nodes on Linux (and macOS). Windows deferred.
 
@@ -103,7 +102,8 @@ Manifest declares kind + capabilities (`pty:read`, `pty:write`, `fs:worktree`, `
 | `fleet-node` | PTYs, terminal grid, history, worktrees, SQLite |
 | `fleet-client` | blocking, transport-generic protocol client (unix socket, any stdio command) ([0023](decisions/0023-crates-term-client.md)) |
 | `fleet-controller` | fleet view, SSH transport, bootstrap, secrets |
-| `fleet-plugin-host` | wasmtime host, WIT worlds |
+| `fleet-module` | module manifest, capabilities, params, `Module`/`Host` traits, registry (was `fleet-workflow`) |
+| `fleet-module-host` | wasmtime and subprocess hosts for core parts, WIT worlds (the UI host lives in `fleet-gui`) |
 | `fleetd` | daemon binary wiring roles |
 | `fleet-gui` | gpui client (macOS shell over a platform-neutral core) ([0028](decisions/0028-gui-client.md)) |
 | `fleet-cli` | thin scripting client |
@@ -123,7 +123,8 @@ Manifest declares kind + capabilities (`pty:read`, `pty:write`, `fs:worktree`, `
 | **M4b** | Roles ([0130](decisions/0130-roles-v1.md)): reusable agent templates as TOML files (`~/.fleet/roles/`, `<repo>/.fleet/roles/`; user wins), with program, instructions, cwd, worktree, labels, env, name pattern and spawn-time `vars`; no inheritance; the daemon resolves them; `fleet spawn --role` from the CLI, agents and the GUI; `fleet.role` label; instructions passed per program; `fleet role list/show`; scoping: `spawnable_by` and `manages = "descendants" \| "fleet"` (the overseer); presets (0084) become roles; Settings › Roles list and Save as role — done 2026-11-29 (PRs #195, #202, #203, #204, #205, and the skill/README/plan PR; [0131](decisions/0131-m4b-roles.md), [0132](decisions/0132-role-files-and-loader.md), [0133](decisions/0133-spawning-a-role.md), [0134](decisions/0134-m4b-fleet-scope.md), [0135](decisions/0135-m4b-gui-roles.md), [0136](decisions/0136-an-agent-reads-its-own-role.md)); perf not measured (PERF_CI off) |
 | **Projects** | Projects as a workflow ([spec](superpowers/specs/2026-11-29-projects-design.md)): a name and folders in the built-in `projects` workflow; membership by the `project` label (stamped on the user's spawns, by the daemon before the agent starts since [0144](decisions/0144-daemon-stamps-project-at-spawn.md), inherited), else folder, else the repository's main checkout; the `Data` action outcome and `GitInfo.main_checkout`; `fleet project ls/new/edit/rm` and `fleet ls/tree --project`; `manages = "project"` overseers; in the GUI a picker (⌘⌥P) with per-project tabs and All, badges, notifications that switch project, and Settings › Projects — done 2026-11-30 (PRs #207, #213, #214, #215, #221; [0140](decisions/0140-projects-workflow.md), [0141](decisions/0141-action-data-outcome.md), [0142](decisions/0142-project-scoped-overseer.md), [0143](decisions/0143-gui-projects.md)); perf not measured (PERF_CI off) |
 | **M4c** | Role editor in the GUI: create, duplicate, edit (instructions included) and delete roles, saved as user or project roles through `SaveRole`/`DeleteRole` ([0130](decisions/0130-roles-v1.md) §5) |
-| **M5** | Plugin host (incl. third-party workflows), Claude Code + Codex adapters, hook-based status, notifications |
+| **M5** | Modules ([0180](decisions/0180-modules.md), [spec](superpowers/specs/2026-12-02-modules-design.md)): **M5.1** core host (renames, manifest, `fleet module` installer, capabilities, WASM and subprocess hosts, actions, events, timers, settings, roles, panes, live reload, built-ins ported, MCP exposure), with a gpui canvas spike alongside; **M5.2** UI host (wasmtime in fleet-gui, view vocabulary, slots, keys, themes, core↔UI channel, canvas); **M5.3** proof modules (GitHub PRs, the macro-agents set, then Kubernetes) |
+| **M5c** | Claude Code + Codex adapters, hook-based status, notifications |
 | **M5b** | Role supervision ([0035](decisions/0035-agent-roles.md) §3): restart policy with backoff, context rotation with a handoff note, heartbeat |
 | **M6** | Remote nodes via node providers ([0026](decisions/0026-node-providers-and-transports.md)): `node-provider` world, built-in SSH-host provider, SSH/command transports, bootstrap (systemd optional), keepalive and `on_idle`, history archive before teardown; workspace clone and fetch-back as git-worktree actions |
 | **M7** | Secrets, OAuth reverse-forwarding, ssh-agent forwarding |
@@ -131,4 +132,4 @@ Manifest declares kind + capabilities (`pty:read`, `pty:write`, `fs:worktree`, `
 
 ## Licensing
 
-Private for now; revisit before the plugin API stabilises.
+Private for now; revisit before the module API stabilises.
