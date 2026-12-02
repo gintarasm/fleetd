@@ -54,6 +54,9 @@ raw-window-handle = "0.6.2"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { version = "=0.2.2", features = ["test-support"] }
+# Only for the canvas spike example's test image (issue #295); gpui already
+# depends on it.
+image = { version = "0.25.10", default-features = false }
 
 [dev-dependencies]
 bytes = "1.12.1"

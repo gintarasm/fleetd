@@ -1964,6 +1964,7 @@ dependencies = [
  "fleet-term",
  "fleet-workflow",
  "gpui",
+ "image",
  "libc",
  "objc2",
  "objc2-app-kit",
