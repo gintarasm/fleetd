@@ -103,8 +103,13 @@ pub enum PaneEvent {
     Rename,
     /// Reply… on the question strip: the Answer sheet (ADR 0078).
     Answer,
-    /// A choice button on the question strip: answer with choice `n`.
-    Choose(usize),
+    /// A choice button on the question strip: answer question `question`
+    /// with its choice `n` (the question drawn, so a replaced one is not
+    /// answered with the new one's choice).
+    Choose {
+        question: u64,
+        n: usize,
+    },
     /// Edit Labels… in the pane's menu.
     EditLabels,
     /// The menu's Duplicate Agent…: the New agent sheet, prefilled with
@@ -146,8 +151,9 @@ pub struct PaneView {
     font_size: Pixels,
     /// The terminal element's buffers, kept between frames (#224).
     pub(crate) paint_bufs: PaintBufs,
-    /// The question whose More was clicked, by id (ADR 0190).
-    question_more: Option<u64>,
+    /// The question whose More was clicked, as `(agent, question)` (ADR
+    /// 0190).
+    question_more: Option<(u64, u64)>,
     /// IME preedit text, not yet sent.
     marked: Option<String>,
     marked_selection: Option<Range<usize>>,

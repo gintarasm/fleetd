@@ -245,12 +245,14 @@ impl Answered {
             .filter(|s| s.question == question && now_ms - s.at_ms < ANSWER_GRACE_MS)
     }
 
-    /// An answer failed: its question takes answers again.
-    pub fn forget(&mut self, agent: u64, question: u64) {
+    /// The answer sent at `at_ms` failed: its question takes answers
+    /// again. A later answer's record stays (a slow refusal after the
+    /// grace must not let a third answer through).
+    pub fn forget(&mut self, agent: u64, question: u64, at_ms: i64) {
         if self
             .sent
             .get(&agent)
-            .is_some_and(|s| s.question == question)
+            .is_some_and(|s| s.question == question && s.at_ms == at_ms)
         {
             self.sent.remove(&agent);
         }
@@ -442,8 +444,11 @@ mod tests {
         // Still open after the grace (the answer was lost): again.
         assert!(a.pending(4, 10, 1_500 + ANSWER_GRACE_MS).is_none());
         assert!(a.mark(4, 10, "yes", 1_500 + ANSWER_GRACE_MS));
-        // Refused: answers again at once.
-        a.forget(4, 10);
+        // Refused: answers again at once; a refusal of the earlier send
+        // leaves the later one alone.
+        a.forget(4, 10, 1_500);
+        assert!(a.pending(4, 10, 1_500 + ANSWER_GRACE_MS).is_some());
+        a.forget(4, 10, 1_500 + ANSWER_GRACE_MS);
         assert!(a.is_empty());
         assert!(a.mark(4, 10, "no", 20_000));
     }

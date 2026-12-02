@@ -33,17 +33,18 @@ A stacked label wraps to at most 2 lines. A long label never overflows or squash
 
 **Answered state** (`core::question::Answered`, kept in `AppState`). A choice click, a key, or a send from the Answer sheet records the answer for `(agent, question id)`:
 
-- Until fleetd closes the question, the row and the pane show "✓ Sent ‹answer› · waiting for the agent" in place of the buttons, and the graph card shows "✓ Sent" for Reply….
+- Until fleetd closes the question, the pane shows "✓ Sent ‹answer› · waiting for the agent" in place of the buttons, the narrower row shows "✓ Sent ‹answer›", and the graph card shows "✓ Sent" for Reply….
 - A second answer to the same question is not sent, from any surface (from the sheet it shows "already on its way").
-- The record is dropped when the question closes (the list changes) or the sheet's send is refused.
+- The record is dropped when the question closes (the list changes) or the sheet's send is refused. A refusal drops only the send it belongs to (matched by its time), so a slow refusal cannot clear a later answer's record.
+- A key that hits an answered question shows a notice, "Already answered; waiting for the agent".
 - After 15 s with the question still open, the buttons come back so a lost answer can be sent again. A timer redraws at that point.
 
 **Keys.**
 
 - **⌃⌥1…⌃⌥6** answer with that choice; **⌃⌥↩** opens Reply….
-- Target: the sidebar's keyboard row while the list has the keyboard (0172), otherwise the focused pane's agent.
+- Target: while the sidebar list has the keyboard (0172), the keyboard row, but only when it is drawn with its ring (a row hidden in a collapsed group takes no answer). Otherwise, the focused pane's agent.
 - They are window-wide bindings, so they work while a terminal has focus: gpui matches bindings before key-down listeners. ⌃⌥digits are not used by common terminal programs.
-- The surface the keys act on shows the hints: digit keycaps on the choices and "⌃⌥1… choose · ⌃⌥↩ reply" in the caption.
+- The surface the keys act on shows the hints: the ring row, or the focused pane while it has the keyboard (not while the sidebar does). Hints are digit keycaps on the choices, plus a caption: "⌃⌥1… choose · ⌃⌥↩ reply" in the pane, and "⌃⌥↩ reply" in the narrow row.
 - They are also in the Agent menu (Reply to Question…), the palette (Answer Question with Choice N, Reply to Question…), Settings › Keys, and the cheat sheet.
 
 **Graph card.** Its size stays fixed, so it still shows one line of question text, now in `theme.text` after a warning accent tick. The whole text is its tooltip.
@@ -52,7 +53,7 @@ A stacked label wraps to at most 2 lines. A long label never overflows or squash
 
 ## Consequences
 
-- `PaneChrome.question` is an `Arc<ShownQuestion>`, and the chrome carries `answer_sent`.
+- `PaneChrome.question` is an `Arc<ShownQuestion>`, and the chrome carries `answer_sent`. `PaneEvent::Choose` carries the question id it drew, so a click on a replaced question is not answered with the new one's choice.
 - `AppState::answer` takes `&mut self` and returns whether it sent.
 - Layout limits are character estimates. A question just over or under a limit at a non-default sidebar width may show More when it fits, or clamp one line early. The Answer sheet always has the full text.
 - Screenshots need the owner: screen capture is not available to agents (as in 0174/0176).

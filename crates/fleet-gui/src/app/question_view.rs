@@ -106,10 +106,11 @@ pub fn question_block<C: Fn(usize) -> Click>(
                     .flex_none()
                     .debug_selector(move || format!("{where_}-keys-{id}"))
                     .text_color(theme.tertiary)
-                    .child(if q.choices.is_empty() {
-                        "⌃⌥↩ reply"
-                    } else {
-                        "⌃⌥1… choose · ⌃⌥↩ reply"
+                    .child(match (pane, q.choices.is_empty()) {
+                        (_, true) => "⌃⌥↩ reply",
+                        (true, false) => "⌃⌥1… choose · ⌃⌥↩ reply",
+                        // The row is narrow: the keycaps say the rest.
+                        (false, false) => "⌃⌥↩ reply",
                     }),
             )
         });
@@ -144,11 +145,12 @@ pub fn question_block<C: Fn(usize) -> Click>(
             .on_click(clicks.more)
     });
     let answer = match v.sent {
-        Some(sent) => sent_line(where_, id, sent, theme).into_any_element(),
+        Some(sent) => sent_line(where_, id, pane, sent, theme).into_any_element(),
         None => choices(&v, theme, clicks.choice, clicks.reply).into_any_element(),
     };
     div()
         .id((where_, id))
+        .debug_selector(move || format!("{where_}-block-{id}"))
         .relative()
         .flex()
         .flex_col()
@@ -179,7 +181,7 @@ pub fn question_block<C: Fn(usize) -> Click>(
 
 /// What was sent, while fleetd has yet to close the question: no buttons,
 /// so it is not answered twice.
-fn sent_line(where_: &'static str, id: u64, sent: &Arc<str>, theme: &Theme) -> Div {
+fn sent_line(where_: &'static str, id: u64, pane: bool, sent: &Arc<str>, theme: &Theme) -> Div {
     div()
         .debug_selector(move || format!("{where_}-sent-{id}"))
         .flex()
@@ -193,18 +195,22 @@ fn sent_line(where_: &'static str, id: u64, sent: &Arc<str>, theme: &Theme) -> D
         .child(div().flex_none().child("Sent"))
         .child(
             div()
+                .debug_selector(move || format!("{where_}-sent-text-{id}"))
                 .min_w_0()
                 .truncate()
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text)
                 .child(SharedString::from(Arc::clone(sent))),
         )
-        .child(
-            div()
-                .flex_none()
-                .text_color(theme.tertiary)
-                .child("· waiting for the agent"),
-        )
+        // The row is too narrow for more.
+        .when(pane, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_color(theme.tertiary)
+                    .child("· waiting for the agent"),
+            )
+        })
 }
 
 /// The choice buttons and Reply….

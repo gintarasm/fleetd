@@ -197,7 +197,7 @@ impl AppState {
         text: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.mark_answered(agent_id, question, &text, cx) {
+        if self.mark_answered(agent_id, question, &text, cx).is_none() {
             return false;
         }
         self.session.answer(agent_id, question, text);
@@ -205,16 +205,18 @@ impl AppState {
     }
 
     /// Records an answer as on its way (a choice, or the Answer sheet's
-    /// send); false if one already is.
+    /// send): when it was sent, for [`AppState::answer_failed`]; `None` if
+    /// one already is.
     pub fn mark_answered(
         &mut self,
         agent_id: u64,
         question: u64,
         text: &str,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.answered.mark(agent_id, question, text, unix_ms()) {
-            return false;
+    ) -> Option<i64> {
+        let at = unix_ms();
+        if !self.answered.mark(agent_id, question, text, at) {
+            return None;
         }
         self.refresh_chrome(cx);
         cx.notify();
@@ -229,12 +231,13 @@ impl AppState {
             });
         })
         .detach();
-        true
+        Some(at)
     }
 
-    /// An answer was refused: its question takes answers again.
-    pub fn answer_failed(&mut self, agent_id: u64, question: u64, cx: &mut Context<Self>) {
-        self.answered.forget(agent_id, question);
+    /// The answer sent at `at` was refused: its question takes answers
+    /// again.
+    pub fn answer_failed(&mut self, agent_id: u64, question: u64, at: i64, cx: &mut Context<Self>) {
+        self.answered.forget(agent_id, question, at);
         self.refresh_chrome(cx);
         cx.notify();
     }

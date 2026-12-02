@@ -183,6 +183,7 @@ impl Render for PaneView {
         });
         // The agent's open question, between the header and the screen (ADRs
         // 0078, 0190).
+        let has_keyboard = self.focus.contains_focused(window, cx);
         let question = chrome.question.as_ref().zip(chrome.agent).map(|(q, id)| {
             let qid = q.id;
             let view = QuestionView {
@@ -190,18 +191,22 @@ impl Render for PaneView {
                 agent: id,
                 q,
                 sent: chrome.answer_sent.as_ref(),
-                expanded: self.question_more == Some(qid),
-                keyed: chrome.focused,
+                expanded: self.question_more == Some((id, qid)),
+                // Where ⌃⌥1… go: the focused pane, while it has the keyboard
+                // (not while the sidebar list has it, ADR 0190).
+                keyed: chrome.focused && has_keyboard,
             };
             let clicks = QuestionClicks {
-                choice: |i| -> Click {
-                    Box::new(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Choose(i))))
+                choice: |n| -> Click {
+                    Box::new(cx.listener(move |_, _, _, cx| {
+                        cx.emit(PaneEvent::Choose { question: qid, n })
+                    }))
                 },
                 reply: Box::new(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Answer))),
                 more: Box::new(cx.listener(move |this, _, _, cx| {
                     this.question_more = match this.question_more {
-                        Some(q) if q == qid => None,
-                        _ => Some(qid),
+                        Some(q) if q == (id, qid) => None,
+                        _ => Some((id, qid)),
                     };
                     cx.notify();
                 })),

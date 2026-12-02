@@ -153,6 +153,10 @@ fn a_sent_answer_shows_and_is_not_sent_twice(cx: &mut TestAppContext) {
     for sent in ["row-sent-3", "pane-sent-3"] {
         assert!(drawn(&mut s, sent), "{sent}");
     }
+    // Inside the row's block, at the sidebar's width.
+    let block = s.cx.debug_bounds("row-block-3").unwrap();
+    let text = s.cx.debug_bounds("row-sent-text-3").unwrap();
+    assert!(text.right() <= block.right(), "{text:?} in {block:?}");
     // Where the other choice was, a click sends nothing.
     for at in [main_in_row, main_in_pane] {
         s.cx.simulate_click(at, Modifiers::none());
@@ -210,8 +214,27 @@ fn the_keys_answer_the_keyboard_row(cx: &mut TestAppContext) {
         s.cx.simulate_keystrokes("down");
     }
     assert!(drawn(&mut s, "row-keys-3"));
+    // A pane showing another asking agent shows no keys meanwhile: they
+    // are the row's.
+    agents(
+        &mut s,
+        &fake,
+        vec![row(2, "/w", 2), asking(3, 9), asking(4, 10)],
+    );
+    attach_model(&fake, PaneId(1), 4);
+    s.ui.try_send(UiEvent::PaneChanged(PaneId(1))).unwrap();
+    s.cx.run_until_parked();
+    assert!(drawn(&mut s, "pane-question-4-Which branch?"));
+    assert!(!drawn(&mut s, "pane-keys-4"));
     s.cx.simulate_keystrokes("ctrl-alt-1");
     assert_eq!(answers(&fake), [Call::Answer(3, 9, "main".into())]);
+    // Answered already: a notice, nothing sent.
+    s.cx.simulate_keystrokes("ctrl-alt-2");
+    assert_eq!(answers(&fake).len(), 1);
+    assert_eq!(
+        s.app.read_with(s.cx, |a, _| a.notice().map(str::to_owned)),
+        Some("Already answered; waiting for the agent".to_owned())
+    );
 }
 
 /// The layout rules on screen (ADR 0190): a long question is clamped
@@ -637,6 +660,37 @@ fn a_refused_answer_keeps_its_sheet(cx: &mut TestAppContext) {
     sheet.read_with(s.cx, |sh, cx| {
         assert_eq!(sh.error.as_deref(), Some("agent 3 is not running"));
         assert_eq!(sh.reply.read(cx).text(), "rebase first");
+    });
+    // Refused, so not on its way (ADR 0190): sending again goes.
+    sheet.update(s.cx, |sh, cx| sh.submit(cx));
+    s.cx.run_until_parked();
+    assert_eq!(answers(&fake).len(), 2);
+    assert!(s.ws.read_with(s.cx, |w, _| w.answer_sheet().is_none()));
+}
+
+/// The Answer sheet after a choice went (ADR 0190): it says an answer is
+/// already on its way, and sends nothing.
+#[gpui::test]
+fn the_sheet_does_not_send_a_second_answer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, vec![asking(3, 9)]);
+    s.ws.update_in(s.cx, |w, window, cx| w.open_answer(3, window, cx));
+    let sheet =
+        s.ws.read_with(s.cx, |w, _| w.answer_sheet().cloned())
+            .expect("answer sheet open");
+    s.ws.update(s.cx, |w, cx| w.answer_with(3, 9, "dev".into(), cx));
+    let field = sheet.read_with(s.cx, |sh, _| sh.reply.clone());
+    field.update(s.cx, |f, cx| f.set_text("main after all".into(), cx));
+    sheet.update(s.cx, |sh, cx| sh.submit(cx));
+    s.cx.run_until_parked();
+    assert_eq!(answers(&fake), [Call::Answer(3, 9, "dev".into())]);
+    sheet.read_with(s.cx, |sh, _| {
+        assert_eq!(
+            sh.error.as_deref(),
+            Some(crate::app::answer_sheet::ALREADY_SENT)
+        );
     });
 }
 

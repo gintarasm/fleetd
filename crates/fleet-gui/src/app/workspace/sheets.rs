@@ -16,6 +16,7 @@ use crate::app::new_agent::{NewAgentSheet, SheetEvent, SheetSetup};
 use crate::app::rename::{RenameEvent, RenameSheet};
 use crate::app::save_role_sheet::{SaveRoleEvent, SaveRoleSheet};
 use crate::app::send_sheet::{SendEvent, SendSheet};
+use crate::app::sidebar_view::SidebarRing;
 use crate::core::broadcast::sendable;
 use crate::core::config::{save_confirm_kill, save_connection};
 use crate::core::kill::{KillFlow, kill_flow};
@@ -502,13 +503,13 @@ impl Workspace {
         };
         let (agent_id, question) = (*agent_id, *question);
         // On its way: the row and pane show it, and take no other answer.
-        let fresh = self
+        let Some(sent_at) = self
             .app
-            .update(cx, |a, cx| a.mark_answered(agent_id, question, text, cx));
-        if !fresh {
+            .update(cx, |a, cx| a.mark_answered(agent_id, question, text, cx))
+        else {
             sheet.update(cx, |s, cx| s.failed(ALREADY_SENT.to_owned(), cx));
             return;
-        }
+        };
         let job = self
             .app
             .read(cx)
@@ -520,7 +521,7 @@ impl Workspace {
                 let open = this.answer_sheet() == Some(&sheet);
                 if done.is_err() {
                     this.app
-                        .update(cx, |a, cx| a.answer_failed(agent_id, question, cx));
+                        .update(cx, |a, cx| a.answer_failed(agent_id, question, sent_at, cx));
                 }
                 match done {
                     Ok(()) if open => this.close_modal(window, cx),
@@ -569,19 +570,25 @@ impl Workspace {
         question: u64,
         text: String,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.app
-            .update(cx, |a, cx| a.answer(agent_id, question, text, cx));
+            .update(cx, |a, cx| a.answer(agent_id, question, text, cx))
     }
 
     /// The agent whose question ⌃⌥1…⌃⌥6 and ⌃⌥↩ answer (ADR 0190): the
     /// keyboard row while the sidebar list has the keyboard, else the
     /// focused pane's.
+    ///
+    /// The row only while it is drawn with the ring, which is where its
+    /// hints show: a row hidden in a collapsed group takes no answer. The
+    /// pane shows its hints only while it has the keyboard.
     fn question_target(&self, window: &Window, cx: &App) -> Option<u64> {
-        if self.sidebar_focus.is_focused(window)
-            && let Some(row) = self.row_selection.anchor()
-        {
-            return Some(row);
+        if self.sidebar_focus.is_focused(window) {
+            let groups = self.sidebar_groups(cx);
+            return match self.sidebar_ring(&groups, cx) {
+                Some(SidebarRing::Row(row)) => Some(row),
+                _ => None,
+            };
         }
         let app = self.app.read(cx);
         app.layout().agent(app.focused())
@@ -609,12 +616,17 @@ impl Workspace {
             let choice = q.choices.get(a.number.checked_sub(1)?)?;
             Some((agent, q.id, choice.label.to_string()))
         });
-        match picked {
-            Some((agent, question, text)) => self.answer_with(agent, question, text, cx),
-            None => self.app.update(cx, |a, cx| {
-                a.show_notice("No choice to answer with".to_owned(), cx)
-            }),
-        }
+        let notice = match picked {
+            Some((agent, question, text)) => {
+                if self.answer_with(agent, question, text, cx) {
+                    return;
+                }
+                "Already answered; waiting for the agent"
+            }
+            None => "No choice to answer with",
+        };
+        self.app
+            .update(cx, |a, cx| a.show_notice(notice.to_owned(), cx));
     }
 
     /// ⌃⌥↩: Reply… (ADR 0190).
