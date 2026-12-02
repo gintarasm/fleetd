@@ -8,17 +8,17 @@ use rusqlite::{Connection, OptionalExtension};
 
 /// Identity took 8 (spec "Waves"); the mailbox (M3-E) 9, leases 10 (ADR 0077),
 /// the status report 11 (ADR 0075), workflow state 13 (ADR 0092), role
-/// snapshots 14 (ADR 0133).
-const SCHEMA_VERSION: i64 = 14;
+/// snapshots 14 (ADR 0133), workflow state renamed module state 15 (ADR 0180).
+const SCHEMA_VERSION: i64 = 15;
 
 mod mailbox;
 use mailbox::{MAILBOX_DDL, QUESTION_DDL};
-mod workflow_kv;
-use workflow_kv::WORKFLOW_KV_DDL;
+mod module_kv;
+use module_kv::{LEGACY_WORKFLOW_KV_DDL, MODULE_KV_DDL, MOVE_TO_MODULE_KV};
 mod agent_roles;
 use agent_roles::AGENT_ROLES_DDL;
 pub use agent_roles::RoleRow;
-pub use workflow_kv::{KV_MAX_KEY_BYTES, KV_MAX_KEYS, KV_MAX_VALUE_BYTES};
+pub use module_kv::{KV_MAX_KEY_BYTES, KV_MAX_KEYS, KV_MAX_VALUE_BYTES};
 
 /// An agent's labels (ADR 0025); the node validates them.
 pub type Labels = HashMap<String, String>;
@@ -327,11 +327,10 @@ impl Store {
             ))?;
         }
         if version < 13 {
-            // v13: workflow state (ADR 0092). The DDL must match
-            // `create_latest`'s.
+            // v13: workflow state (ADR 0092), renamed by v15.
             self.conn.execute_batch(&format!(
                 "BEGIN;
-                 {WORKFLOW_KV_DDL}
+                 {LEGACY_WORKFLOW_KV_DDL}
                  PRAGMA user_version = 13;
                  COMMIT;"
             ))?;
@@ -346,10 +345,21 @@ impl Store {
                  COMMIT;"
             ))?;
         }
+        if version < 15 {
+            // v15: `workflow_kv` becomes `module_kv` (ADR 0180). The DDL
+            // must match `create_latest`'s.
+            self.conn.execute_batch(&format!(
+                "BEGIN;
+                 {MODULE_KV_DDL}
+                 {MOVE_TO_MODULE_KV}
+                 PRAGMA user_version = 15;
+                 COMMIT;"
+            ))?;
+        }
         Ok(())
     }
 
-    /// The latest schema for a new DB; the same tables the v1 -> ... -> v14
+    /// The latest schema for a new DB; the same tables the v1 -> ... -> v15
     /// migrations produce.
     fn create_latest(&self) -> rusqlite::Result<()> {
         self.conn.execute_batch(&format!(
@@ -379,9 +389,9 @@ impl Store {
              {MAILBOX_DDL}
              {LEASES_DDL}
              {QUESTION_DDL}
-             {WORKFLOW_KV_DDL}
+             {MODULE_KV_DDL}
              {AGENT_ROLES_DDL}
-             PRAGMA user_version = 14;
+             PRAGMA user_version = 15;
              COMMIT;"
         ))
     }
@@ -881,8 +891,8 @@ mod tests {
     }
 
     #[test]
-    fn schema_is_v14() {
-        assert_eq!(SCHEMA_VERSION, 14);
+    fn schema_is_v15() {
+        assert_eq!(SCHEMA_VERSION, 15);
     }
 
     #[test]
@@ -995,7 +1005,7 @@ mod tests {
         let (_d, p, s) = open_tmp();
         drop(s);
         let c = Connection::open(&p).unwrap();
-        c.execute_batch("DROP TABLE agent_roles; DROP TABLE workflow_kv; ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state; ALTER TABLE agents DROP COLUMN reported_message; ALTER TABLE agents DROP COLUMN reported_unix_ms; DROP TABLE leases; DROP TABLE messages; DROP TABLE inbox_marks; PRAGMA user_version = 8;")
+        c.execute_batch("DROP TABLE agent_roles; DROP TABLE module_kv; ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state; ALTER TABLE agents DROP COLUMN reported_message; ALTER TABLE agents DROP COLUMN reported_unix_ms; DROP TABLE leases; DROP TABLE messages; DROP TABLE inbox_marks; PRAGMA user_version = 8;")
             .unwrap();
         drop(c);
         let s = Store::open(&p).unwrap();
@@ -1080,7 +1090,7 @@ mod tests {
         conn.execute_batch(
             "DROP TABLE agent_tokens;
              DROP TABLE agent_roles;
-             DROP TABLE workflow_kv;
+             DROP TABLE module_kv;
              ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state;
              ALTER TABLE agents DROP COLUMN reported_message;
              ALTER TABLE agents DROP COLUMN reported_unix_ms;
@@ -1365,6 +1375,7 @@ mod tests {
             "messages",
             "inbox_marks",
             "agent_roles",
+            "module_kv",
             "sqlite_sequence",
         ] {
             for pragma in ["table_info", "foreign_key_list", "index_list"] {
@@ -1395,6 +1406,16 @@ mod tests {
             )
             .unwrap();
         out.push(format!("agents autoincrement {autoinc}"));
+        // Every table, so a table left behind by a migration shows.
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        out.push(format!("tables {}", names.join(",")));
         // The full DDL (covers the CHECK constraint), normalised: SQLite
         // quotes the name of a renamed table, keeps the original spacing and
         // puts an added column after the last one's trailing space.
@@ -1531,7 +1552,7 @@ mod tests {
         conn.execute_batch(
             "DROP TABLE agent_tokens;
              DROP TABLE agent_roles;
-             DROP TABLE workflow_kv;
+             DROP TABLE module_kv;
              ALTER TABLE agents DROP COLUMN question_id; ALTER TABLE agents DROP COLUMN question_text; ALTER TABLE agents DROP COLUMN question_choices; ALTER TABLE messages DROP COLUMN choices; ALTER TABLE agents DROP COLUMN reported_state;
              ALTER TABLE agents DROP COLUMN reported_message;
              ALTER TABLE agents DROP COLUMN reported_unix_ms;
@@ -1557,8 +1578,10 @@ mod tests {
         let a = s.insert_agent(&new_agent(1)).unwrap();
         drop(s);
         let c = Connection::open(&p).unwrap();
-        c.execute_batch("DROP TABLE agent_roles; PRAGMA user_version = 13;")
-            .unwrap();
+        c.execute_batch(&format!(
+            "DROP TABLE agent_roles; DROP TABLE module_kv; {LEGACY_WORKFLOW_KV_DDL} PRAGMA user_version = 13;"
+        ))
+        .unwrap();
         drop(c);
         let s = Store::open(&p).unwrap();
         assert_eq!(user_version(&p), SCHEMA_VERSION);

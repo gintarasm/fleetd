@@ -1,14 +1,14 @@
-//! The workflows' spawn hook in the server (ADR 0144): before the user's
-//! spawn of a root agent starts, the workflows with `stamp:` capabilities
-//! may add labels (the projects workflow its `project`). fleetd calls it on
-//! every spawn path: `Spawn` (attached too), `SpawnRole` and a workflow's
+//! The modules' spawn hook in the server (ADR 0144): before the user's
+//! spawn of a root agent starts, the modules with `stamp:` capabilities
+//! may add labels (the projects module its `project`). fleetd calls it on
+//! every spawn path: `Spawn` (attached too), `SpawnRole` and a module's
 //! spawn (`git-worktree.new-agent`, a worktree role). Never on a restart,
 //! which keeps the agent's labels as they are. The node knows nothing of
 //! it.
 //!
 //! It runs inside the spawn's own call on the blocking pool, so a spawn
 //! takes no extra hop: the registry (built on first use), the hooks'
-//! storage reads (which the node answers at once; the projects workflow
+//! storage reads (which the node answers at once; the projects module
 //! caches its list), and only if a hook asks, the cwd's real path and its
 //! git facts (read from files, never by running `git`). It never fails a
 //! spawn: a hook that fails, panics or waits adds nothing, and labels the
@@ -20,23 +20,21 @@ use std::path::Path;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+use fleet_module::{ActionError, BoxFuture, HostResult, Labels, SpawnContext, SpawnPlace, Storage};
 use fleet_node::node::{
     MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, Node, RESERVED_LABEL_PREFIX,
 };
 use fleet_node::scope::{Caller, PARENT_LABEL};
 use fleet_proto::SpawnAgent;
-use fleet_workflow::{
-    ActionError, BoxFuture, HostResult, Labels, SpawnContext, SpawnPlace, Storage,
-};
 use tracing::warn;
 
 use super::Shared;
 
-/// A workflow's storage read straight from the node, for its spawn hook:
+/// A module's storage read straight from the node, for its spawn hook:
 /// every call is answered at once (the hook gets it read-only).
 struct NodeReads<'a> {
     node: &'a Node,
-    workflow: String,
+    module: String,
 }
 
 fn ready<'a, T: Send + 'a>(v: HostResult<T>) -> BoxFuture<'a, HostResult<T>> {
@@ -51,7 +49,7 @@ fn read_only<'a, T: Send + 'a>() -> BoxFuture<'a, HostResult<T>> {
 
 impl Storage for NodeReads<'_> {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HostResult<Option<Vec<u8>>>> {
-        let got = self.node.kv_get(&self.workflow, key);
+        let got = self.node.kv_get(&self.module, key);
         ready(got.map_err(|e| ActionError::failed(e.to_string())))
     }
     fn put<'a>(&'a self, _key: &'a str, _value: Vec<u8>) -> BoxFuture<'a, HostResult<()>> {
@@ -61,7 +59,7 @@ impl Storage for NodeReads<'_> {
         read_only()
     }
     fn keys<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>> {
-        let got = self.node.kv_keys(&self.workflow, prefix);
+        let got = self.node.kv_keys(&self.module, prefix);
         ready(got.map_err(|e| ActionError::failed(e.to_string())))
     }
 }
@@ -125,7 +123,7 @@ fn within_limits(labels: &Labels, add: Labels) -> Labels {
     out
 }
 
-/// The labels the workflows' spawn hooks add to `caller`'s spawn of an
+/// The labels the modules' spawn hooks add to `caller`'s spawn of an
 /// agent with `labels` in `cwd` (empty: the daemon's working directory).
 /// Only for the user's spawn of a root agent: an agent's child (any
 /// caller but the user, or `fleet.parent` among the labels) inherits its
@@ -159,9 +157,9 @@ pub(super) fn labels_for(
             &spawn,
             |w| NodeReads {
                 node,
-                workflow: w.id.clone(),
+                module: w.id.clone(),
             },
-            |workflow, e| warn!(workflow, error = %e, "a spawn hook failed"),
+            |module, e| warn!(module, error = %e, "a spawn hook failed"),
         ))
     }));
     match ran {

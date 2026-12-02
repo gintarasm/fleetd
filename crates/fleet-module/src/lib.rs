@@ -1,12 +1,12 @@
-//! Workflows (ADR 0025, 0090, 0092): named actions with parameter schemas
+//! Modules (ADR 0025, 0090, 0092): named actions with parameter schemas
 //! that every client calls the same way, through `ListActions` and
 //! `RunAction`.
 //!
-//! This crate is the line the M5 WASM plugin host keeps: a workflow is an
-//! `impl` [`Workflow`], and [`Host`] is what it may call, shaped like the
-//! future `workflow` WIT world's imports. `fleetd` owns the [`Registry`]
+//! This crate is the line the M5 WASM plugin host keeps: a module is an
+//! `impl` [`Module`], and [`Host`] is what it may call, shaped like the
+//! future `module` WIT world's imports. `fleetd` owns the [`Registry`]
 //! and the `Host` that reaches the node; this crate knows nothing of the
-//! node. Everything a workflow may do is checked here, for built-ins too:
+//! node. Everything a module may do is checked here, for built-ins too:
 //! its [`Manifest`]'s capabilities ([`checked`]), and every call's params
 //! against the action's schema and the caller's scope ([`params`]).
 
@@ -30,5 +30,5 @@ pub use host::{
 pub use manifest::{Capability, Manifest};
 pub use params::{Params, validate};
 pub use registry::{
-    ActionCall, ActionOutcome, Registry, SpawnContext, SpawnPlace, Workflow, WorkflowInfo,
+    ActionCall, ActionOutcome, Module, ModuleInfo, Registry, SpawnContext, SpawnPlace,
 };

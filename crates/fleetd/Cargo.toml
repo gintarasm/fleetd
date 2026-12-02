@@ -11,7 +11,7 @@ bytes = "1.12.1"
 fleet-client = { version = "0.1.0", path = "../fleet-client" }
 fleet-node = { version = "0.1.0", path = "../fleet-node" }
 fleet-proto = { version = "0.1.0", path = "../fleet-proto" }
-fleet-workflow = { version = "0.1.0", path = "../fleet-workflow" }
+fleet-module = { version = "0.1.0", path = "../fleet-module" }
 fs4 = "1.1.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 libc = "0.2.191"

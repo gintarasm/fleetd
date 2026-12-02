@@ -1,4 +1,4 @@
-//! The [`Workflow`] trait and the [`Registry`] that lists and runs their
+//! The [`Module`] trait and the [`Registry`] that lists and runs their
 //! actions (ADR 0092).
 
 use std::collections::{HashMap, HashSet};
@@ -17,10 +17,10 @@ use crate::params::{Params, validate};
 /// `view` or an overridable `refused`.
 pub type ActionOutcome = Outcome;
 
-/// One call of an action, as the workflow gets it: already validated.
+/// One call of an action, as the module gets it: already validated.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionCall {
-    /// The action's name without the workflow's (`new-agent` for
+    /// The action's name without the module's (`new-agent` for
     /// `git-worktree.new-agent`).
     pub action: String,
     pub params: Params,
@@ -54,7 +54,7 @@ impl SpawnPlace for Known {
     }
 }
 
-/// A spawn as a workflow's spawn hook sees it (ADR 0144): the user's spawn
+/// A spawn as a module's spawn hook sees it (ADR 0144): the user's spawn
 /// of a root agent, before it starts. Its place is found once, when first
 /// asked.
 pub struct SpawnContext {
@@ -98,8 +98,8 @@ impl SpawnContext {
     }
 }
 
-/// A workflow: native now, a WASM component behind the same trait in M5.
-pub trait Workflow: Send + Sync {
+/// A module: native now, a WASM component behind the same trait in M5.
+pub trait Module: Send + Sync {
     /// `[a-z0-9-]+`, the prefix of its actions' names (`git-worktree`).
     fn id(&self) -> &str;
     /// What it uses; the host holds it to this.
@@ -115,9 +115,9 @@ pub trait Workflow: Send + Sync {
     ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>>;
 
     /// Labels to add to the user's spawn of a root agent (ADR 0144). The
-    /// host calls it only for a workflow with `stamp:` capabilities, and
+    /// host calls it only for a module with `stamp:` capabilities, and
     /// keeps only the keys they name that the spawn has no value for.
-    /// `storage` is the workflow's own, read-only (and only with
+    /// `storage` is the module's own, read-only (and only with
     /// `storage:own`). None by default.
     fn spawn_labels<'a>(
         &'a self,
@@ -129,7 +129,7 @@ pub trait Workflow: Send + Sync {
     }
 }
 
-/// A workflow's storage as its spawn hook gets it: reads only, and only
+/// A module's storage as its spawn hook gets it: reads only, and only
 /// with `storage:own`.
 struct HookStorage<'a> {
     inner: &'a dyn Storage,
@@ -149,7 +149,7 @@ impl HookStorage<'_> {
         if self.allowed {
             f()
         } else {
-            Self::refuse("the workflow did not declare the capability `storage:own`")
+            Self::refuse("the module did not declare the capability `storage:own`")
         }
     }
 }
@@ -169,9 +169,9 @@ impl Storage for HookStorage<'_> {
     }
 }
 
-/// What the daemon needs to build a workflow's host for one call.
+/// What the daemon needs to build a module's host for one call.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkflowInfo {
+pub struct ModuleInfo {
     /// Its storage's namespace.
     pub id: String,
     /// The label prefix it owns (its manifest's `labels:`), for spawns.
@@ -179,15 +179,15 @@ pub struct WorkflowInfo {
 }
 
 struct Entry {
-    workflow: Arc<dyn Workflow>,
+    module: Arc<dyn Module>,
     manifest: Manifest,
-    info: WorkflowInfo,
+    info: ModuleInfo,
 }
 
-/// The daemon's workflows and their actions, checked once when built.
+/// The daemon's modules and their actions, checked once when built.
 pub struct Registry {
     entries: Vec<Entry>,
-    /// Every action, in the workflows' order, with its entry's index.
+    /// Every action, in the modules' order, with its entry's index.
     actions: Vec<(ActionSpec, usize)>,
 }
 
@@ -232,15 +232,15 @@ fn check_spec(spec: &ActionSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// Each stamped key (ADR 0144) is one workflow's, once, and inside no
-/// workflow's owned label prefix.
+/// Each stamped key (ADR 0144) is one module's, once, and inside no
+/// module's owned label prefix.
 fn check_stamps(entries: &[Entry]) -> Result<(), String> {
     let mut claimed: HashMap<&str, &str> = HashMap::new();
     for e in entries {
         for key in e.manifest.stamp_keys() {
             if let Some(other) = claimed.insert(key, &e.info.id) {
                 return Err(format!(
-                    "workflows {other} and {} both stamp {key:?}",
+                    "modules {other} and {} both stamp {key:?}",
                     e.info.id
                 ));
             }
@@ -250,7 +250,7 @@ fn check_stamps(entries: &[Entry]) -> Result<(), String> {
                     .is_some_and(|p| key.starts_with(p))
             }) {
                 return Err(format!(
-                    "workflow {} stamps {key:?}, inside workflow {}'s label prefix",
+                    "module {} stamps {key:?}, inside module {}'s label prefix",
                     e.info.id, owner.info.id
                 ));
             }
@@ -260,22 +260,20 @@ fn check_stamps(entries: &[Entry]) -> Result<(), String> {
 }
 
 impl Registry {
-    /// Checks every workflow (id, manifest, action names and schemas);
+    /// Checks every module (id, manifest, action names and schemas);
     /// `Err` names the first problem.
-    pub fn new(workflows: Vec<Arc<dyn Workflow>>) -> Result<Registry, String> {
+    pub fn new(modules: Vec<Arc<dyn Module>>) -> Result<Registry, String> {
         let mut entries = Vec::new();
         let mut actions = Vec::new();
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
-        for workflow in workflows {
-            let id = workflow.id().to_owned();
+        for module in modules {
+            let id = module.id().to_owned();
             if !valid_id(&id) || !ids.insert(id.clone()) {
-                return Err(format!("bad or repeated workflow id {id:?}"));
+                return Err(format!("bad or repeated module id {id:?}"));
             }
-            let manifest = workflow
-                .manifest()
-                .map_err(|e| format!("workflow {id}: {e}"))?;
-            for spec in workflow.actions() {
+            let manifest = module.manifest().map_err(|e| format!("module {id}: {e}"))?;
+            for spec in module.actions() {
                 let short = spec
                     .name
                     .strip_prefix(&id)
@@ -283,19 +281,19 @@ impl Registry {
                     .unwrap_or("");
                 if short.is_empty() || !names.insert(spec.name.clone()) {
                     return Err(format!(
-                        "workflow {id}: bad or repeated action name {:?}",
+                        "module {id}: bad or repeated action name {:?}",
                         spec.name
                     ));
                 }
                 check_spec(&spec)?;
                 actions.push((spec, entries.len()));
             }
-            let info = WorkflowInfo {
+            let info = ModuleInfo {
                 id,
                 owned_prefix: manifest.owned_prefix().map(str::to_owned),
             };
             entries.push(Entry {
-                workflow,
+                module,
                 manifest,
                 info,
             });
@@ -315,7 +313,7 @@ impl Registry {
             .collect()
     }
 
-    /// Whether a spawn with `labels` would call a spawn hook: some workflow
+    /// Whether a spawn with `labels` would call a spawn hook: some module
     /// may stamp a key the spawn has no value for. A cheap check before
     /// the host reads the cwd's real path and git facts.
     pub fn stamps(&self, labels: &Labels) -> bool {
@@ -324,16 +322,16 @@ impl Registry {
             .any(|e| e.manifest.stamp_keys().any(|k| !labels.contains_key(k)))
     }
 
-    /// The labels the workflows' spawn hooks add to `spawn` (ADR 0144),
-    /// in the workflows' order: only keys of their `stamp:` capabilities,
-    /// never one the spawn (or an earlier workflow) already gives. A
-    /// workflow without `stamp:` is not called. `storage_for` gives a
-    /// workflow's storage; a hook's error is handed to `on_error` with the
-    /// workflow's id, and that workflow adds nothing.
+    /// The labels the modules' spawn hooks add to `spawn` (ADR 0144),
+    /// in the modules' order: only keys of their `stamp:` capabilities,
+    /// never one the spawn (or an earlier module) already gives. A
+    /// module without `stamp:` is not called. `storage_for` gives a
+    /// module's storage; a hook's error is handed to `on_error` with the
+    /// module's id, and that module adds nothing.
     pub async fn spawn_labels<S: Storage>(
         &self,
         spawn: &SpawnContext,
-        storage_for: impl Fn(&WorkflowInfo) -> S,
+        storage_for: impl Fn(&ModuleInfo) -> S,
         mut on_error: impl FnMut(&str, ActionError),
     ) -> Labels {
         let mut out = Labels::new();
@@ -347,7 +345,7 @@ impl Registry {
                 inner: &storage,
                 allowed: e.manifest.allows_storage(),
             };
-            match e.workflow.spawn_labels(&hook_storage, spawn).await {
+            match e.module.spawn_labels(&hook_storage, spawn).await {
                 Ok(labels) => {
                     let keep: Vec<_> = labels
                         .into_iter()
@@ -361,14 +359,14 @@ impl Registry {
         out
     }
 
-    /// Runs `req` on the host `make_host` builds for the action's workflow
+    /// Runs `req` on the host `make_host` builds for the action's module
     /// (acting as the caller): validated first, then held to the manifest
     /// and to `cancel`.
     pub async fn run<'h, H: Host + 'h>(
         &self,
         req: RunAction,
         cancel: CancelFlag,
-        make_host: impl FnOnce(&WorkflowInfo) -> H,
+        make_host: impl FnOnce(&ModuleInfo) -> H,
     ) -> Result<ActionOutcome, ActionError> {
         let Some((spec, at)) = self.actions.iter().find(|(s, _)| s.name == req.name) else {
             return Err(ActionError::invalid(format!("no action {:?}", req.name)));
@@ -383,7 +381,7 @@ impl Registry {
             params,
             cwd: req.cwd,
         };
-        entry.workflow.run(&host, call).await
+        entry.module.run(&host, call).await
     }
 }
 
@@ -415,7 +413,7 @@ mod tests {
         }
     }
 
-    impl Workflow for Echo {
+    impl Module for Echo {
         fn id(&self) -> &str {
             self.id
         }
@@ -502,11 +500,11 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_workflow_is_refused_at_build() {
+    fn a_bad_module_is_refused_at_build() {
         let bad = |w: Echo| Registry::new(vec![Arc::new(w)]).is_err();
         let mut w = echo();
         w.names = vec!["other.say"];
-        assert!(bad(w), "an action outside the workflow's namespace");
+        assert!(bad(w), "an action outside the module's namespace");
         let mut w = echo();
         w.names = vec!["echo.say", "echo.say"];
         assert!(bad(w), "duplicate actions");
@@ -522,7 +520,7 @@ mod tests {
         assert!(bad(w), "a bad id");
         assert!(
             Registry::new(vec![Arc::new(echo()), Arc::new(echo())]).is_err(),
-            "duplicate workflows"
+            "duplicate modules"
         );
         assert!(
             Registry::new(Vec::new())
@@ -535,7 +533,7 @@ mod tests {
     #[test]
     fn a_bad_param_spec_is_refused_at_build() {
         struct BadParams(Vec<ParamSpec>, &'static str);
-        impl Workflow for BadParams {
+        impl Module for BadParams {
             fn id(&self) -> &str {
                 "bad"
             }
@@ -586,7 +584,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_validates_then_calls_the_workflow_with_a_checked_host() {
+    async fn run_validates_then_calls_the_module_with_a_checked_host() {
         let w = Arc::new(echo());
         let r = Registry::new(vec![w.clone()]).unwrap();
         let fake = FakeHost::new(Caller::User).with_agents(vec![agent(7, "kid")]);
@@ -616,7 +614,7 @@ mod tests {
         );
         assert_eq!(
             info,
-            Some(WorkflowInfo {
+            Some(ModuleInfo {
                 id: "echo".into(),
                 owned_prefix: Some("echo.".into())
             })
@@ -638,7 +636,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_refuses_unknown_actions_and_bad_calls_before_the_workflow() {
+    async fn run_refuses_unknown_actions_and_bad_calls_before_the_module() {
         let w = Arc::new(echo());
         let r = Registry::new(vec![w.clone()]).unwrap();
         let user = FakeHost::new(Caller::User);
@@ -666,7 +664,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(e, ActionError::Forbidden(_)), "{e}");
-        assert!(w.seen.lock().unwrap().is_empty(), "the workflow never ran");
+        assert!(w.seen.lock().unwrap().is_empty(), "the module never ran");
     }
 
     #[tokio::test]
@@ -713,7 +711,7 @@ mod tests {
         }
     }
 
-    impl Workflow for Stamper {
+    impl Module for Stamper {
         fn id(&self) -> &str {
             self.id
         }
@@ -798,7 +796,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_workflow_without_stamp_project_cannot_add_it() {
+    async fn a_module_without_stamp_project_cannot_add_it() {
         // Declares storage and a label prefix, but no `stamp:project`.
         let w = Arc::new(stamper("s", &["storage:own", "labels:sneaky."]));
         let r = Registry::new(vec![w.clone(), Arc::new(echo())]).unwrap();
@@ -810,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn two_workflows_cannot_stamp_one_key() {
+    fn two_modules_cannot_stamp_one_key() {
         let a = Arc::new(stamper("a", &["stamp:project"]));
         let b = Arc::new(stamper("b", &["stamp:project"]));
         let e = Registry::new(vec![a, b]).err().unwrap();
@@ -835,7 +833,7 @@ mod tests {
         let e = Registry::new(vec![git, Arc::new(stamper_of("s", inside))])
             .err()
             .unwrap();
-        assert!(e.contains("inside workflow git's label prefix"), "{e}");
+        assert!(e.contains("inside module git's label prefix"), "{e}");
         assert!(Registry::new(vec![Arc::new(stamper_of("s", own))]).is_err());
     }
 

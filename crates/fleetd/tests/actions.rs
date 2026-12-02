@@ -1,6 +1,6 @@
-//! `ListActions` / `RunAction` over the wire (ADR 0092). The workflows
-//! themselves are tested in `fleet-workflow` and the server's unit tests
-//! with a test workflow; here the real daemon answers both requests.
+//! `ListActions` / `RunAction` over the wire (ADR 0092). The modules
+//! themselves are tested in `fleet-module` and the server's unit tests
+//! with a test module; here the real daemon answers both requests.
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};

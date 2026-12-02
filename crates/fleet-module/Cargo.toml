@@ -1,8 +1,8 @@
 [package]
-name = "fleet-workflow"
+name = "fleet-module"
 version = "0.1.0"
 edition = "2024"
-description = "Workflows behind fleetd's RunAction: the Workflow and Host traits, manifests, capabilities and parameter validation (ADR 0092)"
+description = "Modules behind fleetd's RunAction: the Module and Host traits, manifests, capabilities and parameter validation (ADR 0092)"
 
 [lints]
 workspace = true

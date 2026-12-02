@@ -1,10 +1,14 @@
 //! The spawn hook on every spawn path, against a real node with the
-//! built-in workflows (ADR 0144).
+//! built-in modules (ADR 0144).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fleet_module::{
+    ActionCall, ActionError, ActionOutcome, BoxFuture, Host, HostResult, Labels, Manifest, Module,
+    SpawnContext, Storage,
+};
 use fleet_node::node::{MAX_LABELS, Node};
 use fleet_node::scope::{Caller, PARENT_LABEL, Quotas};
 use fleet_proto::action_result::Outcome;
@@ -12,10 +16,6 @@ use fleet_proto::param_value::Value;
 use fleet_proto::{
     ActionSpec, AgentInfo, Frame, ParamValue, PendingSpawn, Request, RestartAgent, RunAction,
     SetLabels, SpawnAgent, SpawnRole, StringList, StringMap, request, response,
-};
-use fleet_workflow::{
-    ActionCall, ActionError, ActionOutcome, BoxFuture, Host, HostResult, Labels, Manifest,
-    SpawnContext, Storage, Workflow,
 };
 use tokio::sync::mpsc;
 
@@ -44,7 +44,7 @@ impl Drop for Fx {
     }
 }
 
-/// A user's connection to a node with the built-in workflows, and project
+/// A user's connection to a node with the built-in modules, and project
 /// `proj` holding `<tmp>/proj` (made, as is `<tmp>/elsewhere`).
 async fn fx() -> Fx {
     fx_with(Quotas::default()).await
@@ -313,7 +313,7 @@ fn repo(f: &Fx) -> String {
     std::fs::write(
         f.state.path().join("config.toml"),
         format!(
-            "[workflows.git-worktree]\nroot = \"{}/wt\"\nfetch_base = false\n",
+            "[modules.git-worktree]\nroot = \"{}/wt\"\nfetch_base = false\n",
             f.tmp.display()
         ),
     )
@@ -636,7 +636,7 @@ enum Mode {
 
 struct Hook(Mode);
 
-impl Workflow for Hook {
+impl Module for Hook {
     fn id(&self) -> &str {
         "hook"
     }
@@ -673,12 +673,12 @@ impl Workflow for Hook {
 }
 
 /// A user's spawn in a folder of project `proj` on a node whose only
-/// workflows are `workflows`.
-async fn spawn_with(workflows: Vec<Arc<dyn Workflow>>) -> AgentInfo {
+/// modules are `modules`.
+async fn spawn_with(modules: Vec<Arc<dyn Module>>) -> AgentInfo {
     let state = tempfile::tempdir().unwrap();
     let node = Arc::new(Node::open(state.path()).unwrap());
     let (server, mut conn, mut rx) = test_server_conn_in(Arc::clone(&node), state.path());
-    server.shared.actions.preset(workflows);
+    server.shared.actions.preset(modules);
     let dir = state.path().canonicalize().unwrap();
     let json = format!(
         r#"{{"name":"proj","folders":[{:?}],"default_folder":null,"aliases":[]}}"#,
@@ -712,11 +712,11 @@ async fn a_broken_or_undeclared_hook_never_stamps_nor_fails_a_spawn() {
 }
 
 #[tokio::test]
-async fn no_projects_workflow_no_label() {
+async fn no_projects_module_no_label() {
     let a = spawn_with(Vec::new()).await;
     assert_eq!(project_of(&a.labels), None);
-    // The same stored project, with the projects workflow: stamped.
-    let projects = fleet_workflow::projects::Projects::on_this_host();
+    // The same stored project, with the projects module: stamped.
+    let projects = fleet_module::projects::Projects::on_this_host();
     let a = spawn_with(vec![Arc::new(projects)]).await;
     assert_eq!(project_of(&a.labels), Some("proj"));
 }

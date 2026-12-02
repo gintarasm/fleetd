@@ -79,10 +79,15 @@ pub async fn run(
                 &[("reuse", Value::Bool(true))],
             ));
         }
-        return reuse_worktree(git, call, &repo, &path, program, args).await;
+        let mut outcome = reuse_worktree(git, call, &repo, &path, program, args).await?;
+        if let (ActionOutcome::Spawned(s), Some(note)) = (&mut outcome, &config.note) {
+            s.message.push_str("; ");
+            s.message.push_str(note);
+        }
+        return Ok(outcome);
     }
 
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = config.note.iter().cloned().collect();
     let base = match given_base {
         Some(b) => b.to_owned(),
         None => default_base(git, &repo.main).await?,

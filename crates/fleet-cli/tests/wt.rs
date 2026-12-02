@@ -111,7 +111,7 @@ fn setup() -> (TempDir, PathBuf, Daemon) {
     git(&main, &["add", "-A"]);
     git(&main, &["commit", "-qm", "init"]);
     let config = format!(
-        "[workflows.git-worktree]\nroot = \"{}/wt\"\nfetch_base = false\n",
+        "[modules.git-worktree]\nroot = \"{}/wt\"\nfetch_base = false\n",
         root.display()
     );
     let d = Daemon::start(&config);

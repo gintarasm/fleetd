@@ -28,7 +28,7 @@ pub const LS_ACTION: &str = "projects.ls";
 pub type Labels = HashMap<String, String>;
 
 /// One project, as `projects.ls` lists it (the same serde shape as
-/// `fleet_workflow::projects::Project`).
+/// `fleet_module::projects::Project`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Project {
     pub name: String,
@@ -117,7 +117,7 @@ fn holding<'a>(path: &str, projects: &'a [Project]) -> Option<&'a str> {
 /// The project of a folder (rules 2–3): the one holding `dir`, else the
 /// one holding `main_checkout` (empty: not in a repository). Used to stamp
 /// `project=` on a user's spawn; the daemon's projects workflow has the
-/// same rules (`fleet_workflow::projects::project_for_dir`, ADR 0144).
+/// same rules (`fleet_module::projects::project_for_dir`, ADR 0144).
 pub fn project_for_dir<'a>(
     dir: &str,
     main_checkout: &str,

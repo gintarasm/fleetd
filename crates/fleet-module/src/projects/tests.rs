@@ -1,4 +1,4 @@
-//! The projects workflow through the registry (params validated, host
+//! The projects module through the registry (params validated, host
 //! capability-checked, as in the daemon), on a fake host.
 
 use std::sync::Arc;
@@ -31,7 +31,7 @@ fn projects() -> Projects {
     Projects::new(Arc::new(|| HOME.to_owned()), Arc::new(canon))
 }
 
-fn flow() -> Arc<dyn Workflow> {
+fn flow() -> Arc<dyn Module> {
     Arc::new(projects())
 }
 
@@ -54,7 +54,7 @@ async fn run(
 }
 
 async fn run_on(
-    flow: Arc<dyn Workflow>,
+    flow: Arc<dyn Module>,
     host: &FakeHost,
     action: &str,
     params: Vec<(&str, Value)>,
@@ -472,7 +472,7 @@ async fn real_symlinks_on_this_host() {
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let h = user();
-    let flow: Arc<dyn Workflow> = Arc::new(Projects::on_this_host());
+    let flow: Arc<dyn Module> = Arc::new(Projects::on_this_host());
     let link_s = link.to_str().unwrap();
     run_on(
         flow.clone(),
@@ -541,7 +541,7 @@ async fn changes_run_one_at_a_time() {
     let concrete = Arc::new(projects());
     let guard = concrete.lock().unwrap();
     let r = run_on(
-        concrete.clone() as Arc<dyn Workflow>,
+        concrete.clone() as Arc<dyn Module>,
         &h,
         "new",
         vec![("name", s("a")), ("folders", list(&["/a"]))],
@@ -553,14 +553,14 @@ async fn changes_run_one_at_a_time() {
     );
     assert!(
         matches!(
-            run_on(concrete.clone() as Arc<dyn Workflow>, &h, "ls", vec![]).await,
+            run_on(concrete.clone() as Arc<dyn Module>, &h, "ls", vec![]).await,
             Ok(ActionOutcome::Data(_))
         ),
         "ls needs no lock"
     );
     drop(guard);
     run_on(
-        concrete as Arc<dyn Workflow>,
+        concrete as Arc<dyn Module>,
         &h,
         "new",
         vec![("name", s("a")), ("folders", list(&["/a"]))],
@@ -569,7 +569,7 @@ async fn changes_run_one_at_a_time() {
     .unwrap();
 }
 
-/// The labels the projects workflow stamps on a user's spawn in `cwd`
+/// The labels the projects module stamps on a user's spawn in `cwd`
 /// (main checkout `main`) with `labels`, through the registry.
 async fn stamp(host: &FakeHost, cwd: &str, main: &str, labels: &[(&str, &str)]) -> Labels {
     let registry = Registry::new(vec![flow()]).unwrap();

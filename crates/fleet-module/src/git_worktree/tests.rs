@@ -46,7 +46,7 @@ async fn run_in(
     params: Vec<(&str, Value)>,
     cwd: &str,
 ) -> Result<ActionOutcome, ActionError> {
-    let registry = Registry::new(vec![flow.clone() as Arc<dyn Workflow>]).unwrap();
+    let registry = Registry::new(vec![flow.clone() as Arc<dyn Module>]).unwrap();
     let req = RunAction {
         name: format!("{ID}.{name}"),
         params: params
@@ -178,7 +178,7 @@ async fn new_agent_uses_the_given_branch_and_base_and_the_caller_cwd_as_repo() {
 #[tokio::test]
 async fn a_relative_root_is_relative_to_the_main_checkout() {
     let r = Repos::new();
-    let config = "[workflows.git-worktree]\nroot = \"../{repo}-wt\"\nbranch_prefix = \"\"\nfetch_base = false\n";
+    let config = "[modules.git-worktree]\nroot = \"../{repo}-wt\"\nbranch_prefix = \"\"\nfetch_base = false\n";
     let f = flow_with(Some(config.into()), "/nonexistent-home");
     let host = LocalHost::new(Caller::User);
     let (agent, _) = spawned(
@@ -345,6 +345,26 @@ async fn a_failed_fetch_falls_back_to_the_local_ref_with_a_note() {
         git(&agent.cwd, &["rev-parse", "HEAD"]),
         git(&r.main, &["rev-parse", "origin/main"])
     );
+}
+
+#[tokio::test]
+async fn the_old_workflows_table_still_works_with_a_deprecation_note() {
+    let r = Repos::new();
+    let old = r.config(false).replace("[modules.", "[workflows.");
+    let f = flow_with(Some(old), &r.root);
+    let host = LocalHost::new(Caller::User);
+    let (agent, message) = spawned(
+        run(&f, &host, "new-agent", new_params(&r, "old-key"))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        agent.cwd.starts_with(&format!("{}/wt/", r.root)),
+        "{}",
+        agent.cwd
+    );
+    assert!(message.contains("deprecated"), "{message}");
+    assert!(message.contains("[modules.git-worktree]"), "{message}");
 }
 
 #[tokio::test]
@@ -1055,7 +1075,7 @@ async fn an_option_as_base_or_branch_is_invalid_and_never_reaches_git() {
 async fn an_empty_prefix_and_a_dash_slug_do_not_make_an_option_branch() {
     let r = Repos::new();
     let config = format!(
-        "[workflows.git-worktree]\nroot = \"{}/wt\"\nbranch_prefix = \"\"\nfetch_base = false\n",
+        "[modules.git-worktree]\nroot = \"{}/wt\"\nbranch_prefix = \"\"\nfetch_base = false\n",
         r.root
     );
     let f = flow_with(Some(config), &r.root);

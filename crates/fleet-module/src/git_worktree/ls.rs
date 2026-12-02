@@ -1,5 +1,5 @@
 //! `git-worktree.ls` (M4 spec §3): every worktree of a repository, made by
-//! this workflow or by hand, with its branch, base, ahead/behind, dirty,
+//! this module or by hand, with its branch, base, ahead/behind, dirty,
 //! merged, and the agents in it.
 
 use std::collections::HashMap;

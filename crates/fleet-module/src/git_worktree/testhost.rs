@@ -1,4 +1,4 @@
-//! A [`Host`] for the workflow's integration tests: runs real programs
+//! A [`Host`] for the module's integration tests: runs real programs
 //! (git on temp repositories, never the network), reads real files, keeps
 //! agents and storage in memory.
 
@@ -299,7 +299,7 @@ impl Repos {
     /// `fetch_base` as given.
     pub fn config(&self, fetch_base: bool) -> String {
         format!(
-            "[workflows.git-worktree]\nroot = \"{}/wt/{{repo}}\"\nfetch_base = {fetch_base}\n",
+            "[modules.git-worktree]\nroot = \"{}/wt/{{repo}}\"\nfetch_base = {fetch_base}\n",
             self.root
         )
     }

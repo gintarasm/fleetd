@@ -1,7 +1,7 @@
-//! Workflows in the server (ADR 0092, M4 spec §2): `ListActions`,
-//! `RunAction`, and the [`Host`] that reaches the node for a workflow.
+//! Modules in the server (ADR 0092, M4 spec §2): `ListActions`,
+//! `RunAction`, and the [`Host`] that reaches the node for a module.
 //!
-//! The registry is a static list of built-in workflows, built on the first
+//! The registry is a static list of built-in modules, built on the first
 //! `ListActions` or `RunAction`, never at startup. Each `RunAction` runs on
 //! a task of its own, as the caller, so a slow action does not block the
 //! connection (like `Wait`): at most [`MAX_PER_CONNECTION`] per connection
@@ -10,7 +10,7 @@
 //! each host call that changes the node is admitted on its own instead, and
 //! refused while fleetd is restarting. Closing the connection cancels the
 //! action at its next host call ([`CancelFlag`]), and withdraws a spawn
-//! waiting for approval; the task is not aborted, so the workflow can roll
+//! waiting for approval; the task is not aborted, so the module can roll
 //! back what it did.
 
 use std::collections::HashMap;
@@ -19,6 +19,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use fleet_module::git_worktree::{GitWorktree, Settings, SettingsSource};
+use fleet_module::projects::Projects;
+use fleet_module::{
+    ActionError, BoxFuture, Caller, CancelFlag, DirEntry, DirListing, EntryKind, ExecOutput,
+    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Module, ReadFileRequest,
+    Registry, Storage,
+};
 use fleet_node::approval as node_approval;
 use fleet_node::lease::now_ms;
 use fleet_node::node::{Node, ROLE_LABEL};
@@ -31,13 +38,6 @@ use fleet_proto::{
     ActionList, ActionResult, AgentInfo, AgentState, Forgotten, Frame, ParamValue, Response,
     RunAction, SpawnAgent, StringList, StringMap, response,
 };
-use fleet_workflow::git_worktree::{GitWorktree, Settings, SettingsSource};
-use fleet_workflow::projects::Projects;
-use fleet_workflow::{
-    ActionError, BoxFuture, Caller, CancelFlag, DirEntry, DirListing, EntryKind, ExecOutput,
-    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, ReadFileRequest, Registry,
-    Storage, Workflow,
-};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{info, warn};
 
@@ -49,9 +49,9 @@ pub(super) const MAX_PER_CONNECTION: usize = 4;
 /// Actions the daemon runs at once; more wait.
 pub(super) const MAX_PER_DAEMON: usize = 16;
 
-/// The built-in workflows (M4: native only): git-worktree (ADR 0093), which
-/// reads `[workflows.git-worktree]` from `config` each time an action runs.
-fn builtin_workflows(config: &Path) -> Vec<Arc<dyn Workflow>> {
+/// The built-in modules (M4: native only): git-worktree (ADR 0093), which
+/// reads `[modules.git-worktree]` from `config` each time an action runs.
+fn builtin_modules(config: &Path) -> Vec<Arc<dyn Module>> {
     let config = config.to_path_buf();
     let settings: SettingsSource = Arc::new(move || Settings {
         config: std::fs::read_to_string(&config).ok(),
@@ -63,12 +63,12 @@ fn builtin_workflows(config: &Path) -> Vec<Arc<dyn Workflow>> {
     ]
 }
 
-/// The daemon's workflows: the registry (built lazily) and the daemon-wide
+/// The daemon's modules: the registry (built lazily) and the daemon-wide
 /// limit.
 pub(super) struct Actions {
     registry: OnceLock<Result<Registry, String>>,
     slots: Arc<Semaphore>,
-    /// The node's `config.toml`, which workflows read their settings from.
+    /// The node's `config.toml`, which modules read their settings from.
     config: PathBuf,
 }
 
@@ -86,9 +86,9 @@ impl Actions {
     pub(super) fn registry(&self) -> Result<&Registry, String> {
         self.registry
             .get_or_init(|| {
-                let built = Registry::new(builtin_workflows(&self.config));
+                let built = Registry::new(builtin_modules(&self.config));
                 if let Err(e) = &built {
-                    warn!(error = %e, "the workflow registry is malformed");
+                    warn!(error = %e, "the module registry is malformed");
                 }
                 built
             })
@@ -96,10 +96,10 @@ impl Actions {
             .map_err(Clone::clone)
     }
 
-    /// Uses `workflows` instead of the built-ins (before the first use).
+    /// Uses `modules` instead of the built-ins (before the first use).
     #[cfg(test)]
-    pub(super) fn preset(&self, workflows: Vec<Arc<dyn Workflow>>) {
-        let set = self.registry.set(Registry::new(workflows));
+    pub(super) fn preset(&self, modules: Vec<Arc<dyn Module>>) {
+        let set = self.registry.set(Registry::new(modules));
         assert!(set.is_ok(), "the registry was already built");
     }
 }
@@ -136,7 +136,7 @@ fn to_caller(c: NodeCaller) -> Caller {
     }
 }
 
-/// An error of the node's as the workflow sees it: `forbidden:` stays a
+/// An error of the node's as the module sees it: `forbidden:` stays a
 /// refusal.
 fn from_io(e: &io::Error) -> ActionError {
     from_message(e.to_string())
@@ -159,7 +159,7 @@ pub(super) fn list(shared: &Shared, caller: NodeCaller) -> response::Kind {
         Ok(r) => response::Kind::ActionList(Box::new(ActionList {
             actions: r.list(to_caller(caller)),
         })),
-        Err(e) => error(format!("workflows unavailable: {e}")),
+        Err(e) => error(format!("modules unavailable: {e}")),
     }
 }
 
@@ -189,7 +189,7 @@ pub(super) fn start(s: Start, actions: &ConnActions, id: u64, req: RunAction) {
     });
 }
 
-/// A role spawned through a workflow (a `worktree = true` role, ADR
+/// A role spawned through a module (a `worktree = true` role, ADR
 /// 0133): the host's spawn adds the role's env and stores its stamp.
 #[derive(Clone)]
 pub(super) struct RoleSpawn {
@@ -291,7 +291,7 @@ async fn run(
 ) -> response::Kind {
     let registry = match s.shared.actions.registry() {
         Ok(r) => r,
-        Err(e) => return error(format!("workflows unavailable: {e}")),
+        Err(e) => return error(format!("modules unavailable: {e}")),
     };
     // Per connection first, so one connection's queue cannot hold daemon
     // slots it is not using.
@@ -314,7 +314,7 @@ async fn run(
             storage: NodeStorage {
                 node: Arc::clone(&s.node),
                 shared: Arc::clone(&s.shared),
-                workflow: w.id.clone(),
+                module: w.id.clone(),
             },
         })
         .await;
@@ -332,7 +332,7 @@ async fn run(
     }
 }
 
-/// Runs `f` on the blocking pool; a node error becomes the workflow's.
+/// Runs `f` on the blocking pool; a node error becomes the module's.
 async fn blocking<T: Send + 'static>(
     node: &Arc<Node>,
     f: impl FnOnce(&Node) -> io::Result<T> + Send + 'static,
@@ -357,14 +357,14 @@ async fn admitted<T: Send + 'static>(
     blocking(node, f).await
 }
 
-/// The node, as one workflow's host for one call of `caller`'s.
+/// The node, as one module's host for one call of `caller`'s.
 struct NodeHost {
     node: Arc<Node>,
     shared: Arc<Shared>,
     caller: NodeCaller,
     owned_prefix: Option<String>,
     closed: watch::Receiver<()>,
-    /// A role spawned through the workflow (ADR 0133).
+    /// A role spawned through the module (ADR 0133).
     role: Option<RoleSpawn>,
     storage: NodeStorage,
 }
@@ -430,7 +430,7 @@ impl NodeHost {
             )
         });
         let mut pending = blocking(&self.node, move |n| match &owned {
-            Some(prefix) => n.precheck_spawn_for_workflow(caller, &spawn, prefix),
+            Some(prefix) => n.precheck_spawn_for_module(caller, &spawn, prefix),
             None => n.precheck_spawn(caller, &spawn),
         })
         .await?;
@@ -539,13 +539,13 @@ impl Host for NodeHost {
             let shared = Arc::clone(&self.shared);
             let info = admitted(&self.shared, &self.node, move |n| {
                 // The user's spawn, in the folder it starts in (a new
-                // worktree): the workflows' spawn hooks (ADR 0144).
+                // worktree): the modules' spawn hooks (ADR 0144).
                 super::stamp::stamp(&shared, n, caller, &mut req);
                 match (&owned, &stamp) {
                     (Some(prefix), Some(stamp)) => {
-                        n.spawn_role_for_workflow(caller, req, prefix, stamp)
+                        n.spawn_role_for_module(caller, req, prefix, stamp)
                     }
-                    (Some(prefix), None) => n.spawn_for_workflow(caller, req, prefix),
+                    (Some(prefix), None) => n.spawn_for_module(caller, req, prefix),
                     (None, Some(stamp)) => n.spawn_role_by(caller, req, stamp),
                     (None, None) => n.spawn_by(caller, req),
                 }
@@ -568,7 +568,7 @@ impl Host for NodeHost {
 
     fn running_agents(&self) -> BoxFuture<'_, HostResult<Vec<AgentInfo>>> {
         // Unscoped on purpose (safety checks only), so stripped to what
-        // such a check needs: the `name` and the workflow's own labels.
+        // such a check needs: the `name` and the module's own labels.
         let owned = self.owned_prefix.clone();
         Box::pin(blocking(&self.node, move |n| {
             Ok(n.list()?
@@ -633,32 +633,32 @@ impl Host for NodeHost {
     }
 }
 
-/// A workflow's storage in the node's `workflow_kv` table.
+/// A module's storage in the node's `module_kv` table.
 struct NodeStorage {
     node: Arc<Node>,
     shared: Arc<Shared>,
-    workflow: String,
+    module: String,
 }
 
 impl Storage for NodeStorage {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HostResult<Option<Vec<u8>>>> {
-        let (w, k) = (self.workflow.clone(), key.to_owned());
+        let (w, k) = (self.module.clone(), key.to_owned());
         Box::pin(blocking(&self.node, move |n| n.kv_get(&w, &k)))
     }
     fn put<'a>(&'a self, key: &'a str, value: Vec<u8>) -> BoxFuture<'a, HostResult<()>> {
-        let (w, k) = (self.workflow.clone(), key.to_owned());
+        let (w, k) = (self.module.clone(), key.to_owned());
         Box::pin(admitted(&self.shared, &self.node, move |n| {
             n.kv_put(&w, &k, &value)
         }))
     }
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HostResult<bool>> {
-        let (w, k) = (self.workflow.clone(), key.to_owned());
+        let (w, k) = (self.module.clone(), key.to_owned());
         Box::pin(admitted(&self.shared, &self.node, move |n| {
             n.kv_delete(&w, &k)
         }))
     }
     fn keys<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>> {
-        let (w, p) = (self.workflow.clone(), prefix.to_owned());
+        let (w, p) = (self.module.clone(), prefix.to_owned());
         Box::pin(blocking(&self.node, move |n| n.kv_keys(&w, &p)))
     }
 }
@@ -669,6 +669,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use fleet_module::{ActionCall, ActionOutcome, Manifest};
     use fleet_node::scope::{PARENT_LABEL, Quotas};
     use fleet_proto::action_result::Outcome;
     use fleet_proto::param_value::Value;
@@ -676,14 +677,13 @@ mod tests {
         ActionCallers, ActionDone, ActionSpawned, ActionSpec, ListActions, ParamKind, ParamSpec,
         ParamValue, Request, StringMap, request,
     };
-    use fleet_workflow::{ActionCall, ActionOutcome, Manifest};
 
     use super::*;
     use crate::scope::Scope;
     use crate::server::Connection;
     use crate::server::tests::{next_response, test_server_conn};
 
-    /// A workflow for tests (id `t`, owning `t.`): its actions say what
+    /// A module for tests (id `t`, owning `t.`): its actions say what
     /// they got and what the host did.
     struct TestFlow {
         /// `block` waits for a permit here.
@@ -692,7 +692,7 @@ mod tests {
         most_running: AtomicUsize,
         /// What `block`'s host call after the gate returned.
         after_gate: Mutex<Vec<String>>,
-        /// The workflow's `fs:read:` prefix.
+        /// The module's `fs:read:` prefix.
         read_root: String,
     }
 
@@ -728,7 +728,7 @@ mod tests {
         Outcome::Done(ActionDone { message })
     }
 
-    impl Workflow for TestFlow {
+    impl Module for TestFlow {
         fn id(&self) -> &str {
             "t"
         }
@@ -890,7 +890,7 @@ mod tests {
         }
     }
 
-    /// A user's connection to a node with the test workflow.
+    /// A user's connection to a node with the test module.
     fn fixture(quotas: Quotas) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let node = Arc::new(Node::open(dir.path()).unwrap().with_quotas(quotas));
@@ -992,11 +992,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_built_in_registry_is_well_formed() {
-        assert!(Registry::new(builtin_workflows(Path::new("/nonexistent/config.toml"))).is_ok());
+        assert!(Registry::new(builtin_modules(Path::new("/nonexistent/config.toml"))).is_ok());
     }
 
     #[tokio::test]
-    async fn the_git_worktree_workflow_is_built_in() {
+    async fn the_git_worktree_module_is_built_in() {
         let dir = tempfile::tempdir().unwrap();
         let node = Arc::new(Node::open(dir.path()).unwrap());
         let (_server, mut conn, mut rx) = test_server_conn(Arc::clone(&node));
@@ -1141,7 +1141,7 @@ mod tests {
             .await,
         );
         assert_eq!(got, done(format!("Agent({o}) Some({other}) /here")));
-        // The workflow labels it, in its own prefix only.
+        // The module labels it, in its own prefix only.
         let got = outcome(
             call(
                 &mut f,
@@ -1200,7 +1200,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_agents_action_spawns_its_child_with_the_workflows_labels() {
+    async fn an_agents_action_spawns_its_child_with_the_modules_labels() {
         let mut f = fixture(Quotas::default());
         let a = f
             .node
@@ -1223,9 +1223,9 @@ mod tests {
         assert_eq!(
             child.labels.get("t.where").map(String::as_str),
             Some("/wt/new"),
-            "the workflow's own key replaced the inherited one"
+            "the module's own key replaced the inherited one"
         );
-        // The agent cannot put the workflow's prefix in its own labels.
+        // The agent cannot put the module's prefix in its own labels.
         let sneaky = Value::Map(StringMap {
             entries: HashMap::from([("t.where".to_string(), "/etc".to_string())]),
         });
@@ -1408,7 +1408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn storage_is_the_workflows_own_in_the_node() {
+    async fn storage_is_the_modules_own_in_the_node() {
         let mut f = fixture(Quotas::default());
         assert_eq!(
             outcome(call(&mut f, 1, run_req("t.store", vec![])).await),
@@ -1424,7 +1424,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exec_runs_on_the_node_with_the_workflows_env() {
+    async fn exec_runs_on_the_node_with_the_modules_env() {
         let mut f = fixture(Quotas::default());
         let got = outcome(
             call(
@@ -1444,14 +1444,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exec_is_held_to_the_workflows_capabilities() {
+    async fn exec_is_held_to_the_modules_capabilities() {
         let mut f = fixture(Quotas::default());
         let e = error_text(call(&mut f, 1, run_req("t.exec", vec![("argv", argv(&["ls"]))])).await);
         assert!(e.starts_with("forbidden:") && e.contains("exec:ls"), "{e}");
     }
 
     #[tokio::test]
-    async fn read_file_and_list_dir_read_the_node_under_the_workflows_prefix() {
+    async fn read_file_and_list_dir_read_the_node_under_the_modules_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("f.txt"), b"hello").unwrap();
@@ -1527,7 +1527,7 @@ mod tests {
         git(&main, &["add", "-A"]);
         git(&main, &["commit", "-qm", "init"]);
         let config = format!(
-            "[workflows.git-worktree]\nroot = \"{}/wt\"\nfetch_base = false\n",
+            "[modules.git-worktree]\nroot = \"{}/wt\"\nfetch_base = false\n",
             root.display()
         );
         let flow = Arc::new(GitWorktree::new(Arc::new(move || Settings {

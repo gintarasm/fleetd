@@ -519,7 +519,7 @@ A refusal prints `fleet: refused: <reason>` with the flags to add, and exits 1 (
 
 #### Configuration
 
-`~/.fleet/config.toml`, table `[workflows.git-worktree]`, read each time an action runs (all optional; an unknown key is an error naming it):
+`~/.fleet/config.toml`, table `[modules.git-worktree]`, read each time an action runs (all optional; an unknown key is an error naming it):
 
 | Key | Default | |
 |---|---|---|
@@ -527,16 +527,18 @@ A refusal prints `fleet: refused: <reason>` with the flags to add, and exits 1 (
 | `branch_prefix` | `"fleet/"` | prefix of the default branch name |
 | `fetch_base` | `true` | `git fetch` a `<remote>/<branch>` base before branching (30 s; on failure the local ref is used and the result says so) |
 
-`[workflows.git-worktree.repos.<name>]` overrides the same keys for one repository (`<name>` is the main checkout's folder name):
+`[modules.git-worktree.repos.<name>]` overrides the same keys for one repository (`<name>` is the main checkout's folder name):
 
 ```toml
-[workflows.git-worktree]
+[modules.git-worktree]
 branch_prefix = "agent/"
 
-[workflows.git-worktree.repos.fleetd]
+[modules.git-worktree.repos.fleetd]
 root = "../{repo}-wt"
 fetch_base = false
 ```
+
+The table was `[workflows.git-worktree]` before modules ([ADR 0180](docs/decisions/0180-modules.md)). The old name is still read for one milestone, and a new worktree's result carries a deprecation note; when both are present, `[modules.git-worktree]` wins and the old table is ignored.
 
 ### Actions: `fleet action`
 

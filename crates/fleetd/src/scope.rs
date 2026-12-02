@@ -331,7 +331,7 @@ pub(crate) async fn refusal(scope: &Scope, a: u64, kind: &Option<request::Kind>)
         Kind::SearchOutput(_) => {
             return Some(forbidden("agents cannot search every agent's output"));
         }
-        // The node primitives are for the user and for workflows (ADR 0091,
+        // The node primitives are for the user and for modules (ADR 0091,
         // 0025): an agent already has a shell.
         Kind::Exec(_) | Kind::ReadFile(_) | Kind::ListDir(_) => {
             return Some(forbidden("agents cannot use the node's exec, read or list"));
@@ -349,7 +349,7 @@ pub(crate) async fn refusal(scope: &Scope, a: u64, kind: &Option<request::Kind>)
         Kind::SendMessage(_) => return None,
         // The caller's own mailbox.
         Kind::ReadInbox(_) => return None,
-        // Workflows (ADR 0092): the host checks the action's callers, its
+        // Modules (ADR 0092): the host checks the action's callers, its
         // params' scope (`agent` params in a's reach) and runs it as a.
         Kind::ListActions(_) | Kind::RunAction(_) => return None,
         // Named agents must be in a's reach; none means all of it.

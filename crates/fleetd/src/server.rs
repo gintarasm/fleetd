@@ -123,7 +123,7 @@ struct Shared {
     /// Signalled (under `settle`) when the last request in flight finishes.
     settled: Condvar,
     settle: Mutex<()>,
-    /// Workflows (ADR 0092): the registry, built on first use.
+    /// Modules (ADR 0092): the registry, built on first use.
     actions: action::Actions,
     /// The state folder (`config.toml`'s): user roles are in its `roles/`.
     state_dir: PathBuf,
@@ -179,7 +179,7 @@ impl Drop for RequestsStopped {
 
 impl Server {
     /// `config` is the node's `config.toml` (`<state_dir>/config.toml`),
-    /// where workflows read their settings when an action runs.
+    /// where modules read their settings when an action runs.
     pub(crate) fn new(
         node: Arc<Node>,
         identity: Identity,

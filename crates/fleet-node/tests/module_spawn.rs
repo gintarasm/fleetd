@@ -1,4 +1,4 @@
-//! Spawns by a workflow for its caller (ADR 0092): the owned label prefix,
+//! Spawns by a module for its caller (ADR 0092): the owned label prefix,
 //! the quota dry run, and that everything else is an ordinary spawn by
 //! the caller.
 
@@ -30,7 +30,7 @@ fn is_forbidden(e: &std::io::Error) -> bool {
 }
 
 #[test]
-fn a_workflow_spawn_for_an_agent_replaces_the_owned_prefix_only() {
+fn a_module_spawn_for_an_agent_replaces_the_owned_prefix_only() {
     let dir = tempfile::tempdir().unwrap();
     let node = Node::open(&dir.path().join("state")).unwrap();
     let p = node
@@ -42,7 +42,7 @@ fn a_workflow_spawn_for_an_agent_replaces_the_owned_prefix_only() {
         .unwrap()
         .id;
     let c = node
-        .spawn_for_workflow(
+        .spawn_for_module(
             Caller::Agent(p),
             sleeper(&[("role", "coder"), ("git.worktree", "/wt/child")]),
             "git.",
@@ -60,7 +60,7 @@ fn a_workflow_spawn_for_an_agent_replaces_the_owned_prefix_only() {
 
     // Outside the prefix, narrowing holds as for any spawn of p's.
     let e = node
-        .spawn_for_workflow(
+        .spawn_for_module(
             Caller::Agent(p),
             sleeper(&[("project", "other"), ("git.worktree", "/wt/x")]),
             "git.",
@@ -80,12 +80,12 @@ fn a_workflow_spawn_for_an_agent_replaces_the_owned_prefix_only() {
     // A bad prefix is refused before anything starts.
     let before = node.list().unwrap().len();
     let e = node
-        .spawn_for_workflow(Caller::Agent(p), sleeper(&[]), "fleet.")
+        .spawn_for_module(Caller::Agent(p), sleeper(&[]), "fleet.")
         .unwrap_err();
     assert!(is_forbidden(&e), "{e}");
     // Reserved keys stay refused.
     assert!(
-        node.spawn_for_workflow(Caller::Agent(p), sleeper(&[(PARENT_LABEL, "1")]), "git.")
+        node.spawn_for_module(Caller::Agent(p), sleeper(&[(PARENT_LABEL, "1")]), "git.")
             .is_err()
     );
     assert_eq!(node.list().unwrap().len(), before);
@@ -93,11 +93,11 @@ fn a_workflow_spawn_for_an_agent_replaces_the_owned_prefix_only() {
 }
 
 #[test]
-fn a_workflow_spawn_for_the_user_takes_the_labels_as_given() {
+fn a_module_spawn_for_the_user_takes_the_labels_as_given() {
     let dir = tempfile::tempdir().unwrap();
     let node = Node::open(&dir.path().join("state")).unwrap();
     let c = node
-        .spawn_for_workflow(
+        .spawn_for_module(
             Caller::User,
             sleeper(&[("project", "x"), ("git.repo", "/r")]),
             "git.",
@@ -108,7 +108,7 @@ fn a_workflow_spawn_for_the_user_takes_the_labels_as_given() {
 }
 
 #[test]
-fn a_workflow_spawn_is_under_the_callers_quotas() {
+fn a_module_spawn_is_under_the_callers_quotas() {
     let dir = tempfile::tempdir().unwrap();
     let node = Node::open(&dir.path().join("state"))
         .unwrap()
@@ -119,7 +119,7 @@ fn a_workflow_spawn_is_under_the_callers_quotas() {
     let p = node.spawn(sleeper(&[])).unwrap().id;
     assert!(node.check_spawn(Caller::Agent(p)).is_ok());
     assert_eq!(node.list().unwrap().len(), 1, "a dry run spawns nothing");
-    node.spawn_for_workflow(Caller::Agent(p), sleeper(&[]), "git.")
+    node.spawn_for_module(Caller::Agent(p), sleeper(&[]), "git.")
         .unwrap();
     let e = node.check_spawn(Caller::Agent(p)).unwrap_err();
     assert!(
@@ -127,7 +127,7 @@ fn a_workflow_spawn_is_under_the_callers_quotas() {
         "{e}"
     );
     let e = node
-        .spawn_for_workflow(Caller::Agent(p), sleeper(&[]), "git.")
+        .spawn_for_module(Caller::Agent(p), sleeper(&[]), "git.")
         .unwrap_err();
     assert!(is_forbidden(&e), "{e}");
     assert!(
@@ -138,7 +138,7 @@ fn a_workflow_spawn_is_under_the_callers_quotas() {
 }
 
 #[test]
-fn a_workflow_precheck_shows_the_owned_labels() {
+fn a_module_precheck_shows_the_owned_labels() {
     let dir = tempfile::tempdir().unwrap();
     let node = Node::open(&dir.path().join("state")).unwrap();
     let p = node
@@ -146,7 +146,7 @@ fn a_workflow_precheck_shows_the_owned_labels() {
         .unwrap()
         .id;
     let pending = node
-        .precheck_spawn_for_workflow(
+        .precheck_spawn_for_module(
             Caller::Agent(p),
             &sleeper(&[("git.worktree", "/wt/child")]),
             "git.",
@@ -162,7 +162,7 @@ fn a_workflow_precheck_shows_the_owned_labels() {
 }
 
 #[test]
-fn workflow_storage_goes_through_the_node() {
+fn module_storage_goes_through_the_node() {
     let dir = tempfile::tempdir().unwrap();
     let node = Node::open(&dir.path().join("state")).unwrap();
     node.kv_put("git-worktree", "wt/a", b"{}").unwrap();

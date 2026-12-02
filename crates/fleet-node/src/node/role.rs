@@ -168,9 +168,9 @@ impl Node {
         Ok((info, ok, sub))
     }
 
-    /// [`Node::spawn_for_workflow`] of a role (a `worktree = true` role
+    /// [`Node::spawn_for_module`] of a role (a `worktree = true` role
     /// through git-worktree).
-    pub fn spawn_role_for_workflow(
+    pub fn spawn_role_for_module(
         &self,
         caller: Caller,
         mut req: SpawnAgent,
