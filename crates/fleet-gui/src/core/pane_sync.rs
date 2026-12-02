@@ -47,8 +47,8 @@ pub enum Action {
         dir: Option<String>,
         command: Option<String>,
     },
-    /// The user's spawn landed as `agent` (the GUI stamps its project,
-    /// ADR 0140).
+    /// The user's spawn landed as `agent` (the GUI stamps its project on
+    /// an older daemon, ADR 0140, 0144).
     Spawned(u64),
 }
 

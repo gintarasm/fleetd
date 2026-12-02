@@ -267,8 +267,9 @@ pub struct AppState {
     /// The user's spawns not yet stamped `project=` (ADR 0140), with when
     /// they were asked for.
     to_stamp: HashMap<u64, Instant>,
-    /// Agents the user restarted: their successors are stamped too.
-    restarted: HashSet<u64>,
+    /// The daemon stamps `project` on the user's spawns itself
+    /// (`projects.ls`'s `stamps_at_spawn`, ADR 0144): the GUI does not.
+    daemon_stamps: bool,
     _events: Task<()>,
 }
 
@@ -363,7 +364,7 @@ impl AppState {
             project_chip: ("All".into(), None),
             painted: false,
             to_stamp: HashMap::new(),
-            restarted: HashSet::new(),
+            daemon_stamps: false,
             _events: events,
         };
         s.refresh_role_chips();
@@ -434,7 +435,7 @@ impl AppState {
         self.projects_error = None;
         self.seen_ended.clear();
         self.to_stamp.clear();
-        self.restarted.clear();
+        self.daemon_stamps = false;
         self.panes.clear();
         self.diff_panes.clear();
         self.actions = Actions::Unknown;

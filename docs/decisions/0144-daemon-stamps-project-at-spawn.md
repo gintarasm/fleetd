@@ -56,12 +56,12 @@ The hook runs inside the spawn's own blocking call, so a spawn takes no extra ho
 
 ### Not on a restart
 
-**A restart keeps the agent's labels exactly as they are and is never stamped.** This deviates from issue #251, which listed "the user's restart of an unlabelled agent" as a stamping path. The overseer decided against it: a user may remove `project` on purpose to take an agent out of a project overseer's reach (0142), and a restart cannot tell that apart from an agent that was never labelled. It also leaves no unlabelled window after a restart, since nothing is set after the start. The GUI still stamps the successor of a user's restart (0143, #215); a follow-up removes that.
+**A restart keeps the agent's labels exactly as they are and is never stamped.** This deviates from issue #251, which listed "the user's restart of an unlabelled agent" as a stamping path. The overseer decided against it: a user may remove `project` on purpose to take an agent out of a project overseer's reach (0142), and a restart cannot tell that apart from an agent that was never labelled. It also leaves no unlabelled window after a restart, since nothing is set after the start. The GUI stamped the successor of a user's restart (0143, #215) until #275 removed it.
 
 ### Clients
 
 - The clients keep stamping after the spawn (`fleet-cli`'s `stamp_spawned`, `fleet_client::projects::stamp_for`, the GUI) as the fallback for an older daemon.
-- This daemon's `projects.ls` answer carries `"stamps_at_spawn": true` (`fleet_client::projects::Listing`). `fleet` then skips its stamping altogether, so the two can never disagree.
+- This daemon's `projects.ls` answer carries `"stamps_at_spawn": true` (`fleet_client::projects::Listing`). `fleet` and the GUI then skip their stamping altogether, so the two can never disagree.
 - For older daemons, the fallback resolves the listed cwd as the hook does: its real path when it exists, else as listed, never by name.
 
 ## Consequences

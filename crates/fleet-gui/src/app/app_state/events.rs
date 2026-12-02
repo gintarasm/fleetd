@@ -148,13 +148,6 @@ impl AppState {
                     }
                     layout |= self.follow_removed(agent_id, replaced_by, cx);
                     self.observers_follow_removed(agent_id, replaced_by, cx);
-                    // A restart the user asked for: its successor is a
-                    // user spawn, stamped like one (ADR 0143).
-                    if self.restarted.remove(&agent_id)
-                        && let Some(new) = replaced_by
-                    {
-                        self.stamp_later(new);
-                    }
                 }
                 UiEvent::LaunchDropped(pane) => self.launch_dropped(pane, cx),
                 UiEvent::Connection(state) => {

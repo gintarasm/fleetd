@@ -837,7 +837,10 @@ fn a_worktree_spawn_waits_for_its_git_facts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_restart_by_the_user_stamps_its_successor(cx: &mut TestAppContext) {
+fn a_restart_by_the_user_is_never_stamped(cx: &mut TestAppContext) {
+    // A restart keeps the agent's labels as they are (ADR 0144): the user
+    // may have removed `project` on purpose (ADR 0142), so its successor
+    // is not stamped, even by a GUI on an older daemon.
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
     let mut s = setup_projects(cx, &fake, dir.path());
@@ -851,17 +854,91 @@ fn a_restart_by_the_user_stamps_its_successor(cx: &mut TestAppContext) {
     let mut rows = agents_in_projects();
     rows[1] = row(20, "/dev/rent/web", 20);
     list(&mut s, &fake, rows.clone());
-    assert_eq!(stamps(&fake), [(20, "rent".to_owned())]);
-    // An agent's restart (not asked here) is not stamped.
+    list(&mut s, &fake, rows);
+    assert!(stamps(&fake).is_empty());
+}
+
+#[gpui::test]
+fn a_restart_in_its_pane_is_never_stamped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    let mut rows = agents_in_projects();
+    rows[1] = ended(2, "/dev/rent/web", 2, AgentState::Exited);
+    list(&mut s, &fake, rows.clone());
+    click(&mut s, "tab-2");
+    let pane = focused(&mut s);
+    attach_model(&fake, pane, 2);
+    fake.model(pane).lock().unwrap().on_exited(3);
+    s.ui.try_send(UiEvent::PaneChanged(pane)).unwrap();
+    s.cx.run_until_parked();
+    s.cx.simulate_keystrokes("cmd-r");
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|c| matches!(c, Call::RestartInPane { agent_id: 2, .. }))
+    );
     s.ui.try_send(UiEvent::AgentRemoved {
-        agent_id: 1,
-        replaced_by: Some(21),
+        agent_id: 2,
+        replaced_by: Some(20),
     })
     .unwrap();
     s.cx.run_until_parked();
-    rows[0] = row(21, "/dev/fleetd", 21);
+    rows[1] = row(20, "/dev/rent/web", 20);
+    list(&mut s, &fake, rows.clone());
     list(&mut s, &fake, rows);
-    assert_eq!(stamps(&fake).len(), 1);
+    assert!(stamps(&fake).is_empty());
+}
+
+/// [`LS`] from a daemon that stamps `project` at spawn (ADR 0144).
+fn ls_stamping() -> String {
+    LS.replacen("{\"projects\"", "{\"stamps_at_spawn\":true,\"projects\"", 1)
+}
+
+#[gpui::test]
+fn a_spawn_on_a_daemon_that_stamps_is_not_stamped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects_with(cx, &fake, dir.path(), &ls_stamping());
+    s.app.update(s.cx, |a, _| a.stamp_later(30));
+    let mut rows = agents_in_projects();
+    rows.push(row(30, "/dev/fleetd", 30));
+    list(&mut s, &fake, rows.clone());
+    list(&mut s, &fake, rows);
+    assert!(stamps(&fake).is_empty());
+}
+
+#[gpui::test]
+fn a_spawn_asked_before_the_listing_on_a_daemon_that_stamps_is_not_stamped(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    with_projects(&fake, &ls_stamping());
+    let mut s = setup(cx, &fake, dir.path());
+    // Asked while the projects are not listed yet: kept until they are.
+    s.app.update(s.cx, |a, _| a.stamp_later(30));
+    let mut rows = agents_in_projects();
+    rows.push(row(30, "/dev/fleetd", 30));
+    list(&mut s, &fake, rows.clone());
+    connect(&mut s);
+    list(&mut s, &fake, rows);
+    assert!(s.app.read_with(s.cx, |a, _| a.projects_listed()));
+    assert!(stamps(&fake).is_empty());
+}
+
+#[gpui::test]
+fn a_spawn_on_an_older_daemon_is_still_stamped(cx: &mut TestAppContext) {
+    // No `stamps_at_spawn` in `projects.ls`: the GUI stamps after the
+    // spawn, as the fallback (ADR 0144).
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup_projects(cx, &fake, dir.path());
+    s.app.update(s.cx, |a, _| a.stamp_later(30));
+    let mut rows = agents_in_projects();
+    rows.push(row(30, "/dev/fleetd", 30));
+    list(&mut s, &fake, rows);
+    assert_eq!(stamps(&fake), [(30, "fleetd".to_owned())]);
 }
 
 #[gpui::test]

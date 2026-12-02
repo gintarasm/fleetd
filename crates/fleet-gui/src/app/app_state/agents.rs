@@ -162,7 +162,6 @@ impl AppState {
 
     /// Restarts an exited agent from the sidebar: panes showing it follow.
     pub fn restart(&mut self, agent_id: u64) {
-        self.restarted.insert(agent_id);
         self.session.restart(agent_id);
     }
 
@@ -450,7 +449,6 @@ impl AppState {
         let (cols, rows) = view.read(cx).grid().unwrap_or((80, 24));
         match self.session.restart_in_pane(pane, agent, cols, rows) {
             Ok(()) => {
-                self.restarted.insert(agent);
                 self.pane_sync.restart_started(pane, agent);
             }
             Err(e) => {
