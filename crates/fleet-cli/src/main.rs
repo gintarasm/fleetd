@@ -7,6 +7,7 @@ mod attach;
 mod history;
 mod lease;
 mod mailbox;
+mod mcp;
 mod module;
 mod node;
 mod project;
@@ -259,6 +260,9 @@ enum Command {
     Role(role::Args),
     /// Modules: ls, add, update, rm, enable, disable, reload (the user only)
     Module(module::Args),
+    /// Serve the actions agents may call as MCP tools on stdin/stdout (run
+    /// by an agent's MCP config)
+    Mcp,
     /// Agents in git worktrees: new, ls, diff, archive, prune
     #[command(name = "wt", alias = "worktree")]
     Wt(wt::Args),
@@ -539,6 +543,8 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Message(args) => return Ok(mailbox::message(&sock, token.as_deref(), args)),
         Command::Inbox(args) => return Ok(mailbox::inbox(&sock, token.as_deref(), args)),
         Command::Wait(args) => return Ok(mailbox::wait(&sock, token.as_deref(), args)),
+        // It connects on first use and again after a daemon restart.
+        Command::Mcp => return Ok(mcp::run(sock, token)),
         _ => {}
     }
     let mut client = Connection::unix_as(&sock, "fleet", token.as_deref())?;
@@ -798,7 +804,8 @@ fn run(cli: Cli) -> Result<u8> {
         | Command::Skill(_)
         | Command::Message(_)
         | Command::Inbox(_)
-        | Command::Wait(_) => unreachable!("handled before connecting"),
+        | Command::Wait(_)
+        | Command::Mcp => unreachable!("handled before connecting"),
     }
     Ok(0)
 }
