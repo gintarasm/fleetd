@@ -41,7 +41,7 @@ use crate::core::session::{AgentRow, PaneId, UiEvent};
 use crate::core::shortcuts::ClosedPanes;
 use crate::core::sidebar::{GroupBy, toggle_collapsed};
 use crate::core::sidebar_tree::toggle_disclosure;
-use crate::core::state::{GuiState, MAX_RECENT_TARGETS, push_recent};
+use crate::core::state::{GuiState, MAX_RECENT_TARGETS, TreeChoices, push_recent};
 use crate::core::status::{AgentStatus, Alerts, NotifyAuth};
 use crate::core::tabs::Tabs;
 use crate::core::target::Target;
@@ -141,7 +141,7 @@ pub struct AppState {
     zoom: FontZoom,
     gui_state: GuiState,
     /// Which parents' children the user opened (true) or closed in the
-    /// sidebar this session; the default is by child count (ADR 0074).
+    /// sidebar, for the current target; kept in `gui_state` (ADR 0192).
     disclosure: HashMap<u64, bool>,
     /// The workspace tabs, each a layout with its focused pane (ADR 0061).
     /// Every tab's panes are open; only the shown tab's are drawn.
@@ -289,6 +289,11 @@ impl AppState {
         // launched from the Dock, stderr is unseen (issue #241).
         let (gui_state, state_error) = GuiState::load_reporting(&state_dir);
         let (project, tabs) = view_tabs(&gui_state, &target);
+        let disclosure = gui_state
+            .tree_disclosure
+            .get(&target.to_string())
+            .map(TreeChoices::to_map)
+            .unwrap_or_default();
         session.set_palette(theme.palette);
         cx.set_global(theme);
         let events = follow(ui, cx);
@@ -308,7 +313,7 @@ impl AppState {
             peek: None,
             graph_panel: None,
             zoom: FontZoom::default(),
-            disclosure: HashMap::new(),
+            disclosure,
             closed: ClosedPanes::default(),
             maximized: None,
             titles: HashMap::new(),
@@ -448,7 +453,12 @@ impl AppState {
         self.graph_panel = None;
         self.maximized = None;
         self.closed.clear();
-        self.disclosure.clear();
+        self.disclosure = self
+            .gui_state
+            .tree_disclosure
+            .get(&self.target_key())
+            .map(TreeChoices::to_map)
+            .unwrap_or_default();
         self.titles.clear();
         // The old target's message lines and notice are not the new one's.
         self.message_edges.clear();
@@ -659,10 +669,22 @@ impl AppState {
         &self.disclosure
     }
 
-    /// Opens or closes the children of agent `id` (which has `children`
-    /// rows under it as drawn).
-    pub fn toggle_disclosure(&mut self, id: u64, children: usize, cx: &mut Context<Self>) {
-        toggle_disclosure(&mut self.disclosure, id, children);
+    /// Opens or folds the children of agent `id` (`open_now`: they are
+    /// drawn), remembered per target across launches (ADR 0192). Agents
+    /// no longer listed leave the saved choices.
+    pub fn toggle_disclosure(&mut self, id: u64, open_now: bool, cx: &mut Context<Self>) {
+        toggle_disclosure(&mut self.disclosure, id, open_now);
+        let agents = &self.agents;
+        let listed = |id: u64| agents.iter().any(|r| r.info.id == id);
+        self.disclosure.retain(|id, _| listed(*id));
+        let choices = TreeChoices::from_map(&self.disclosure, &listed);
+        let key = self.target_key();
+        if choices.is_empty() {
+            self.gui_state.tree_disclosure.remove(&key);
+        } else {
+            self.gui_state.tree_disclosure.insert(key, choices);
+        }
+        self.schedule_save(cx);
         cx.notify();
     }
 

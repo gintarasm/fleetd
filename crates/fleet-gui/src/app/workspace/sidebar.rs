@@ -16,6 +16,7 @@ use crate::core::session::PaneId;
 use crate::core::sidebar::{
     Filter, GroupBy, SidebarGroup, StatusFilter, group_agents_by, narrow_groups,
 };
+use crate::core::sidebar_tree::Disclosure;
 
 impl Workspace {
     /// Files from Finder dropped on `agent`'s sidebar row.
@@ -302,7 +303,7 @@ impl Workspace {
         let filtering = typed || self.status_filter != StatusFilter::All;
         match tree_arrow(left, &group.layout, at, !filtering, !typed) {
             Some(TreeStep::ToggleRow) => {
-                self.toggle_disclosure(anchor, group.layout[at].children, cx);
+                self.toggle_disclosure(anchor, group.layout[at].disclosure == Disclosure::Open, cx);
             }
             Some(TreeStep::Select(parent)) => {
                 self.row_selection.move_to(group.agents[parent].info.id);
@@ -377,9 +378,10 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn toggle_disclosure(&mut self, id: u64, children: usize, cx: &mut Context<Self>) {
+    /// Opens or folds `id`'s children; `open_now`: they are drawn.
+    pub(crate) fn toggle_disclosure(&mut self, id: u64, open_now: bool, cx: &mut Context<Self>) {
         self.app
-            .update(cx, |a, cx| a.toggle_disclosure(id, children, cx));
+            .update(cx, |a, cx| a.toggle_disclosure(id, open_now, cx));
     }
 
     pub(crate) fn toggle_group(&mut self, title: &str, cx: &mut Context<Self>) {

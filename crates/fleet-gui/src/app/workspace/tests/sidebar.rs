@@ -600,3 +600,65 @@ fn the_list_scrolls_to_keep_the_anchor_row_in_view(cx: &mut TestAppContext) {
     keys(&mut s, &vec!["up"; 59].join(" "));
     assert!(in_view(&mut s, "tab-60"));
 }
+
+/// The issue's tree (#318): supervisor 1, task agents 10, 20 and 30, two
+/// helpers each; helper 22 failed.
+fn macro_tree() -> Vec<AgentRow> {
+    let child = |id: u64, parent: u64| {
+        let mut r = row(id, "/w", id as i64);
+        r.info
+            .labels
+            .insert("fleet.parent".into(), parent.to_string());
+        r
+    };
+    let mut rows = vec![row(1, "/w", 1)];
+    for t in [10, 20, 30] {
+        rows.extend([child(t, 1), child(t + 1, t), child(t + 2, t)]);
+    }
+    let failed = rows.iter_mut().find(|r| r.info.id == 22).unwrap();
+    failed.info.set_state(fleet_proto::AgentState::Exited);
+    failed.info.exit_code = Some(2);
+    rows
+}
+
+#[gpui::test]
+fn helpers_fold_under_their_task_with_guides_and_a_bubbled_status(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    agents(&mut s, &fake, macro_tree());
+    // Helpers start folded; the failed one shows on its task agent.
+    assert_eq!(tabs_drawn(&mut s), [1, 10, 20, 30]);
+    assert!(drawn(&mut s, "disclose-20-Failed"));
+    assert!(!drawn(&mut s, "disclose-10-Failed"));
+    // Each task agent hangs off the supervisor's guide.
+    assert!(drawn(&mut s, "tab-10-elbow"));
+    assert!(!drawn(&mut s, "tab-1-elbow"), "a root has none");
+
+    click(&mut s, "disclose-10");
+    assert_eq!(tabs_drawn(&mut s), [1, 10, 11, 12, 20, 30]);
+    // A helper's row is one compact line; a task agent's keeps its detail.
+    assert!(drawn(&mut s, "tab-11-elbow"));
+    assert!(!drawn(&mut s, "tab-11-detail"));
+    assert!(drawn(&mut s, "tab-10-detail"));
+    let helper = s.cx.debug_bounds("tab-11").unwrap();
+    let task = s.cx.debug_bounds("tab-10").unwrap();
+    assert!(helper.size.height < task.size.height);
+
+    // The choice is saved for the target, across launches.
+    s.cx.executor().advance_clock(SAVE_DEBOUNCE * 2);
+    s.cx.run_until_parked();
+    let saved = GuiState::load(dir.path());
+    assert!(saved.tree_disclosure["local"].open.contains(&10));
+
+    // → opens a folded task agent, ← folds it again.
+    click_empty_sidebar(&mut s);
+    keys(&mut s, "down");
+    while cursor(&mut s) != Some(30) {
+        keys(&mut s, "down");
+    }
+    keys(&mut s, "right");
+    assert_eq!(tabs_drawn(&mut s), [1, 10, 11, 12, 20, 30, 31, 32]);
+    keys(&mut s, "left");
+    assert_eq!(tabs_drawn(&mut s), [1, 10, 11, 12, 20, 30]);
+}

@@ -283,7 +283,8 @@ pub fn narrow_groups(
                     && query_matches(&filter.query, r, &name(r), home)
             };
             let count = g.agents.iter().filter(|r| passes(r)).count();
-            let (agents, layout) = arrange(&g.agents, &passes, filter.is_active(), disclosure);
+            let (agents, layout) =
+                arrange(&g.agents, &passes, filter.is_active(), disclosure, statuses);
             if agents.is_empty() && filter.is_active() {
                 return None;
             }

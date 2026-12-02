@@ -25,7 +25,7 @@ use super::agent_mark::{MARK_SLOT, agent_mark};
 use super::controls::{self, ButtonKind, Tip};
 use super::keymap::{Kill, Remove, Restart};
 use super::question_view::{Click, question_block};
-use super::status_dot::status_dot;
+use super::status_dot::{dot_color, status_dot};
 use super::tail_text::{head_text, tail_text};
 use super::text_field::TextField;
 use super::theme::{Theme, Typography};
@@ -560,7 +560,7 @@ fn render_tab(
     let state = row.info.state();
     let mark = data.marks.get(id);
     let running = state == AgentState::Running;
-    let dot_color = if running {
+    let state_color = if running {
         theme.success
     } else {
         theme.tertiary
@@ -572,7 +572,7 @@ fn render_tab(
         None => controls::with_tip(div().id("state-mark"), Tip::new(state_tip(row)), theme)
             .flex_none()
             .type_style(text::CAPTION)
-            .text_color(dot_color)
+            .text_color(state_color)
             .child(SharedString::from(state_mark(row)))
             .into_any_element(),
         // The exit code is on the right (`meta`).
@@ -620,12 +620,26 @@ fn render_tab(
         ],
     };
     let children = layout.children;
+    let compact = layout.compact();
     let disclosure = (layout.disclosure != Disclosure::Leaf).then(|| {
         let open = layout.disclosure == Disclosure::Open;
+        // Folded: the most urgent status below bubbles up (ADR 0192).
+        let below = layout.folded.map(|s| {
+            div()
+                .debug_selector(move || format!("disclose-{id}-{}", s.label()))
+                .flex_none()
+                .size(px(FOLDED_DOT))
+                .rounded_full()
+                .bg(dot_color(s, theme))
+        });
         div()
             .id(("disclose", id))
             .debug_selector(move || format!("disclose-{id}"))
+            .flex()
+            .flex_row()
             .flex_none()
+            .items_center()
+            .gap(px(space::XXS))
             .cursor_pointer()
             .type_style(text::CAPTION)
             .text_color(theme.tertiary)
@@ -634,20 +648,29 @@ fn render_tab(
             } else {
                 format!("▸ {children}")
             }))
+            .children(below)
             .map(|d| {
-                let tip = if open {
-                    "Hide its children".to_owned()
-                } else {
-                    format!("Show its {children} children")
+                let tip = match (open, layout.folded) {
+                    (true, _) => "Hide its children".to_owned(),
+                    (false, Some(s)) => {
+                        format!("Show its {children} children ({} below)", s.label())
+                    }
+                    (false, None) => format!("Show its {children} children"),
                 };
                 controls::with_tip(d, Tip::new(tip), theme)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_disclosure(id, children, cx);
+                this.toggle_disclosure(id, open, cx);
                 // Not also the row's click, which would focus a pane.
                 cx.stop_propagation();
             }))
     });
+    let role = data.role_chips.get(&id).cloned();
+    // A helper's row is one line: its role sits after the name.
+    let inline_role = role
+        .clone()
+        .filter(|_| compact)
+        .map(|r| role_chip(id, r, theme, cx));
     let line1 = div()
         .flex()
         .flex_row()
@@ -663,7 +686,12 @@ fn render_tab(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(title_color)
+                .when(compact, |d| d.type_style(text::CALLOUT))
+                .text_color(if compact && running {
+                    theme.secondary
+                } else {
+                    title_color
+                })
                 .when(mark == TabMark::Focused, |s| {
                     s.font_weight(gpui::FontWeight::MEDIUM)
                 })
@@ -677,6 +705,7 @@ fn render_tab(
                     }
                 })),
         )
+        .children(inline_role)
         .child({
             let shown = meta.text.clone();
             div()
@@ -704,56 +733,58 @@ fn render_tab(
         });
     // The git checkout and branch (ADR 0085), else `program · id`.
     let git = git::row_subtitle(&row.info);
-    let line2 = div()
-        .flex()
-        .flex_row()
-        .gap(px(space::XS))
-        // Under the title: past the agent's mark and the status.
-        .pl(px(ROW_INDENT))
-        .type_style(text::SUBHEADLINE)
-        .child(
-            div()
-                .debug_selector(move || format!("tab-{id}-detail"))
-                .text_color(theme.tertiary)
-                .map(|d| match git {
-                    // Long branch names give way to the last line, up to
-                    // a point.
-                    Some(git) => {
-                        let shown = git.clone();
-                        d.flex_shrink()
-                            .min_w_0()
-                            .max_w(px(chrome::SIDEBAR_WIDTH * 0.6))
-                            .child(
-                                div()
-                                    .debug_selector(move || format!("tab-{id}-git-{shown}"))
-                                    .truncate()
-                                    .child(SharedString::from(git)),
-                            )
-                    }
-                    None => d
-                        .flex_none()
-                        .child(SharedString::from(program_and_id(&row.info))),
-                }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_color(if running {
-                    theme.secondary
-                } else {
-                    theme.tertiary
-                })
-                .debug_selector({
-                    let shown = preview.clone();
-                    move || format!("preview-{id}-{shown}")
-                })
-                .child(head_text(preview)),
-        );
+    let line2 = (!compact).then(|| {
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(space::XS))
+            // Under the title: past the agent's mark and the status.
+            .pl(px(ROW_INDENT))
+            .type_style(text::SUBHEADLINE)
+            .child(
+                div()
+                    .debug_selector(move || format!("tab-{id}-detail"))
+                    .text_color(theme.tertiary)
+                    .map(|d| match git {
+                        // Long branch names give way to the last line, up to
+                        // a point.
+                        Some(git) => {
+                            let shown = git.clone();
+                            d.flex_shrink()
+                                .min_w_0()
+                                .max_w(px(chrome::SIDEBAR_WIDTH * 0.6))
+                                .child(
+                                    div()
+                                        .debug_selector(move || format!("tab-{id}-git-{shown}"))
+                                        .truncate()
+                                        .child(SharedString::from(git)),
+                                )
+                        }
+                        None => d
+                            .flex_none()
+                            .child(SharedString::from(program_and_id(&row.info))),
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(if running {
+                        theme.secondary
+                    } else {
+                        theme.tertiary
+                    })
+                    .debug_selector({
+                        let shown = preview.clone();
+                        move || format!("preview-{id}-{shown}")
+                    })
+                    .child(head_text(preview)),
+            )
+    });
     let chips = label_chips(&row.info);
-    let role = data.role_chips.get(&id).cloned();
-    // One line of chips: as many as fit, then "+N" (ADR 0162).
-    let line3 = (!chips.is_empty() || role.is_some()).then(|| {
+    // One line of chips: as many as fit, then "+N" (ADR 0162). Not on a
+    // helper's compact row.
+    let line3 = (!compact && (!chips.is_empty() || role.is_some())).then(|| {
         let lens: Vec<usize> = role
             .iter()
             .map(|r| r.chars().count())
@@ -837,11 +868,12 @@ fn render_tab(
         .flex_col()
         .gap(px(space::XXS))
         .px(px(space::SM))
-        .py(px(space::XS + space::XXS))
+        .py(px(row_pad(compact)))
         .rounded(px(radius::MD))
         .cursor_pointer()
-        // Children sit under their parent (ADR 0074).
+        // Children sit under their parent (ADR 0074), on its guide (ADR 0192).
         .ml(px(TREE_INDENT * layout.depth as f32))
+        .children(tree_guides(id, layout, compact, theme))
         // An ancestor kept only for the filter's match.
         .when(layout.context, |s| s.opacity(0.55))
         .when(mark == TabMark::Focused, |s| s.bg(theme.selected))
@@ -860,7 +892,7 @@ fn render_tab(
         .active(|s| s.bg(theme.pressed))
         .child(bar)
         .child(line1)
-        .child(line2)
+        .children(line2)
         .children(line3)
         .children(question)
         .children(
@@ -894,6 +926,81 @@ fn render_tab(
             this.drop_paths_on_agent(id, paths, cx);
         }))
 }
+
+/// A row's vertical padding: less on a helper's compact row.
+fn row_pad(compact: bool) -> f32 {
+    if compact {
+        space::XXS + space::XXS
+    } else {
+        space::XS + space::XXS
+    }
+}
+
+/// The tree guides left of a nested row (ADR 0192), in the indent its
+/// ancestors leave: a line for each ancestor level that goes on below
+/// this row, and the row's own elbow (├ or └) from its parent's line.
+/// Drawn outside the row's box (negative offsets), over the gap above it,
+/// so the lines join from row to row. Plain divs from the layout's bits:
+/// nothing is allocated beyond the elements.
+fn tree_guides(
+    id: u64,
+    layout: RowLayout,
+    compact: bool,
+    theme: &Theme,
+) -> impl Iterator<Item = Div> + use<> {
+    let color = theme.tertiary.opacity(GUIDE_OPACITY);
+    let depth = layout.depth;
+    // A guide's x for `level`, from this row's left edge.
+    let x = move |level: usize| GUIDE_X + TREE_INDENT * (level as f32 - depth as f32);
+    let elbow_y = row_pad(compact) + ELBOW_FROM_TOP;
+    let line = move |left: f32| div().absolute().left(px(left)).w(px(GUIDE_WIDTH)).bg(color);
+    let passing = (0..depth.saturating_sub(1))
+        .filter(move |&l| layout.guide_at(l))
+        .map(move |l| line(x(l)).top(px(-ROW_GAP)).bottom_0());
+    let elbow = (depth > 0).then(|| {
+        let own = x(depth - 1);
+        let down = line(own)
+            .debug_selector(move || format!("tab-{id}-elbow"))
+            .top(px(-ROW_GAP))
+            .map(|d| {
+                if layout.last {
+                    d.h(px(elbow_y + ROW_GAP))
+                } else {
+                    d.bottom_0()
+                }
+            });
+        let across = div()
+            .absolute()
+            .left(px(own))
+            .w(px(-own - ELBOW_GAP))
+            .top(px(elbow_y))
+            .h(px(GUIDE_WIDTH))
+            .bg(color);
+        [down, across]
+    });
+    passing.chain(elbow.into_iter().flatten())
+}
+
+/// Where a guide runs, from its ancestor row's left edge: in the gutter
+/// before the row's content.
+const GUIDE_X: f32 = space::XS;
+
+/// A guide's stroke and strength: quiet, so it reads as structure.
+const GUIDE_WIDTH: f32 = 1.0;
+const GUIDE_OPACITY: f32 = 0.45;
+
+/// The elbow meets the row's first line at its middle (a body line is 16
+/// points high).
+const ELBOW_FROM_TOP: f32 = 8.0;
+
+/// The elbow stops short of the row's own box.
+const ELBOW_GAP: f32 = 2.0;
+
+/// The gap between rows (the group's `gap`), which the guides span.
+const ROW_GAP: f32 = space::XXS;
+
+/// The dot a folded parent shows for what is below it.
+const FOLDED_DOT: f32 = 6.0;
 
 /// Caption columns a row's chip line holds after its indent: an
 /// estimate, as the chips are chosen before gpui lays the text out.
