@@ -1632,4 +1632,91 @@ mod tests {
         let e = error_text(call(&mut f, 1, run_req("t.echo", vec![])).await);
         assert_eq!(e, "fleetd is restarting");
     }
+
+    /// A user's connection to a node whose only module is `module.toml`
+    /// text, loaded as a manifest-only module (slice 3).
+    fn manifest_fixture(text: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::open(dir.path()).unwrap());
+        let (server, conn, rx) = test_server_conn(Arc::clone(&node));
+        let package =
+            fleet_module::package::parse(text, &[fleet_module::package::LOCAL_NODE]).unwrap();
+        let module = Arc::new(fleet_module::package::ManifestModule::new(package));
+        server.shared.actions.preset(vec![module]);
+        Fixture {
+            _dir: dir,
+            node,
+            flow: Arc::new(TestFlow::default()),
+            conn,
+            rx,
+            _server: server,
+        }
+    }
+
+    /// `kind` (a `RunAction`) from `/`, a cwd that exists.
+    fn at_root(mut kind: request::Kind) -> request::Kind {
+        if let request::Kind::RunAction(r) = &mut kind {
+            r.cwd = "/".into();
+        }
+        kind
+    }
+
+    const PRINTF: &str = r#"
+schema = 1
+name = "say"
+version = "1"
+api = "fleet:module@1"
+
+[core]
+capabilities = ["exec:printf"]
+
+[[core.actions]]
+name = "say.it"
+title = "Say it"
+callers = ["user", "agents"]
+run = ["printf", "[%s]", "{text}"]
+params = [{ key = "text", kind = "string", required = true }]
+
+[[core.actions]]
+name = "say.mine"
+run = ["printf", "mine"]
+"#;
+
+    #[tokio::test]
+    async fn a_manifest_only_action_execs_on_the_node_without_a_shell() {
+        let mut f = manifest_fixture(PRINTF);
+        let all = names(call(&mut f, 1, request::Kind::ListActions(ListActions {})).await);
+        assert_eq!(all, ["say.it", "say.mine"]);
+        let got = outcome(
+            call(
+                &mut f,
+                2,
+                at_root(run_req(
+                    "say.it",
+                    vec![("text", Value::String("a b; echo $HOME".into()))],
+                )),
+            )
+            .await,
+        );
+        let Outcome::View(v) = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            v.kind,
+            Some(fleet_proto::view::Kind::Text(fleet_proto::TextView {
+                title: "Say it".into(),
+                text: "[a b; echo $HOME]".into(),
+            }))
+        );
+        let e = error_text(call(&mut f, 3, at_root(run_req("say.it", vec![]))).await);
+        assert!(e.contains("\"text\""), "{e}");
+
+        // An agent: held to `callers` as for a native action.
+        let a = f.node.spawn(sleeper(&[])).unwrap().id;
+        as_agent(&mut f, a);
+        let theirs = names(call(&mut f, 4, request::Kind::ListActions(ListActions {})).await);
+        assert_eq!(theirs, ["say.it"]);
+        let e = error_text(call(&mut f, 5, at_root(run_req("say.mine", vec![]))).await);
+        assert!(e.starts_with("forbidden:"), "{e}");
+    }
 }
