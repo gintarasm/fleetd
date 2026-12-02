@@ -2267,6 +2267,7 @@ dependencies = [
  "bytes",
  "fleet-client",
  "fleet-module",
+ "fleet-module-host",
  "fleet-node",
  "fleet-proto",
  "fs4",

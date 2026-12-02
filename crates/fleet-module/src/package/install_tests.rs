@@ -387,3 +387,66 @@ fn copies_keep_the_execute_bit() {
     assert_eq!(mode & 0o777, 0o755);
     assert_eq!(staged.hash, hash_dir(&src).unwrap());
 }
+
+#[test]
+fn an_installed_wasm_core_is_loaded_from_the_bytes_that_were_hashed() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    std::fs::create_dir_all(src.join("build")).unwrap();
+    std::fs::write(
+        src.join("module.toml"),
+        "schema = 1\nname = \"k8s\"\nversion = \"1\"\napi = \"fleet:module@1\"\n\
+         [core]\nwasm = \"./build/core.wasm\"\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("build/core.wasm"), b"\0asm one").unwrap();
+    let mods = root.path().join("modules");
+    let staged = stage(&Source::Path(src), &mods, NODES).unwrap();
+    let hash = staged.hash.clone();
+    let dir = install(staged, &mods).unwrap();
+    let got = load_installed_code(&mods, "k8s", &hash, NODES).unwrap();
+    assert_eq!(got.package.name, "k8s");
+    assert_eq!(got.wasm.as_deref(), Some(&b"\0asm one"[..]));
+    // A changed component is refused like any changed file.
+    std::fs::write(dir.join("build/core.wasm"), b"\0asm two").unwrap();
+    let e = load_installed_code(&mods, "k8s", &hash, NODES)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(e.contains("fleet module update k8s"), "{e}");
+}
+
+#[test]
+fn a_package_without_wasm_loads_no_code() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    package(&src, "k8s", &[]);
+    let mods = root.path().join("modules");
+    let staged = stage(&Source::Path(src), &mods, NODES).unwrap();
+    let hash = staged.hash.clone();
+    install(staged, &mods).unwrap();
+    let got = load_installed_code(&mods, "k8s", &hash, NODES).unwrap();
+    assert_eq!(got.wasm, None);
+}
+
+#[test]
+fn a_named_file_must_be_spelled_as_it_is() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("module.toml"),
+        "schema = 1\nname = \"k8s\"\nversion = \"1\"\napi = \"fleet:module@1\"\n\
+         [core]\nwasm = \"Core.wasm\"\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("core.wasm"), b"\0asm").unwrap();
+    let mods = root.path().join("modules");
+    // Found on a case-insensitive file system, but never loadable.
+    let e = stage(&Source::Path(src), &mods, NODES)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        e.contains("Core.wasm") && e.contains("case included"),
+        "{e}"
+    );
+}

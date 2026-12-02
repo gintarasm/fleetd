@@ -147,8 +147,8 @@ pub trait Host: Send + Sync {
     /// The module's own storage (capability `storage:own`).
     fn storage(&self) -> &dyn Storage;
     /// Shows the user a notification (capability `notify`, ADR 0183).
-    /// A host that cannot (the daemon until the module host is wired in)
-    /// refuses.
+    /// A host that cannot refuses (the default); fleetd writes it to the
+    /// user's mailbox (ADR 0189).
     fn notify(&self, title: String, body: String) -> BoxFuture<'_, HostResult<()>> {
         let _ = (title, body);
         unsupported("notify")
