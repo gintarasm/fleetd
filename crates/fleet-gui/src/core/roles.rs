@@ -320,18 +320,25 @@ pub struct RolePrefill {
     pub name: String,
     pub vars: BTreeMap<String, String>,
     pub prompt: String,
+    /// The model asked for (a Duplicate: the snapshot's); empty: the
+    /// role's default.
+    pub model: String,
     /// Extra labels, on top of the role's.
     pub labels: String,
     /// The caret goes to the first var field (the split chooser).
     pub focus_var: bool,
 }
 
-/// What the role part of the New agent sheet holds: the selected role and
-/// one value per var, in the role's order.
+/// What the role part of the New agent sheet holds: the selected role, one
+/// value per var in the role's order, and the model asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoleSelection {
     pub role: Role,
     pub values: Vec<String>,
+    /// The model picked (or a Duplicate's); empty: none, the default. It is
+    /// kept while a newer definition does not list it, see
+    /// [`RoleSelection::model`].
+    pub asked_model: String,
 }
 
 impl RoleSelection {
@@ -341,7 +348,35 @@ impl RoleSelection {
             .iter()
             .map(|v| given.get(v).cloned().unwrap_or_default())
             .collect();
-        RoleSelection { role, values }
+        RoleSelection {
+            role,
+            values,
+            asked_model: String::new(),
+        }
+    }
+
+    /// The model the spawn asks for (ADR 0177): the asked one if the role
+    /// lists it, else the role's first; empty for a role without models.
+    pub fn model(&self) -> &str {
+        let models = &self.role.spec.models;
+        models
+            .iter()
+            .find(|m| **m == self.asked_model)
+            .or_else(|| models.first())
+            .map_or("", String::as_str)
+    }
+
+    /// The sheet's note when the asked model is not the role's any more.
+    pub fn model_note(&self) -> Option<String> {
+        let asked = &self.asked_model;
+        if asked.is_empty() || self.role.spec.models.contains(asked) {
+            return None;
+        }
+        let role = self.role.name();
+        Some(match self.model() {
+            "" => format!("role {role:?} no longer offers model {asked} (it lists no models)"),
+            now => format!("{asked} is no longer in role {role:?}'s models; {now} is selected"),
+        })
     }
 
     /// Every var has a value: Spawn is enabled.
@@ -410,6 +445,7 @@ pub fn sheet_request(sel: &RoleSelection, f: RoleSheetFields<'_>) -> Result<Spaw
         name: f.name.trim().to_owned(),
         labels,
         prompt: f.prompt.trim().to_owned(),
+        model: sel.model().to_owned(),
         attach: true,
         new_worktree,
         worktree_base,
@@ -550,6 +586,9 @@ pub struct SaveDraft {
     pub use_folder: bool,
     /// `k=v, k=v`, without `name` and `fleet.*`.
     pub labels: String,
+    /// The role's models, comma-separated, the default first. The sheet
+    /// shows the field when [`SaveDraft::has_models`].
+    pub models: String,
     /// A copy of a role's snapshot: the fields the sheet does not show
     /// (env, worktree, spawnable_by, manages) are kept from it.
     pub base: Option<RoleSpec>,
@@ -621,6 +660,7 @@ impl SaveDraft {
             use_folder,
             folder,
             labels: labels_text(labels.iter()),
+            models: spec.models.join(", "),
             base: Some(spec),
         }
     }
@@ -658,6 +698,12 @@ impl SaveDraft {
         }
     }
 
+    /// The base role lists models: they are copied, so the user sees them
+    /// and can clear them (a program without a model flag takes none).
+    pub fn has_models(&self) -> bool {
+        self.base.as_ref().is_some_and(|b| !b.models.is_empty())
+    }
+
     /// The `SaveRole` request, checked as far as the GUI can (the daemon
     /// checks the rest before it writes).
     pub fn request(&self, replace: bool) -> Result<SaveRole, String> {
@@ -685,6 +731,12 @@ impl SaveDraft {
             labels: labels.into_iter().filter(|(k, _)| !read_only(k)).collect(),
             name_pattern: String::new(),
             vars: Vec::new(),
+            models: self
+                .models
+                .split([',', ' '])
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+                .collect(),
             ..base
         };
         Ok(SaveRole {
@@ -892,7 +944,7 @@ impl Prefill {
     }
 
     /// Duplicate of an agent with a role: the role selected with the
-    /// snapshot's vars, prompt and extra labels (its current definition
+    /// snapshot's vars, model, prompt and extra labels (its current definition
     /// is used at spawn), over the command prefill of
     /// [`Prefill::duplicate`] for when the role no longer resolves.
     pub fn duplicate_role(info: &AgentInfo, snap: &RoleSnapshot) -> Prefill {
@@ -916,6 +968,7 @@ impl Prefill {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             prompt: snap.prompt.clone(),
+            model: snap.model.clone(),
             labels: labels_text(snap.extra_labels.iter()),
             focus_var: false,
         });

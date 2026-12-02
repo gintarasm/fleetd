@@ -421,6 +421,71 @@ fn a_project_roles_relative_folder_is_made_absolute_for_a_user_copy() {
     assert_eq!((d.folder.as_str(), d.use_folder), ("/elsewhere", true));
 }
 
+fn with_models(models: &[&str]) -> Role {
+    let mut s = spec("coder", &["claude"]);
+    s.models = models.iter().map(|m| (*m).to_owned()).collect();
+    Role {
+        spec: s,
+        source: RoleSource::RoleUser,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_roles_model_is_the_asked_one_else_its_first() {
+    let sent = |sel: &RoleSelection| {
+        sheet_request(sel, RoleSheetFields::default())
+            .unwrap()
+            .model
+    };
+    let mut sel = RoleSelection::new(with_models(&["opus", "sonnet"]), &BTreeMap::new());
+    assert_eq!(sel.model(), "opus");
+    assert_eq!(sent(&sel), "opus");
+    assert_eq!(sel.model_note(), None);
+    sel.asked_model = "sonnet".into();
+    assert_eq!(sel.model(), "sonnet");
+    assert_eq!(sent(&sel), "sonnet");
+    assert_eq!(sel.model_note(), None);
+    // No longer listed: the default, and a note.
+    sel.asked_model = "haiku".into();
+    assert_eq!(sent(&sel), "opus");
+    assert_eq!(
+        sel.model_note().as_deref(),
+        Some("haiku is no longer in role \"coder\"'s models; opus is selected")
+    );
+    // No models at all: none is sent.
+    sel.role = with_models(&[]);
+    assert_eq!(sel.model(), "");
+    assert_eq!(sent(&sel), "");
+    assert_eq!(
+        sel.model_note().as_deref(),
+        Some("role \"coder\" no longer offers model haiku (it lists no models)")
+    );
+    sel.asked_model.clear();
+    assert_eq!(sel.model_note(), None);
+}
+
+#[test]
+fn save_as_role_offers_the_bases_models_to_edit_or_clear() {
+    let mut snap = snapshot();
+    snap.role.as_mut().unwrap().spec.as_mut().unwrap().models =
+        vec!["opus".into(), "sonnet".into()];
+    let mut d = SaveDraft::from_snapshot(&snap, "/w");
+    assert_eq!(d.models, "opus, sonnet");
+    assert!(d.has_models());
+    let models = |d: &SaveDraft| d.request(false).unwrap().spec.unwrap().models;
+    assert_eq!(models(&d), ["opus", "sonnet"]);
+    d.models = " sonnet,haiku , ".into();
+    assert_eq!(models(&d), ["sonnet", "haiku"]);
+    // A program without a model flag: cleared, the role saves.
+    d.command = "sh".into();
+    d.models.clear();
+    assert!(models(&d).is_empty());
+    // The field stays, so it can be typed again.
+    assert!(d.has_models());
+    assert!(!SaveDraft::from_snapshot(&snapshot(), "/w").has_models());
+}
+
 #[test]
 fn duplicate_of_a_role_agent_selects_the_role_with_its_snapshot() {
     let mut info = agent(
@@ -437,6 +502,13 @@ fn duplicate_of_a_role_agent_selects_the_role_with_its_snapshot() {
     assert_eq!(r.prompt, "start with the tests");
     assert_eq!(r.labels, "team=gui");
     assert!(!r.focus_var);
+    assert_eq!(r.model, "");
+    let sonnet = RoleSnapshot {
+        model: "sonnet".into(),
+        ..snapshot()
+    };
+    let dup = Prefill::duplicate_role(&info, &sonnet);
+    assert_eq!(dup.role.unwrap().model, "sonnet");
     // The command prefill stays, for when the role no longer resolves.
     assert_eq!(
         p.command.as_deref(),

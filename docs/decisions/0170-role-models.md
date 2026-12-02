@@ -64,7 +64,7 @@ A role names its program, but not which model that program runs. A supervisor, a
   - **The snapshot has no model and the role now has `models`:** the restart uses the role's default, as a new spawn would. A role with `models` always runs one of them.
 - **Duplicate in the GUI does not keep the model yet.** The snapshot carries it, but fleet-gui's Duplicate builds its `SpawnRole` without `model`, so the duplicate runs the role's default.
 - **Save as role in the GUI can keep `models` for a program without a model flag.** It copies the base spec's `models` while the user may change the command. The daemon's `SaveRole` check then refuses the role, or a hand-edited result fails to load.
-- **Both are tracked in #280,** with the GUI model picker. fleet-gui is not changed here, except one test line.
+- **Both are tracked in #280,** with the GUI model picker. fleet-gui is not changed here, except one test line. (Done since: [0177](0177-gui-model-picker.md).)
 - **Approval:** `PendingSpawn.model` (10) is set wherever `PendingSpawn.role` is: the direct role spawn and the worktree host. `fleet pending` prints `role coder, model opus` and its JSON gains `role` and `model`. The argv on the card already contains the flag.
   - **No new re-check:** the check after approval compares args, so a role whose model list changed while the spawn waited, and so builds a different argv, is refused as before.
 - **`fleet role show <name>`** prints `models: opus (default), sonnet`. **`fleet role show --agent`** prints `model: sonnet`. The JSON has `spec.models` and `snapshot.model`. `changed_since` compares the whole `RoleInfo`, so an edit to `models` counts as a change.
