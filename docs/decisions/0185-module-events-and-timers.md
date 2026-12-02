@@ -1,0 +1,28 @@
+# 0185 — Module events and timers
+
+**Status:** accepted · 2026-12-03 (M5.1 slice 9, issue [#296](https://github.com/gintarasm/fleetd/issues/296), umbrella [#299](https://github.com/gintarasm/fleetd/issues/299))
+
+**Builds on:** [0180](0180-modules.md), [0181](0181-module-toml-schema-1.md) (`[[core.events]]`, `[[core.timers]]`); the [modules spec](../superpowers/specs/2026-12-02-modules-design.md) §4 and §7.
+
+## Context
+
+The spec makes events observe-only, delivered asynchronously through a bounded per-module queue that coalesces per agent and drops the oldest on overflow, with the handler told how many it missed; timers are `every` or `cron`; subscriptions take a label selector; dispatch runs on its own task, never on a PTY, input or render path; with no module subscribed nothing runs. It leaves open what an event carries, what "coalesces per agent" keys on, who a handler acts as, how long it may run, and where in the daemon events come from.
+
+## Decision
+
+1. **The handler entry point** is one `Module` method, `handle(host, delivery)`, where a delivery is an event or a timer tick, each with `missed: u64`. A module declares what it observes with `Module::subscriptions()` (events and timers; static, read once per registry build, like its actions). Both default to nothing, so existing modules are unchanged. The WASM core gets a matching guest export; 0183 (PR #311)'s world `core` exports only `run` today, so the export is added with the WASM wiring (a marked TODO in `ManifestModule::subscriptions`; until then a package never gets an event worker).
+2. **An event** carries its kind and data (`agent.spawned`; `agent.state` with working, waiting, done, error or exited; `agent.exited` with the code; `agent.labels`; `agent.reported` with state and message; `agent.message`; `spawn.pending` with the request id, about the asking parent; `module.settings`), the agent's id, the agent's labels when it happened, and its **node** (`local` until M6). A handler's host reaches the event's node; a timer's reaches the local node.
+3. **Selectors** match an agent's labels: every `k=v` must be there. An empty selector matches every event of the kind; a non-empty one never matches an event with no agent. `module.settings` goes only to the module whose settings changed, and only when it subscribes to it.
+4. **Queues.** Each subscribed module has one queue of 64 deliveries. A delivery replaces a queued one with the same key, in that one's place, adding 1 plus what that one had missed to its `missed`: the key is (kind, agent) for events, so an agent's newer state folds into its queued state but never into its exit, and the timer's name for ticks. When the queue is full the oldest delivery is dropped, and the next delivery popped carries the dropped count (with what they had missed). Pushing never waits.
+5. **Workers.** One task per subscribed module runs its handler for one delivery at a time, so a slow module delays only itself. A handler runs at most **5 s**; it is then dropped (its host calls in flight are cancelled) and the failure is reported to the daemon, which logs it (slice 7 will count these as faults). One task per timer queues its ticks: `every` on tokio's clock (missed ticks are skipped, and ticks a busy handler has not taken fold into one), `cron` in the node's local time zone (five fields; when both day of month and day of week are restricted, either matches, as in classic cron; 7 is Sunday). A time skipped by a DST change fires when `mktime` places it.
+6. **Who a handler acts as.** Its host acts as the **user** (the module was approved by the user, 0182), held to the module's manifest like an action's (0092): a handler can do only what its capabilities allow, with no caller scope to narrow it further. It reacts only through host calls; it returns nothing.
+7. **Where events come from.** fleetd runs one forwarding task per dispatcher, reading the node's broadcasts: exits (→ `agent.exited` and `agent.state` exited), status reports (→ `agent.reported` and `agent.state`), mailbox notices (→ `agent.message`), spawn approvals (→ `spawn.pending`), and a new node broadcast of starts and label changes (→ `agent.spawned`, `agent.labels`), sent from `spawn`/`set_labels`, never from an output path. The agent's labels are read (one store read on the blocking pool) only when a subscription to that kind has a selector. An inferred `waiting` (0088) is not an `agent.state` event in v1. A broadcast that lags drops events, logged.
+8. **Lifecycle.** The dispatcher belongs to a registry build (slice 4): when the daemon starts with an installed module enabled, after each `fleet module` change, and whenever a use of the registry picks up a new build (a `config.toml` save is seen at the next use, as for actions), the old dispatcher stops (its tasks are aborted) and the new build's starts. A module whose settings differ from the previous build's gets `module.settings`. With no module subscribed there is no dispatcher, no forwarding task and no broadcast receiver; with no module installed, startup reads nothing (not even the store).
+
+## Consequences
+
+- A handler sees a summary, not a log: an observer that needs every message reads the mailbox through host calls.
+- Timer state is not persisted: a reload or restart restarts `every` timers from zero, and a `cron` minute that passed while fleetd was down does not fire late.
+- A `config.toml` save takes effect for handlers (and `module.settings` is sent) only at the next use of the registry; a watcher can make it immediate later.
+- Built-in modules subscribing (slice 12 or later) would need the startup check to look past installed modules.
+- The event fan-out benchmark (slice 14) measures `publish` plus the forwarding task.

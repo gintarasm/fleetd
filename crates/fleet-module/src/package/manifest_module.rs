@@ -15,6 +15,7 @@ use fleet_proto::{ActionDone, ActionSpec, ParamKind, ParamSpec, TextView, View};
 use super::caps::{Piece, pieces};
 use super::manifest::{ActionRun, Package};
 use crate::error::ActionError;
+use crate::events::Subscriptions;
 use crate::host::{BoxFuture, ExecOutput, ExecRequest, Host};
 use crate::manifest::{Manifest, plain_absolute};
 use crate::params::Params;
@@ -223,6 +224,17 @@ impl Module for ManifestModule {
 
     fn settings(&self) -> Vec<ParamSpec> {
         self.package.core.settings.clone()
+    }
+
+    /// None: a manifest-only package has no events or timers (ADR 0181:
+    /// they need code), and nothing here runs a package's code yet, so a
+    /// package never gets an event worker.
+    // TODO(slice 9, ADR 0185): the WASM core's `Module` (#311's
+    // `WasmModule`) returns `package.core.events` and `timers` here and
+    // forwards `Module::handle` to a guest export; #311's world `core`
+    // exports only `run`, so a `handle` export is still to add there.
+    fn subscriptions(&self) -> Subscriptions {
+        Subscriptions::default()
     }
 
     fn run<'a>(

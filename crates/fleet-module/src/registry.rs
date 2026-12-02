@@ -9,6 +9,7 @@ use fleet_proto::{ActionCallers, ActionSpec, ParamKind, ParamSpec, RunAction};
 
 use crate::checked::{CancelFlag, Checked};
 use crate::error::ActionError;
+use crate::events::{Delivery, Dispatcher, MakeHost, Subscriptions};
 use crate::host::{BoxFuture, Caller, Host, HostResult, Labels, Storage};
 use crate::manifest::Manifest;
 use crate::params::{Params, validate};
@@ -122,6 +123,26 @@ pub trait Module: Send + Sync {
         call: ActionCall,
     ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>>;
 
+    /// What it observes: events and timers (ADR 0185); static (the
+    /// registry reads them once). None by default.
+    fn subscriptions(&self) -> Subscriptions {
+        Subscriptions::default()
+    }
+
+    /// Handles one event or timer tick (ADR 0185). Observe-only: it reacts
+    /// through `host`, which acts as the user, is checked against the
+    /// manifest, and reaches the event's node. It runs on the module's own
+    /// event worker, one delivery at a time, and is dropped after
+    /// [`crate::events::HANDLER_TIMEOUT`]. Nothing by default.
+    fn handle<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        delivery: Delivery,
+    ) -> BoxFuture<'a, Result<(), ActionError>> {
+        let _ = (host, delivery);
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// Labels to add to the user's spawn of a root agent (ADR 0144). The
     /// host calls it only for a module with `stamp:` capabilities, and
     /// keeps only the keys they name that the spawn has no value for.
@@ -192,6 +213,7 @@ struct Entry {
     module: Arc<dyn Module>,
     manifest: Manifest,
     info: ModuleInfo,
+    subs: Subscriptions,
 }
 
 /// The daemon's modules and their actions, checked once when built.
@@ -299,14 +321,41 @@ impl Registry {
                 owned_prefix: manifest.owned_prefix().map(str::to_owned),
                 settings: module.settings(),
             };
+            let subs = module.subscriptions();
             entries.push(Entry {
                 module,
                 manifest,
                 info,
+                subs,
             });
         }
         check_stamps(&entries)?;
         Ok(Registry { entries, actions })
+    }
+
+    /// Whether some module subscribes to an event or has a timer.
+    pub fn subscribes(&self) -> bool {
+        self.entries.iter().any(|e| !e.subs.is_empty())
+    }
+
+    /// Starts event delivery to the modules that subscribe (ADR 0185);
+    /// `None`, starting no task, when none does. Must run inside a tokio
+    /// runtime. Dropping the dispatcher stops it.
+    pub fn dispatcher(&self, hosts: Arc<dyn MakeHost>) -> Option<Dispatcher> {
+        if !self.subscribes() {
+            return None;
+        }
+        let modules = self
+            .entries
+            .iter()
+            .map(|e| crate::events::dispatch::Subscribed {
+                module: Arc::clone(&e.module),
+                manifest: e.manifest.clone(),
+                info: e.info.clone(),
+                subs: e.subs.clone(),
+            })
+            .collect();
+        Dispatcher::start(modules, hosts)
     }
 
     /// The actions `caller` may call.

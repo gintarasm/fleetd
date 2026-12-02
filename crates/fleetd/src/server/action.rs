@@ -140,6 +140,11 @@ impl Loaded {
         self.problems.get(name).map(String::as_str)
     }
 
+    /// Each module's settings as read for this build.
+    pub(super) fn settings_map(&self) -> &HashMap<String, Result<Params, String>> {
+        &self.settings
+    }
+
     fn settings_of(&self, module: &str) -> Result<Params, String> {
         self.settings
             .get(module)
@@ -218,15 +223,22 @@ impl Actions {
     }
 
     /// [`Actions::loaded`] from a task: a build runs on the blocking pool.
+    /// Module events follow the build it returns (ADR 0185).
     pub(super) async fn loaded_async(shared: &Arc<Shared>, node: &Arc<Node>) -> Arc<Loaded> {
-        if let Some(loaded) = shared.actions.current() {
-            return loaded;
-        }
-        let (shared, node) = (Arc::clone(shared), Arc::clone(node));
-        match tokio::task::spawn_blocking(move || shared.actions.loaded(&node)).await {
-            Ok(loaded) => loaded,
-            Err(e) => Arc::new(Loaded::failed(format!("loading modules failed: {e}"))),
-        }
+        let loaded = match shared.actions.current() {
+            Some(loaded) => loaded,
+            None => {
+                let (s, n) = (Arc::clone(shared), Arc::clone(node));
+                match tokio::task::spawn_blocking(move || s.actions.loaded(&n)).await {
+                    Ok(loaded) => loaded,
+                    Err(e) => {
+                        return Arc::new(Loaded::failed(format!("loading modules failed: {e}")));
+                    }
+                }
+            }
+        };
+        shared.events.follow(shared, node, &loaded);
+        loaded
     }
 
     /// Builds the registry again now and swaps it in. Blocking.
@@ -620,6 +632,32 @@ async fn admitted<T: Send + 'static>(
         return Err(restarting());
     };
     blocking(node, f).await
+}
+
+/// The host a module's event handler gets (ADR 0185): the node, acting
+/// as the user, with the module's settings of `loaded`. Dropping `closed`'s
+/// sender withdraws a spawn it has waiting for approval.
+pub(super) fn event_host(
+    node: &Arc<Node>,
+    shared: &Arc<Shared>,
+    loaded: &Loaded,
+    module: &fleet_module::ModuleInfo,
+    closed: watch::Receiver<()>,
+) -> impl Host + use<> {
+    NodeHost {
+        node: Arc::clone(node),
+        shared: Arc::clone(shared),
+        caller: NodeCaller::User,
+        owned_prefix: module.owned_prefix.clone(),
+        settings: loaded.settings_of(&module.id),
+        closed,
+        role: None,
+        storage: NodeStorage {
+            node: Arc::clone(node),
+            shared: Arc::clone(shared),
+            module: module.id.clone(),
+        },
+    }
 }
 
 /// The node, as one module's host for one call of `caller`'s.
