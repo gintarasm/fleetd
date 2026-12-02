@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use fleet_proto::{AgentInfo, AgentState, Forgotten, SpawnAgent};
+use fleet_proto::action_result::Outcome;
+use fleet_proto::{ActionDone, AgentInfo, AgentState, Forgotten, RunAction, SpawnAgent};
 
 use crate::host::*;
 use crate::params::Params;
@@ -143,6 +144,18 @@ impl Host for FakeHost {
     }
     fn storage(&self) -> &dyn Storage {
         &self.store
+    }
+    fn notify(&self, title: String, _body: String) -> BoxFuture<'_, HostResult<()>> {
+        self.record(format!("notify {title}"));
+        ready(Ok(()))
+    }
+    fn message(&self, agent: u64, text: String) -> BoxFuture<'_, HostResult<()>> {
+        self.record(format!("message {agent} {text}"));
+        ready(Ok(()))
+    }
+    fn run_action(&self, req: RunAction) -> BoxFuture<'_, HostResult<Outcome>> {
+        self.record(format!("run {}", req.name));
+        ready(Ok(Outcome::Done(ActionDone { message: req.name })))
     }
 }
 

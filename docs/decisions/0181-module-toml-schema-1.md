@@ -2,6 +2,8 @@
 
 **Status:** accepted · 2026-12-02 (M5.1 slice 1, issue [#296](https://github.com/gintarasm/fleetd/issues/296), umbrella [#299](https://github.com/gintarasm/fleetd/issues/299))
 
+**Amended by:** [0183](0183-wasm-core-host.md) (§8 gains `message`).
+
 **Builds on:** [0180](0180-modules.md) and the [modules spec](../superpowers/specs/2026-12-02-modules-design.md) §3–4. **Extends:** [0092](0092-workflow-host-and-run-action.md)'s capabilities and param kinds.
 
 ## Context

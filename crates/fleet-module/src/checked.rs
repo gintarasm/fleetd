@@ -5,7 +5,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fleet_proto::{AgentInfo, Forgotten, SpawnAgent};
+use fleet_proto::action_result::Outcome;
+use fleet_proto::{AgentInfo, Forgotten, RunAction, SpawnAgent};
 
 use crate::error::ActionError;
 use crate::host::{
@@ -208,6 +209,46 @@ impl Host for Checked<'_> {
     fn storage(&self) -> &dyn Storage {
         &self.storage
     }
+
+    fn notify(&self, title: String, body: String) -> BoxFuture<'_, HostResult<()>> {
+        let allowed = if self.manifest.allows_notify() {
+            Ok(())
+        } else {
+            Err("the module did not declare the capability `notify`".into())
+        };
+        match self.admit(false, allowed) {
+            Ok(()) => self.inner.notify(title, body),
+            Err(e) => refused(e),
+        }
+    }
+
+    fn message(&self, agent: u64, text: String) -> BoxFuture<'_, HostResult<()>> {
+        let allowed = if self.manifest.allows_message() {
+            Ok(())
+        } else {
+            Err("the module did not declare the capability `message`".into())
+        };
+        match self.admit(false, allowed) {
+            Ok(()) => self.inner.message(agent, text),
+            Err(e) => refused(e),
+        }
+    }
+
+    /// Starts something new (another action), so it stays cancelled.
+    fn run_action(&self, req: RunAction) -> BoxFuture<'_, HostResult<Outcome>> {
+        let allowed = if self.manifest.allows_action(&req.name) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the module may not call {:?} (no `action:{}`)",
+                req.name, req.name
+            ))
+        };
+        match self.admit(true, allowed) {
+            Ok(()) => self.inner.run_action(req),
+            Err(e) => refused(e),
+        }
+    }
 }
 
 /// The module's storage, behind `storage:own` and the gate.
@@ -389,6 +430,51 @@ mod tests {
         cancel.cancel();
         assert_eq!(host.settings().await, Err(ActionError::Cancelled));
         assert_eq!(fake.calls(), ["settings"]);
+    }
+
+    #[tokio::test]
+    async fn notify_message_and_run_action_need_theirs() {
+        let fake = FakeHost::new(Caller::User);
+        let run = |name: &str| RunAction {
+            name: name.into(),
+            ..Default::default()
+        };
+        let none = manifest(&[]);
+        let host = Checked::new(&fake, &none, CancelFlag::default());
+        assert!(is_forbidden(host.notify("t".into(), "b".into()).await));
+        assert!(is_forbidden(host.message(2, "hi".into()).await));
+        assert!(is_forbidden(host.run_action(run("k8s.pods")).await));
+        assert!(fake.calls().is_empty());
+
+        let some = manifest(&["notify", "message", "action:k8s.pods"]);
+        let host = Checked::new(&fake, &some, CancelFlag::default());
+        assert!(host.notify("t".into(), "b".into()).await.is_ok());
+        assert!(host.message(2, "hi".into()).await.is_ok());
+        assert!(host.run_action(run("k8s.pods")).await.is_ok());
+        assert!(is_forbidden(host.run_action(run("k8s.exec")).await));
+        assert_eq!(fake.calls(), ["notify t", "message 2 hi", "run k8s.pods"]);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_keeps_run_action_cancelled() {
+        let fake = FakeHost::new(Caller::User);
+        let m = manifest(&["action:*", "notify"]);
+        let cancel = CancelFlag::default();
+        let host = Checked::new(&fake, &m, cancel.clone());
+        cancel.cancel();
+        assert_eq!(
+            host.notify("t".into(), "b".into()).await,
+            Err(ActionError::Cancelled)
+        );
+        let run = RunAction {
+            name: "projects.ls".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            host.run_action(run).await.map(|_| ()),
+            Err(ActionError::Cancelled)
+        );
+        assert!(fake.calls().is_empty());
     }
 
     #[tokio::test]
