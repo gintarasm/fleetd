@@ -278,6 +278,7 @@ mod tests {
     #[test]
     fn covers_the_composition_protocol() {
         for needle in [
+            "fleet kill <id>      # once you have its result",
             "## Compose: one purpose per agent",
             "fleet role list",
             "fleet spawn --role <r> --model <m>",
