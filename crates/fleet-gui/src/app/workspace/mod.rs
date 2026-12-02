@@ -595,18 +595,14 @@ fn window_tokens(window: &Window, config: &GuiConfig) -> Tokens {
 /// The theme for the window's appearance (or the one `[gui] theme`
 /// picks), its tint at `[gui] window_opacity`, in the user's accent
 /// colour. Reduce Transparency makes it opaque; over window glass the
-/// pane cards let the glass through (ADR 0161).
+/// pane cards let the glass through (ADR 0161, 0176).
 fn window_theme(window: &Window, config: &GuiConfig, backdrop: Backdrop) -> Theme {
     let backdrop = if native::reduce_transparency() {
         Backdrop::Opaque
     } else {
         backdrop
     };
-    let tokens = backdrop_tokens(
-        window_tokens(window, config),
-        backdrop,
-        config.window_opacity,
-    );
+    let tokens = backdrop_tokens(window_tokens(window, config), backdrop);
     let theme = Theme::from_tokens(&tokens);
     match native::accent_color() {
         Some((r, g, b)) => theme.with_accent(gpui::Rgba { r, g, b, a: 1.0 }.into()),

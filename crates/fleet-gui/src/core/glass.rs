@@ -133,32 +133,27 @@ pub fn glass_tint(tokens: &Tokens, backdrop: Backdrop) -> Rgba {
     }
 }
 
-/// The pane cards' alpha over window glass (ADR 0161, 0174): none up to
-/// the default Window opacity, so the glass shows through the terminal
-/// exactly as through the sidebar (which has no fill of its own there),
-/// then eased in (quadratic) up to opaque at the highest setting, for
-/// those who want more solid panes.
-pub fn glass_card_alpha(window_opacity: f32) -> f32 {
-    use super::settings::{DEFAULT_OPACITY, OPACITY_MAX};
-    let o = window_opacity.clamp(DEFAULT_OPACITY, OPACITY_MAX);
-    let t = (o - DEFAULT_OPACITY) / (OPACITY_MAX - DEFAULT_OPACITY);
-    GLASS_CARD_FLOOR + (1.0 - GLASS_CARD_FLOOR) * t * t
-}
-
-/// The card alpha over window glass at and below the default Window
-/// opacity: the sidebar's fill there, none (#290).
-pub const GLASS_CARD_FLOOR: f32 = 0.0;
-
 /// The theme's tokens (already at `[gui] window_opacity`) for the window's
-/// backdrop: opaque under Reduce Transparency, translucent cards over
-/// window glass, unchanged otherwise.
-pub fn backdrop_tokens(tokens: Tokens, backdrop: Backdrop, window_opacity: f32) -> Tokens {
+/// backdrop: opaque under Reduce Transparency, clear cards over window
+/// glass, unchanged otherwise.
+///
+/// Over window glass the pane cards (and the diff pane, and the graph's
+/// agent cards) have no fill and no drop shadow at any Window opacity,
+/// like the sidebar (ADR 0176). gpui fills a shadow under the whole card,
+/// so a translucent card over a shadow is as dark as the shadow: the
+/// shadow has to go with the fill. The Window opacity setting still sets
+/// the glass tint, which the sidebar and the panes share.
+pub fn backdrop_tokens(tokens: Tokens, backdrop: Backdrop) -> Tokens {
     match backdrop {
         Backdrop::Opaque => tokens.opaque(),
         Backdrop::GlassWindow => Tokens {
             card: Rgba {
-                a: glass_card_alpha(window_opacity),
+                a: 0.0,
                 ..tokens.card
+            },
+            shadow: Rgba {
+                a: 0.0,
+                ..tokens.shadow
             },
             ..tokens
         },
@@ -370,7 +365,7 @@ mod tests {
 
     fn tokens_for(appearance: Appearance, backdrop: Backdrop, opacity: f32) -> Tokens {
         let t = Tokens::for_appearance(appearance).with_window_opacity(opacity);
-        backdrop_tokens(t, backdrop, opacity)
+        backdrop_tokens(t, backdrop)
     }
 
     #[test]
@@ -386,15 +381,11 @@ mod tests {
                     Tokens::for_appearance(appearance).with_window_opacity(DEFAULT_OPACITY)
                 );
             }
-            // Window glass: the card lets the glass through, by the
-            // Window opacity setting.
-            for opacity in [0.76, DEFAULT_OPACITY, 0.9, 1.0] {
+            // Window glass: the card lets the glass through, at every
+            // Window opacity (ADR 0176).
+            for opacity in [0.76, DEFAULT_OPACITY, 0.9, 0.94, 1.0] {
                 let t = tokens_for(appearance, Backdrop::GlassWindow, opacity);
-                assert_eq!(
-                    t.card.a,
-                    glass_card_alpha(opacity),
-                    "{appearance:?} {opacity}"
-                );
+                assert_eq!(t.card.a, 0.0, "{appearance:?} {opacity}");
                 let p = Tokens::for_appearance(appearance).palette.bg;
                 assert_eq!(
                     (t.card.r, t.card.g, t.card.b),
@@ -410,40 +401,38 @@ mod tests {
     }
 
     #[test]
-    fn at_the_default_the_glass_card_is_as_clear_as_the_sidebar() {
-        use crate::core::settings::{DEFAULT_OPACITY, OPACITY_MIN};
-        // #290: under window glass the sidebar has no fill of its own
-        // (`Backdrop::tint`), so the cards have none either.
+    fn under_window_glass_nothing_fills_a_pane_card() {
+        // #290 / ADR 0176: under window glass the sidebar has no fill of
+        // its own (`Backdrop::tint`), so neither may the pane cards: not
+        // the card colour and not the card's drop shadow, which gpui fills
+        // under the whole card (its interior is the shadow colour at full
+        // alpha) and which kept the panes dark after ADR 0174.
+        use crate::core::settings::{OPACITY_MAX, OPACITY_MIN};
         assert!(!Backdrop::GlassWindow.tint().chrome);
-        assert_eq!(glass_card_alpha(DEFAULT_OPACITY), GLASS_CARD_FLOOR);
-        assert_eq!(GLASS_CARD_FLOOR, 0.0);
-        // Below the default too: the setting only ever adds fill.
-        assert_eq!(glass_card_alpha(OPACITY_MIN), GLASS_CARD_FLOOR);
         for appearance in [Appearance::Dark, Appearance::Light] {
-            let t = tokens_for(appearance, Backdrop::GlassWindow, DEFAULT_OPACITY);
-            assert_eq!(t.card.a, 0.0, "{appearance:?}");
+            let mut o = OPACITY_MIN;
+            while o <= OPACITY_MAX + 1e-6 {
+                let t = tokens_for(appearance, Backdrop::GlassWindow, o);
+                assert_eq!(t.card.a, 0.0, "{appearance:?} card at {o}");
+                assert_eq!(t.shadow.a, 0.0, "{appearance:?} shadow at {o}");
+                o += 0.02;
+            }
         }
     }
 
     #[test]
-    fn the_glass_card_alpha_follows_the_opacity_setting() {
-        use crate::core::settings::{DEFAULT_OPACITY, OPACITY_MAX, OPACITY_MIN};
-        assert_eq!(glass_card_alpha(OPACITY_MAX), 1.0, "the maximum is opaque");
-        let mut last = 0.0;
-        let mut o = OPACITY_MIN;
-        while o <= OPACITY_MAX + 1e-6 {
-            let a = glass_card_alpha(o);
-            assert!(a >= last && a <= 1.0, "{o} -> {a}");
-            last = a;
-            o += 0.02;
+    fn elsewhere_the_card_keeps_its_shadow() {
+        use crate::core::settings::DEFAULT_OPACITY;
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let base = Tokens::for_appearance(appearance).with_window_opacity(DEFAULT_OPACITY);
+            for b in [Backdrop::Blur, Backdrop::GlassChrome] {
+                let t = tokens_for(appearance, b, DEFAULT_OPACITY);
+                assert_eq!(t.shadow, base.shadow, "{appearance:?} {b:?}");
+                assert!(t.shadow.a > 0.0);
+            }
+            let t = tokens_for(appearance, Backdrop::Opaque, DEFAULT_OPACITY);
+            assert_eq!(t.shadow, base.shadow, "{appearance:?} opaque");
         }
-        // Eased in: half way up the range the cards are still mostly
-        // clear, so a step above the default keeps most of the glass.
-        let mid = glass_card_alpha((DEFAULT_OPACITY + OPACITY_MAX) / 2.0);
-        assert!(mid > 0.0 && mid < 0.5, "mid {mid}");
-        // Out-of-range settings are clamped like the window tint.
-        assert_eq!(glass_card_alpha(0.0), GLASS_CARD_FLOOR);
-        assert_eq!(glass_card_alpha(2.0), 1.0);
     }
 
     /// The desktops the contrast model puts behind the glass.
@@ -489,22 +478,6 @@ mod tests {
                     }
                 }
                 o += 0.02;
-            }
-        }
-    }
-
-    #[test]
-    fn at_the_maximum_glass_cards_keep_aa_over_any_desktop() {
-        use crate::core::settings::OPACITY_MAX;
-        use crate::core::theme::contrast;
-        for appearance in [Appearance::Dark, Appearance::Light] {
-            let t = tokens_for(appearance, Backdrop::GlassWindow, OPACITY_MAX);
-            for desktop in DESKTOPS {
-                let glass = glass_tint(&t, Backdrop::GlassWindow).over(desktop);
-                let card = t.card.over(glass);
-                let fg = Rgba::from_palette(t.palette.fg, 1.0);
-                assert!(contrast(fg, card) >= 4.5, "{appearance:?} terminal text");
-                assert!(contrast(t.text, card) >= 4.5, "{appearance:?} text");
             }
         }
     }

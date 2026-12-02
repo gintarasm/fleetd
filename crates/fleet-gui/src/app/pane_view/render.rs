@@ -604,6 +604,8 @@ impl Render for PaneView {
             .rounded(px(radius::LG))
             .overflow_hidden()
             // A card lifted off the window's material.
+            // `theme.shadow`, not a fixed colour: gpui fills a shadow under
+            // the whole card, so window glass clears it with the card (ADR 0176).
             .shadow(vec![BoxShadow {
                 color: theme.shadow,
                 offset: point(px(0.), px(1.)),

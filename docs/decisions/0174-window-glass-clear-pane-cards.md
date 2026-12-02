@@ -2,6 +2,8 @@
 
 **Status:** accepted · 2026-12-01 (UI Improvements 3, issue #290)
 
+**Amended by:** [0176](0176-window-glass-no-card-shadow.md): no card fill at any Window opacity, and no card shadow (gpui fills the shadow under the card).
+
 **Amends:** [0161](0161-window-glass-key-window-and-cards.md) (the pane cards' alpha over window glass, and the contrast test for it).
 
 ## Context

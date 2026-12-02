@@ -363,9 +363,10 @@ pub const REDUCE_TRANSPARENCY_NOTE: &str = "Off while Reduce Transparency is on 
 pub const NO_GLASS_NOTE: &str = "Needs macOS 26; the blur is used instead";
 /// Why Blur is off with glass behind the whole window.
 pub const GLASS_BLUR_NOTE: &str = "Off with Liquid glass on the window: the glass blurs itself";
-/// Window opacity's hint with glass behind the whole window (#270, #290).
+/// Window opacity's hint with glass behind the whole window (#270, #290,
+/// ADR 0176).
 pub const GLASS_OPACITY_HINT: &str =
-    "Sets how solid the terminal panes are under the glass; clear up to the default";
+    "Sets the glass tint; the terminal panes are as clear as the sidebar";
 
 /// Why Liquid glass cannot be changed, if it cannot.
 pub fn glass_off_reason(sys: SystemFlags) -> Option<&'static str> {
