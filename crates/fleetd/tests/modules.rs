@@ -690,3 +690,103 @@ fn enable_disable_update_and_reload_swap_a_wasm_module() {
         .unwrap_err();
     assert!(e.contains("it broke"), "{e}");
 }
+
+/// The subprocess host crate's test script (ADR 0184).
+const FIXTURE_SCRIPT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../fleet-module-host/tests/fixtures/subprocess/core.py"
+);
+
+/// A package around the test script, with `caps`.
+fn script_package(dir: &Path, caps: &[&str]) {
+    std::fs::create_dir_all(dir).unwrap();
+    let caps = caps
+        .iter()
+        .map(|c| format!("{c:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = format!(
+        r#"schema = 1
+name = "script"
+version = "0.1.0"
+api = "fleet:module@1"
+
+[core]
+command = ["./core.py"]
+capabilities = [{caps}]
+
+[[core.actions]]
+name = "script.pid"
+
+[[core.actions]]
+name = "script.message"
+params = [{{ key = "agent", kind = "int", required = true }}]
+"#
+    );
+    std::fs::write(dir.join("module.toml"), text).unwrap();
+    std::fs::copy(FIXTURE_SCRIPT, dir.join("core.py")).unwrap();
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn wait_dead(pid: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "process {pid} still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_installed_subprocess_module_runs_through_fleetd() {
+    let mut f = fixture();
+    let src = f.src.path().join("script");
+    script_package(&src, &["message"]);
+    f.add_approved(src.to_str().unwrap());
+    let actions = f.actions();
+    assert!(actions.contains(&"script.pid".to_string()), "{actions:?}");
+
+    // Started on first use; one process serves the calls after.
+    let pid = done(f.run("script.pid", vec![]).unwrap());
+    assert!(alive(&pid));
+    assert_eq!(done(f.run("script.pid", vec![]).unwrap()), pid);
+
+    // Its host calls are the daemon's, as the caller.
+    let (id, token) = spawned_agent(&mut f.user, f.src.path());
+    let sock = f.state.path().join("fleetd.sock");
+    let mut agent = Connection::unix_as(&sock, "agent", Some(&token)).unwrap();
+    let sent = f.run("script.message", vec![("agent", Value::Int(id as i64))]);
+    assert_eq!(done(sent.unwrap()), "sent");
+    let got = match agent.call(request::Kind::ReadInbox(ReadInbox {
+        since: None,
+        max: 0,
+    })) {
+        Ok(response::Kind::Inbox(i)) => i.messages,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].body, "hi from core.py");
+
+    // Disabling it stops its process.
+    f.enable("script", false).unwrap();
+    wait_dead(&pid);
+    f.enable("script", true).unwrap();
+    let pid = done(f.run("script.pid", vec![]).unwrap());
+
+    // A process is started only from the files that were approved.
+    let installed = f.state.path().join("modules/script/core.py");
+    let mut text = std::fs::read_to_string(&installed).unwrap();
+    text.push_str("\n# edited in place\n");
+    std::fs::write(&installed, text).unwrap();
+    Command::new("kill").args(["-9", &pid]).status().unwrap();
+    wait_dead(&pid);
+    let e = f.run("script.pid", vec![]).unwrap_err();
+    assert!(e.contains("changed since it was installed"), "{e}");
+}

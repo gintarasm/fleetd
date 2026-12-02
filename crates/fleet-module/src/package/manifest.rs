@@ -323,6 +323,17 @@ fn core(module: &str, raw: RawCore, nodes: &[&str]) -> Result<Core, String> {
     };
     let capabilities: Vec<&str> = raw.capabilities.iter().map(String::as_str).collect();
     let manifest = Manifest::parse(&capabilities)?;
+    // A bare program comes from `PATH`, outside the hashed package, so the
+    // approval names it as a capability (ADR 0184).
+    if let Code::Command(argv) = &code
+        && !argv[0].contains('/')
+        && !manifest.allows_exec(&argv[0])
+    {
+        return Err(format!(
+            "command: {:?} is looked up on PATH, so it needs the capability exec:{}",
+            argv[0], argv[0]
+        ));
+    }
 
     let mut actions = Vec::new();
     let mut names = HashSet::new();
