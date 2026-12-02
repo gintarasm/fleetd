@@ -16,6 +16,7 @@ mod tests;
 pub use crate::host::Labels;
 pub use crate::params::LOCAL_NODE;
 pub use caps::{Piece, pieces};
+pub(crate) use manifest::toml_value;
 pub use manifest::{
     ActionRun, Code, Core, EventKind, EventSub, Package, PackageAction, Schedule, Timer,
 };

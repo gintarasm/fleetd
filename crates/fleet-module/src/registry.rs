@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use fleet_proto::action_result::Outcome;
-use fleet_proto::{ActionCallers, ActionSpec, ParamKind, RunAction};
+use fleet_proto::{ActionCallers, ActionSpec, ParamKind, ParamSpec, RunAction};
 
 use crate::checked::{CancelFlag, Checked};
 use crate::error::ActionError;
@@ -106,6 +106,11 @@ pub trait Module: Send + Sync {
     fn manifest(&self) -> Result<Manifest, String>;
     /// Its actions; static (the registry reads them once).
     fn actions(&self) -> Vec<ActionSpec>;
+    /// Its settings' schema (`[core.settings]`), which the host checks
+    /// what [`Host::settings`] returns against; static. None by default.
+    fn settings(&self) -> Vec<ParamSpec> {
+        Vec::new()
+    }
     /// Runs one validated call. `host` acts as the caller and is checked
     /// against the manifest.
     fn run<'a>(
@@ -170,12 +175,14 @@ impl Storage for HookStorage<'_> {
 }
 
 /// What the daemon needs to build a module's host for one call.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModuleInfo {
     /// Its storage's namespace.
     pub id: String,
     /// The label prefix it owns (its manifest's `labels:`), for spawns.
     pub owned_prefix: Option<String>,
+    /// Its settings' schema ([`Module::settings`]).
+    pub settings: Vec<ParamSpec>,
 }
 
 struct Entry {
@@ -287,6 +294,7 @@ impl Registry {
             let info = ModuleInfo {
                 id,
                 owned_prefix: manifest.owned_prefix().map(str::to_owned),
+                settings: module.settings(),
             };
             entries.push(Entry {
                 module,
@@ -388,7 +396,7 @@ mod tests {
     use crate::host::{Caller, ExecRequest};
     use crate::manifest::Capability;
     use fleet_proto::param_value::Value;
-    use fleet_proto::{ActionCallers, ActionDone, ParamKind, ParamSpec, ParamValue};
+    use fleet_proto::{ActionDone, ParamValue};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -612,7 +620,8 @@ mod tests {
             info,
             Some(ModuleInfo {
                 id: "echo".into(),
-                owned_prefix: Some("echo.".into())
+                owned_prefix: Some("echo.".into()),
+                settings: Vec::new(),
             })
         );
         assert_eq!(
@@ -679,6 +688,54 @@ mod tests {
             .unwrap_err();
         assert_eq!(e, ActionError::Cancelled);
         assert!(fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_modules_host_is_built_with_its_settings_schema() {
+        let r = Registry::new(vec![Arc::new(echo()), Arc::new(Configured)]).unwrap();
+        let fake = FakeHost::new(Caller::User);
+        let mut got = Vec::new();
+        for name in ["echo.say", "configured.go"] {
+            let _ = r
+                .run(run_req(name, vec![]), CancelFlag::default(), |m| {
+                    got.push(m.settings.iter().map(|s| s.key.clone()).collect::<Vec<_>>());
+                    &fake
+                })
+                .await;
+        }
+        assert_eq!(got, [vec![], vec!["limit".to_string()]]);
+    }
+
+    /// A module with one setting.
+    struct Configured;
+
+    impl Module for Configured {
+        fn id(&self) -> &str {
+            "configured"
+        }
+        fn manifest(&self) -> Result<Manifest, String> {
+            Ok(Manifest::default())
+        }
+        fn actions(&self) -> Vec<ActionSpec> {
+            vec![ActionSpec {
+                name: "configured.go".into(),
+                ..Default::default()
+            }]
+        }
+        fn settings(&self) -> Vec<ParamSpec> {
+            vec![ParamSpec {
+                key: "limit".into(),
+                kind: ParamKind::ParamInt as i32,
+                ..Default::default()
+            }]
+        }
+        fn run<'a>(
+            &'a self,
+            _host: &'a dyn Host,
+            _call: ActionCall,
+        ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
+            Box::pin(async { Err(ActionError::invalid("nothing")) })
+        }
     }
 
     /// A spawn hook for tests: answers `labels`, after trying `storage`.

@@ -67,6 +67,10 @@ impl Params {
             _ => None,
         }
     }
+    /// Values already checked against their [`ParamSpec`]s.
+    pub(crate) fn checked(values: BTreeMap<String, ParamValue>) -> Params {
+        Params(values)
+    }
     pub fn into_inner(self) -> BTreeMap<String, ParamValue> {
         self.0
     }

@@ -21,6 +21,7 @@ pub mod package;
 pub mod params;
 pub mod projects;
 pub mod registry;
+pub mod settings;
 
 pub use checked::{CancelFlag, Checked};
 pub use error::ActionError;

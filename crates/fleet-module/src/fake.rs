@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use fleet_proto::{AgentInfo, AgentState, Forgotten, SpawnAgent};
 
 use crate::host::*;
+use crate::params::Params;
 
 pub struct FakeHost {
     pub caller: Caller,
@@ -122,6 +123,10 @@ impl Host for FakeHost {
             ids,
             refused: Vec::new(),
         }))
+    }
+    fn settings(&self) -> BoxFuture<'_, HostResult<Params>> {
+        self.record("settings".into());
+        ready(Ok(Params::default()))
     }
     fn storage(&self) -> &dyn Storage {
         &self.store
