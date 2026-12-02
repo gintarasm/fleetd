@@ -61,6 +61,11 @@ const MAX_DETAIL: usize = 4 * 1024;
 /// durations in the manifest's own syntax (`30s`, `1500ms`), not bare
 /// milliseconds. `Err` when a placeholder's param has no value of one
 /// element (the loader and the call's validation make that impossible).
+///
+/// Values are not checked further (ADR 0181 §7): one starting with `-`
+/// in a positional slot reaches the program as an option, so a manifest
+/// puts `--` before positional placeholders (`["kubectl", "logs", "--",
+/// "{pod}"]`) or writes options as `--flag={x}`.
 pub fn substitute(
     spec: &ActionSpec,
     template: &[String],
