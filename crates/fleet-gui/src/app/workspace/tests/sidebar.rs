@@ -662,3 +662,35 @@ fn helpers_fold_under_their_task_with_guides_and_a_bubbled_status(cx: &mut TestA
     keys(&mut s, "left");
     assert_eq!(tabs_drawn(&mut s), [1, 10, 11, 12, 20, 30]);
 }
+
+#[gpui::test]
+fn an_exited_helpers_name_keeps_its_width_beside_the_role_chip(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let mut s = setup(cx, &fake, dir.path());
+    let helper = |id: u64, name: &str, code: Option<i32>| {
+        let role = [("fleet.role", "reviewer")];
+        let mut r = named(id, name, &role);
+        r.info.labels.insert("fleet.parent".into(), "2".into());
+        if let Some(code) = code {
+            r.info.state = AgentState::Exited.into();
+            r.info.exit_code = Some(code);
+        }
+        r
+    };
+    agents(
+        &mut s,
+        &fake,
+        vec![
+            named(1, "boss", &[]),
+            named(2, "task", &[("fleet.parent", "1")]),
+            helper(3, "aa", Some(2)),
+            helper(4, "bb", None),
+        ],
+    );
+    click(&mut s, "disclose-2");
+    let width = |s: &mut Setup<'_>, sel: &'static str| s.cx.debug_bounds(sel).unwrap().size.width;
+    // The exited row reserves more room for its buttons: the role chip
+    // gives way, not the name.
+    assert_eq!(width(&mut s, "tab-3-name"), width(&mut s, "tab-4-name"));
+}

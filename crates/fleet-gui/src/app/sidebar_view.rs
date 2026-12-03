@@ -666,11 +666,15 @@ fn render_tab(
             }))
     });
     let role = data.role_chips.get(&id).cloned();
-    // A helper's row is one line: its role sits after the name.
-    let inline_role = role
-        .clone()
-        .filter(|_| compact)
-        .map(|r| role_chip(id, r, theme, cx));
+    // A helper's row is one line: its role sits after the name, in what
+    // the name leaves (the chip is cut first: the buttons' room differs
+    // from row to row, and the name tells the rows apart).
+    let inline_role = compact.then(|| {
+        div().flex().flex_1().min_w_0().overflow_hidden().children(
+            role.clone()
+                .map(|r| role_chip(id, r, theme, cx).flex_shrink().min_w_0()),
+        )
+    });
     let line1 = div()
         .flex()
         .flex_row()
@@ -683,7 +687,13 @@ fn render_tab(
             div()
                 .id(("agent-name", id))
                 .debug_selector(move || format!("tab-{id}-name"))
-                .flex_1()
+                .map(|d| {
+                    if compact {
+                        d.flex_initial()
+                    } else {
+                        d.flex_1()
+                    }
+                })
                 .min_w_0()
                 .truncate()
                 .when(compact, |d| d.type_style(text::CALLOUT))
@@ -1103,7 +1113,7 @@ fn role_chip(
     role: SharedString,
     theme: &Theme,
     cx: &Context<Workspace>,
-) -> impl IntoElement + use<> {
+) -> gpui::Stateful<Div> {
     let target = ChipTarget::Role(role.to_string());
     let el = div()
         .id(("tab-role", id))
