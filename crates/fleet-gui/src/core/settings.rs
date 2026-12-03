@@ -265,7 +265,7 @@ pub enum Change {
     AgentEmoji(bool),
     AgentClipboard(bool),
     /// `[gui] fold_finished`, `keep_failed`, `close_finished_panes`
-    /// (ADR 0193).
+    /// (ADR 0194).
     FoldFinished(bool),
     KeepFailed(bool),
     CloseFinishedPanes(bool),

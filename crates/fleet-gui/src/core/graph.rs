@@ -170,7 +170,7 @@ pub struct CardContent {
     pub waiting: bool,
     /// While collapsed: "3 children".
     pub hidden: Option<String>,
-    /// Agents it spawned that finished and folded away (ADR 0193):
+    /// Agents it spawned that finished and folded away (ADR 0194):
     /// "3 finished".
     pub finished: Option<String>,
     /// The open question's text (ADR 0078): shown in place of the last

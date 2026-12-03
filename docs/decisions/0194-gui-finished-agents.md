@@ -1,4 +1,4 @@
-# 0193 — GUI: finished agents fold into a Finished list
+# 0194 — GUI: finished agents fold into a Finished list
 
 **Status:** accepted · 2026-12-03 (issue #317, with the owner's design comment). Builds on the sidebar tree and folds of [0074](0074-sidebar-tree-and-fleet-tree.md) and [0192](0192-gui-sidebar-tree-guides-and-folds.md), the statuses of [0042](0042-gui-agent-status.md) and [0075](0075-fleet-report-and-inferred-status.md), `ends_on_done` ([0175](0175-role-ends-on-done.md)), the peek ([0103](0103-gui-peek.md)) and Remove Exited ([0070](0070-remove-exited-agents.md)).
 

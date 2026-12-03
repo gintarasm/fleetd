@@ -159,7 +159,7 @@ pub struct SidebarData<'a> {
     pub fresh: &'a HashMap<u64, f32>,
     /// Each agent's role chip text (ADR 0135).
     pub role_chips: &'a HashMap<u64, SharedString>,
-    /// What decides a badged finish (ADR 0193).
+    /// What decides a badged finish (ADR 0194).
     pub finished_prefs: FinishedPrefs,
     /// Badged finishes the user dismissed.
     pub dismissed: &'a BTreeSet<u64>,
@@ -561,7 +561,7 @@ fn render_group(
         .children(finished)
 }
 
-/// A group's Finished list (ADR 0193): a header with the count and Clear,
+/// A group's Finished list (ADR 0194): a header with the count and Clear,
 /// then, while open, one compact line per finished agent under the live
 /// agent that spawned it.
 fn render_finished(
@@ -858,7 +858,7 @@ fn render_tab(
             ),
         ],
     };
-    // A badged finish stays until dismissed (ADR 0193).
+    // A badged finish stays until dismissed (ADR 0194).
     if let Some(f) = badge {
         buttons.insert(
             0,

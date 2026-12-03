@@ -105,7 +105,7 @@ impl AppState {
 
     /// Agents that exited just now: a toast each (with Restart), and the
     /// celebration for a success when it is turned on. A clean finish (a
-    /// done report, ADR 0193) is quiet: no toast. Toasts whose agent was
+    /// done report, ADR 0194) is quiet: no toast. Toasts whose agent was
     /// restarted or removed meanwhile go.
     pub(super) fn show_exits(&mut self, exited: Vec<ExitNote>, cx: &mut Context<Self>) {
         let now = Instant::now();

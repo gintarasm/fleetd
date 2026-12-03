@@ -138,7 +138,7 @@ pub struct Remove {
 }
 
 /// Dismiss a failed or unreported finish: its row folds into the
-/// Finished list (ADR 0193).
+/// Finished list (ADR 0194).
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = fleet, no_json)]
 pub struct DismissFinished {

@@ -144,7 +144,7 @@ pub fn arrange(
 }
 
 /// [`arrange`] leaving out the rows in `except` (finished agents folded
-/// into the Finished list, ADR 0193) without copying the rest. A left-out
+/// into the Finished list, ADR 0194) without copying the rest. A left-out
 /// row's live descendants never exist (it folds only with all of them).
 pub fn arrange_except(
     rows: &[AgentRow],

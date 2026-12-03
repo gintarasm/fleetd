@@ -1,4 +1,4 @@
-//! Finished agents (issue #317, ADR 0193): how an ended agent finished,
+//! Finished agents (issue #317, ADR 0194): how an ended agent finished,
 //! whether it folds out of the sidebar tree into the group's Finished
 //! list, and that list's entries. Plain data, no gpui.
 
@@ -225,7 +225,7 @@ impl<'a> Folds<'a> {
     }
 
     /// How many of each live agent's children folded away and are still
-    /// within [`KEEP_MS`]: the count its graph card shows (ADR 0193).
+    /// within [`KEEP_MS`]: the count its graph card shows (ADR 0194).
     pub fn finished_children(&self, now_ms: i64) -> HashMap<u64, usize> {
         let mut out = HashMap::new();
         for top in self.tops(&|_| true, now_ms) {
@@ -258,7 +258,7 @@ pub struct FinishedEntry {
     pub open: bool,
 }
 
-/// The Finished list of one sidebar group (ADR 0193): the folded agents,
+/// The Finished list of one sidebar group (ADR 0194): the folded agents,
 /// each under the live agent that spawned it (its owner), newest first.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FinishedList {

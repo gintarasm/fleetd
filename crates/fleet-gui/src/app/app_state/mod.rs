@@ -197,7 +197,7 @@ pub struct AppState {
     pub(super) exit_toasts: ExitToasts,
     /// Removes the oldest exit toast when its time is up (no ticking).
     exit_expiry: Option<Task<()>>,
-    /// Cleanly finished agents whose panes close, and when (ADR 0193).
+    /// Cleanly finished agents whose panes close, and when (ADR 0194).
     finished_to_close: Vec<(u64, Instant)>,
     finished_close: Option<Task<()>>,
     /// The agent whose success is being celebrated, and since when.

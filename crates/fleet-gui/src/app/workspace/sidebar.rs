@@ -271,7 +271,7 @@ impl Workspace {
             if let Some((_, above)) = self.folded_group_of(from, &groups, cx) {
                 steps.insert(above, from);
             } else if let Some(at) = self.drawn_ancestor(from, &order, cx) {
-                // A finished agent folded into the list (ADR 0193): step
+                // A finished agent folded into the list (ADR 0194): step
                 // from just under the agent that spawned it.
                 steps.insert(at + 1, from);
             }
@@ -416,7 +416,7 @@ impl Workspace {
             .update(cx, |a, cx| a.toggle_disclosure(id, open_now, cx));
     }
 
-    /// A group's Finished header: opens or closes its list (ADR 0193).
+    /// A group's Finished header: opens or closes its list (ADR 0194).
     pub(crate) fn toggle_finished(&mut self, title: &str, cx: &mut Context<Self>) {
         self.app.update(cx, |a, cx| a.toggle_finished(title, cx));
     }

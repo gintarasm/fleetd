@@ -1,4 +1,4 @@
-//! Finished agents (issue #317, ADR 0193).
+//! Finished agents (issue #317, ADR 0194).
 
 use super::*;
 use crate::app::app_state::CLOSE_GRACE;

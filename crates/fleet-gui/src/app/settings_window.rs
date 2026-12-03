@@ -1508,7 +1508,7 @@ impl SettingsWindow {
                 setting_row("connection", "fleetd", target, theme)
                     .hint("Where agents run; Change… opens the Connect sheet"),
             );
-        // Finished agents (ADR 0193).
+        // Finished agents (ADR 0194).
         let finished = setting_group("agents-finished", theme)
             .title("Finished agents")
             .row(self.switch_row(

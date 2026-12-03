@@ -237,14 +237,14 @@ pub struct SidebarGroup {
     pub agents: Vec<AgentRow>,
     /// How each of `agents` sits in the tree.
     pub layout: Vec<RowLayout>,
-    /// The agents folded out of the tree (ADR 0193); empty while a filter
+    /// The agents folded out of the tree (ADR 0194); empty while a filter
     /// is set or the group is collapsed.
     pub finished: FinishedList,
     /// Its Finished list is open.
     pub finished_open: bool,
 }
 
-/// What decides which agents fold into a group's Finished list (ADR 0193).
+/// What decides which agents fold into a group's Finished list (ADR 0194).
 #[derive(Clone, Copy)]
 pub struct Finishing<'a> {
     pub prefs: FinishedPrefs,
@@ -305,7 +305,7 @@ pub fn sidebar_groups(
 /// [`sidebar_groups`] for `groups` already made, as
 /// [`group_agents_by`] groups by folder or repository (ADR 0085). Without
 /// a filter, finished agents fold into each group's Finished list as
-/// `finishing` says (ADR 0193); a filter shows every match in the tree.
+/// `finishing` says (ADR 0194); a filter shows every match in the tree.
 #[allow(clippy::too_many_arguments)]
 pub fn narrow_groups(
     groups: Vec<Group>,
@@ -318,7 +318,7 @@ pub fn narrow_groups(
     finishing: Finishing<'_>,
 ) -> Vec<SidebarGroup> {
     // What folds is decided over every agent shown, and a top entry goes
-    // to its owner's group (ADR 0193), so a worktree child's finish is
+    // to its owner's group (ADR 0194), so a worktree child's finish is
     // listed under its supervisor's group.
     let folds = if filter.is_active() {
         Folds::with(&[], Default::default())

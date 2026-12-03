@@ -1,4 +1,4 @@
-//! Finished agents (issue #317, ADR 0193): what folds into the sidebar's
+//! Finished agents (issue #317, ADR 0194): what folds into the sidebar's
 //! Finished lists, dismissing a badged finish, quiet exits and closing
 //! the panes of cleanly finished agents.
 

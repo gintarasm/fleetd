@@ -103,13 +103,13 @@ pub struct GuiConfig {
     /// a notice naming the agent (ADR 0168). Reading it is never allowed.
     pub agent_clipboard: bool,
     /// Finished agents fold out of the sidebar tree into its Finished list
-    /// (ADR 0193).
+    /// (ADR 0194).
     pub fold_finished: bool,
     /// A failed or unreported finish keeps its row, badged, until
-    /// dismissed (ADR 0193).
+    /// dismissed (ADR 0194).
     pub keep_failed: bool,
     /// Panes of cleanly finished agents close after a short grace
-    /// (ADR 0193).
+    /// (ADR 0194).
     pub close_finished_panes: bool,
 }
 

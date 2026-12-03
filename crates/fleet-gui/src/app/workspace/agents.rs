@@ -213,7 +213,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Dismisses a failed or unreported finish (ADR 0193).
+    /// Dismisses a failed or unreported finish (ADR 0194).
     pub(super) fn dismiss_finished(
         &mut self,
         action: &DismissFinished,

@@ -81,7 +81,7 @@ pub struct GraphView {
     app: Entity<AppState>,
     focus: FocusHandle,
     pub(super) filter: Entity<TextField>,
-    /// Each agent's children folded away as finished (ADR 0193).
+    /// Each agent's children folded away as finished (ADR 0194).
     finished: HashMap<u64, usize>,
     /// Agents whose children are hidden (for the session).
     collapsed: HashSet<u64>,
@@ -188,7 +188,7 @@ impl GraphView {
         let app = self.app.read(cx);
         // A project's view shows its trees only (projects spec §4).
         let mut rows = app.shown_agents().to_vec();
-        // Finished agents fold away here as in the sidebar (ADR 0193):
+        // Finished agents fold away here as in the sidebar (ADR 0194):
         // their parent's card counts them. A typed filter shows them all,
         // as the sidebar's does.
         let query = self.filter.read(cx).text().to_owned();

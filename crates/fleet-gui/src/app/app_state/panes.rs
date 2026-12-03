@@ -375,7 +375,7 @@ impl AppState {
     }
 
     /// Closes `pane` (in whichever tab) because its agent `id` finished
-    /// cleanly (ADR 0193), detaching it as Close Pane does; ⌘⇧T reopens
+    /// cleanly (ADR 0194), detaching it as Close Pane does; ⌘⇧T reopens
     /// it. A tab's last pane stays, empty. False for an unknown pane.
     pub(super) fn close_pane_of_finished(
         &mut self,
