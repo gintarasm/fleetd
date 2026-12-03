@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use fleet_gui::core::glass::GlassChoice;
 use fleet_gui::core::settings::ThemeChoice;
-use fleet_gui::core::snapshot::{self, Snapshot};
+use fleet_gui::core::snapshot;
 
 /// Native client for fleetd.
 #[derive(Parser, Debug)]
@@ -37,8 +37,8 @@ pub struct Cli {
 
 #[cfg(target_os = "macos")]
 impl Cli {
-    fn shot(&self) -> Option<Snapshot> {
-        Some(Snapshot {
+    fn shot(&self) -> Option<snapshot::Snapshot> {
+        Some(snapshot::Snapshot {
             path: self.snapshot.clone()?,
             theme: self.theme,
             glass: self.glass,
