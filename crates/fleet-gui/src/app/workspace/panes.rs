@@ -11,7 +11,6 @@ use crate::app::pane_view::{PaneEvent, PaneView};
 use crate::app::split_chooser::{ChooserEvent, SplitChooserView};
 use crate::core::layout::{Axis, Dir};
 use crate::core::menus::PaneMenuItem;
-use crate::core::question::open_question;
 use crate::core::session::PaneId;
 use crate::core::split_chooser::{ChoiceRow, choice_rows, off_screen_agents};
 use crate::core::zoom::Zoom;
@@ -410,19 +409,18 @@ impl Workspace {
                     self.open_answer(agent_id, window, cx);
                 }
             }
-            PaneEvent::Choose(i) => {
+            PaneEvent::Choose { question, n } => {
                 if let Some(agent_id) = self.app.read(cx).layout().agent(pane) {
-                    let q = self
+                    // The question drawn: fleetd refuses a stale id.
+                    let choice = self
                         .app
                         .read(cx)
-                        .agents
-                        .iter()
-                        .find(|r| r.info.id == agent_id)
-                        .and_then(|r| open_question(&r.info));
-                    if let Some(q) = q
-                        && let Some(choice) = q.choices.get(i)
-                    {
-                        self.answer_with(agent_id, q.id, choice.clone(), cx);
+                        .question_of(agent_id)
+                        .filter(|q| q.id == question)
+                        .and_then(|q| q.choices.get(n))
+                        .map(|c| c.label.to_string());
+                    if let Some(choice) = choice {
+                        self.answer_with(agent_id, question, choice, cx);
                     }
                 }
             }

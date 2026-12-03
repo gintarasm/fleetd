@@ -15,14 +15,14 @@ use crate::app::action_sheet::{self};
 use crate::app::controls;
 use crate::app::controls::{ButtonKind, appear, button};
 use crate::app::keymap::{
-    CollapseAllGroups, ExpandAllGroups, GroupByFolder, GroupByRepo, PeekFocused, ShowAll,
-    ShowExited, ShowNeedsYou, ShowRunning,
+    AnswerChoice, CopyLastOutput, FocusDown, FocusLeft, FocusPane1, FocusPane2, FocusPane3,
+    FocusPane4, FocusRight, FocusUp, NextAgent, NextNeedsYou, OpenOutput, PreviousAgent,
+    ReplyToQuestion, SaveOutput, ShowShortcuts, SplitDown, SplitRight, ToggleGraph,
+    WORKSPACE_CONTEXT, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::app::keymap::{
-    CopyLastOutput, FocusDown, FocusLeft, FocusPane1, FocusPane2, FocusPane3, FocusPane4,
-    FocusRight, FocusUp, NextAgent, NextNeedsYou, OpenOutput, PreviousAgent, SaveOutput,
-    ShowShortcuts, SplitDown, SplitRight, ToggleGraph, WORKSPACE_CONTEXT, ZoomIn, ZoomOut,
-    ZoomReset,
+    CollapseAllGroups, ExpandAllGroups, GroupByFolder, GroupByRepo, PeekFocused, ShowAll,
+    ShowExited, ShowNeedsYou, ShowRunning,
 };
 use crate::app::keymap::{EditProjects, NewProject, SwitchProject};
 use crate::app::kill_sheet::{self};
@@ -494,6 +494,9 @@ impl Render for Workspace {
             pending,
             fresh: &fresh,
             role_chips: app.role_chips(),
+            questions: app.questions(),
+            answered: app.answered(),
+            expanded: &self.expanded_questions,
             finished_prefs: app.config().finished_prefs(),
             dismissed: app.finishing(0).dismissed,
         };
@@ -900,6 +903,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::send_to_agents))
             .on_action(cx.listener(Self::search_all_agents))
             .on_action(cx.listener(|this, _: &NextNeedsYou, w, cx| this.next_needs_you(w, cx)))
+            .on_action(cx.listener(|this, a: &AnswerChoice, w, cx| this.answer_choice(a, w, cx)))
+            .on_action(
+                cx.listener(|this, _: &ReplyToQuestion, w, cx| this.reply_to_question(w, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &SwitchProject, w, cx| this.open_project_picker(w, cx)),
             )

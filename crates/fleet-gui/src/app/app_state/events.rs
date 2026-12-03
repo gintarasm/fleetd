@@ -39,6 +39,8 @@ impl AppState {
                     let before = std::mem::replace(&mut self.agents, rows);
                     self.refresh_role_chips();
                     if !quiet {
+                        // A question changes only with a report.
+                        self.refresh_questions();
                         // Membership only when what it is computed from
                         // changed; ended agents and statuses move badges.
                         if projects::inputs_changed(&before, &self.agents) {
@@ -355,6 +357,7 @@ impl AppState {
         if self.live && self.session.listed() {
             self.agents = self.session.agents();
             self.refresh_role_chips();
+            self.refresh_questions();
             self.refresh_membership();
             crate::app::bench::agents_listed();
             crate::app::snapshot::agents_listed();

@@ -18,6 +18,7 @@ const NOT_IN_MENUS: &[(&str, &str)] = &[
     ("fleet::FocusPane3", "numbered pane key"),
     ("fleet::FocusPane4", "numbered pane key"),
     ("fleet::SelectTab", "numbered tab key (⌥⌘1…⌥⌘9)"),
+    ("fleet::AnswerChoice", "numbered choice key (⌃⌥1…⌃⌥6)"),
 ];
 
 /// The menus, in the menu bar's order.
@@ -88,6 +89,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Send to Agents…", keymap::SendToAgents),
                 MenuItem::action("Next Agent That Needs You", keymap::NextNeedsYou),
+                MenuItem::action("Reply to Question…", keymap::ReplyToQuestion),
                 MenuItem::separator(),
                 MenuItem::action("Remove Exited Agents…", keymap::RemoveExited),
             ],

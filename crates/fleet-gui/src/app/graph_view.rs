@@ -616,9 +616,14 @@ impl GraphView {
         });
         // The open question in place of the last line, and Reply… opening
         // the Answer sheet (ADR 0078): the card's size is fixed, so the
-        // choices are in the sheet.
+        // choices are in the sheet, and the whole text is its tooltip. An
+        // answer on its way shows "Sent" for Reply… (ADR 0190).
+        let sent = c
+            .question_id
+            .is_some_and(|q| self.app.read(cx).answer_sent(id, q).is_some());
         let question = (!compact).then(|| c.question.clone()).flatten().map(|q| {
             let shown = q.clone();
+            let text = SharedString::from(q);
             div()
                 .flex()
                 .flex_row()
@@ -626,16 +631,38 @@ impl GraphView {
                 .gap(size(space::XS))
                 .child(
                     div()
-                        .debug_selector(move || format!("graph-question-{id}-{shown}"))
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(cap)
-                        .line_height(cap_lh)
-                        .text_color(theme.warning)
-                        .child(SharedString::from(q)),
+                        .flex_none()
+                        .w(size(3.))
+                        .h(cap_lh)
+                        .rounded(size(2.))
+                        .bg(theme.warning),
                 )
                 .child(
+                    with_tip(
+                        div().id(("graph-question", id)),
+                        Tip::new(text.clone()),
+                        theme,
+                    )
+                    .debug_selector(move || format!("graph-question-{id}-{shown}"))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(cap)
+                    .line_height(cap_lh)
+                    .text_color(theme.text)
+                    .child(text),
+                )
+                .child(if sent {
+                    div()
+                        .id(("graph-sent", id))
+                        .debug_selector(move || format!("graph-sent-{id}"))
+                        .flex_none()
+                        .px(size(space::XS))
+                        .text_size(cap)
+                        .line_height(cap_lh)
+                        .text_color(theme.secondary)
+                        .child("✓ Sent")
+                } else {
                     div()
                         .id(("graph-reply", id))
                         .debug_selector(move || format!("graph-reply-{id}"))
@@ -655,8 +682,8 @@ impl GraphView {
                             this.selected = Some(id);
                             cx.emit(GraphEvent::Answer(id));
                             cx.stop_propagation();
-                        })),
-                )
+                        }))
+                })
         });
         let hidden = c.hidden.map(|h| {
             let tip = Tip::keyed(format!("{h} hidden"), ToggleChildren);

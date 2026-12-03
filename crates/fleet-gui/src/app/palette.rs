@@ -8,20 +8,20 @@
 use gpui::{Action, Window};
 
 use super::keymap::{
+    AnswerChoice, ClearScrollback, ClosePane, CloseTab, Copy, CopyLastOutput, DuplicatePane,
+    EditLabelsPane, Find, FindNext, FindPrevious, FocusDown, FocusFilter, FocusLeft, FocusPane1,
+    FocusPane2, FocusPane3, FocusPane4, FocusRight, FocusUp, InstallSkill, KillPane, KillSelected,
+    NewAgent, NewTab, NewTerminal, NextAgent, NextNeedsYou, NextTab, OpenOutput, OpenSettings,
+    Paste, PrevTab, PreviousAgent, Quit, RemoveExited, RemovePane, RemoveSelected, RenamePane,
+    ReopenClosedPane, ReplyToQuestion, RestartPane, RestartSelected, SaveAsRole, SaveOutput,
+    ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SearchAllAgents, SelectAll,
+    SelectTab, SendToAgents, ShowShortcuts, SplitDown, SplitRight, SwitchFleetd, ToggleGraph,
+    ToggleMaximize, ZoomIn, ZoomOut, ZoomReset,
+};
+use super::keymap::{
     ArchiveWorktree, CollapseAllGroups, EditProjects, ExpandAllGroups, GroupByFolder, GroupByRepo,
     NewProject, PeekFocused, RunAction, ShowAll, ShowChanges, ShowExited, ShowNeedsYou,
     ShowRunning, SwitchProject,
-};
-use super::keymap::{
-    ClearScrollback, ClosePane, CloseTab, Copy, CopyLastOutput, DuplicatePane, EditLabelsPane,
-    Find, FindNext, FindPrevious, FocusDown, FocusFilter, FocusLeft, FocusPane1, FocusPane2,
-    FocusPane3, FocusPane4, FocusRight, FocusUp, InstallSkill, KillPane, KillSelected, NewAgent,
-    NewTab, NewTerminal, NextAgent, NextNeedsYou, NextTab, OpenOutput, OpenSettings, Paste,
-    PrevTab, PreviousAgent, Quit, RemoveExited, RemovePane, RemoveSelected, RenamePane,
-    ReopenClosedPane, RestartPane, RestartSelected, SaveAsRole, SaveOutput, ScrollPageDown,
-    ScrollPageUp, ScrollToBottom, ScrollToTop, SearchAllAgents, SelectAll, SelectTab, SendToAgents,
-    ShowShortcuts, SplitDown, SplitRight, SwitchFleetd, ToggleGraph, ToggleMaximize, ZoomIn,
-    ZoomOut, ZoomReset,
 };
 use crate::core::palette::{Command, Mods, shortcut_text};
 
@@ -90,6 +90,8 @@ pub fn command_action(c: Command) -> Box<dyn Action> {
         Command::FocusPane4 => Box::new(FocusPane4),
         Command::NextAgent => Box::new(NextAgent),
         Command::NextNeedsYou => Box::new(NextNeedsYou),
+        Command::AnswerChoice(number) => Box::new(AnswerChoice { number }),
+        Command::ReplyToQuestion => Box::new(ReplyToQuestion),
         Command::PreviousAgent => Box::new(PreviousAgent),
         Command::FocusFilter => Box::new(FocusFilter),
         Command::NewTab => Box::new(NewTab),

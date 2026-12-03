@@ -77,12 +77,13 @@ impl RowLayout {
 }
 
 /// How much a status asks for the user, for what a folded parent shows:
-/// needs you, then failed, working, idle, done.
+/// needs you, then failed, working, waiting (calm, ADR 0195), idle, done.
 pub fn urgency(status: AgentStatus) -> u8 {
     match status {
-        AgentStatus::NeedsYou => 4,
-        AgentStatus::Failed => 3,
-        AgentStatus::Working => 2,
+        AgentStatus::NeedsYou => 5,
+        AgentStatus::Failed => 4,
+        AgentStatus::Working => 3,
+        AgentStatus::Waiting => 2,
         AgentStatus::Idle => 1,
         AgentStatus::Done => 0,
     }

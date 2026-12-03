@@ -2,6 +2,8 @@
 
 **Status:** accepted · 2026-11-17 (issue #108, M3 workstream G)
 
+**Amended by:** [0190](0190-gui-question-ui.md) (the GUI's question block, answered state, keys).
+
 **Builds on:** [0034](0034-agent-communication.md) §5, [0072](0072-agent-identity-by-session.md) (callers, scope), [0075](0075-fleet-report-and-inferred-status.md) (reports), [0076](0076-mailbox-exit-reports-wait.md) (mailboxes; `question`/`answer` were reserved there), the M3 spec §5. The spec's decisions (a question is a `question` message to the user with a copy to the parent, the agent is "needs you" while it is open, `fleet answer` is the user's, the answer is the only trusted kind, with a copy to the parent) are not repeated; this records what it left to the builder.
 
 ## Decision

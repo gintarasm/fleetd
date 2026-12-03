@@ -50,6 +50,10 @@ pub struct AnswerSheet {
 /// What an Answer sheet shows once its question closed.
 pub const QUESTION_CLOSED: &str = "Question closed; answer not sent.";
 
+/// What an Answer sheet shows when an answer to its question is already
+/// on its way (from a choice on the row or pane, ADR 0190).
+pub const ALREADY_SENT: &str = "An answer to this question is already on its way.";
+
 impl EventEmitter<AnswerEvent> for AnswerSheet {}
 
 impl AnswerSheet {

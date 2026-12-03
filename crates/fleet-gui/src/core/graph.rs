@@ -177,6 +177,8 @@ pub struct CardContent {
     /// The open question's text (ADR 0078): shown in place of the last
     /// line, with a Reply… button.
     pub question: Option<String>,
+    /// Its id, to show an answer on its way (ADR 0190).
+    pub question_id: Option<u64>,
 }
 
 /// The card of `row`; `children` is its shown child count when collapsed.
@@ -213,6 +215,7 @@ pub fn card_content(
             1 => "1 child".to_owned(),
             n => format!("{n} children"),
         }),
+        question_id: open_question(&row.info).map(|q| q.id),
         question: open_question(&row.info).map(|q| q.text),
         finished: None,
     }
@@ -425,6 +428,7 @@ mod tests {
         });
         let asked = card_content(&r, "a".into(), "~".into(), None, None, 0);
         assert_eq!(asked.question.as_deref(), Some("Which?"));
+        assert_eq!(asked.question_id, Some(1));
     }
 
     #[test]
