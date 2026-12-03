@@ -5,8 +5,8 @@ use gpui::{App, AppContext, Context, PromptButton, PromptLevel, Window};
 
 use super::{Modal, Workspace};
 use crate::app::keymap::{
-    DuplicatePane, EditLabelsPane, Kill, KillPane, KillSelected, Remove, RemoveExited, RemovePane,
-    RemoveSelected, RenamePane, Restart, RestartPane, RestartSelected,
+    DismissFinished, DuplicatePane, EditLabelsPane, Kill, KillPane, KillSelected, Remove,
+    RemoveExited, RemovePane, RemoveSelected, RenamePane, Restart, RestartPane, RestartSelected,
 };
 use crate::app::kill_sheet::{self, KillSheet};
 use crate::app::output;
@@ -211,6 +211,17 @@ impl Workspace {
         let id = action.agent_id;
         self.app.update(cx, |a, _| a.restart(id));
         cx.notify();
+    }
+
+    /// Dismisses a failed or unreported finish (ADR 0194).
+    pub(super) fn dismiss_finished(
+        &mut self,
+        action: &DismissFinished,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = action.agent_id;
+        self.app.update(cx, |a, cx| a.dismiss_finished(id, cx));
     }
 
     /// Forgets an ended agent from the row menu: no confirmation.

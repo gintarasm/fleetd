@@ -51,7 +51,9 @@ impl AppState {
                     self.refresh_project_rows();
                     if self.live {
                         let exited = feedback::newly_exited(&before, &self.agents);
+                        let ids: Vec<u64> = exited.iter().map(|n| n.agent_id).collect();
                         self.show_exits(exited, cx);
+                        self.close_finished_later(&ids, cx);
                     }
                     let agents = &self.agents;
                     self.bells

@@ -733,7 +733,7 @@ fn gui_config_fields() -> &'static [&'static str] {
 fn every_gui_config_field_has_a_control(cx: &mut TestAppContext) {
     const LEFT_OUT: [&str; 1] = ["presets"];
     // The field, the section that shows it, and its row.
-    const CONTROLS: [(&str, &str, &str); 20] = [
+    const CONTROLS: [(&str, &str, &str); 23] = [
         ("confirm_kill", "General", "confirm-kill"),
         ("notifications", "General", "notifications"),
         ("celebrate", "General", "celebrate"),
@@ -753,6 +753,9 @@ fn every_gui_config_field_has_a_control(cx: &mut TestAppContext) {
         ("default_dir", "Agents", "default-folder"),
         ("editor", "Agents", "editor"),
         ("connection", "Agents", "connection"),
+        ("fold_finished", "Agents", "fold-finished"),
+        ("keep_failed", "Agents", "keep-failed"),
+        ("close_finished_panes", "Agents", "close-finished-panes"),
         ("presets", "", ""),
     ];
     let fields = gui_config_fields();

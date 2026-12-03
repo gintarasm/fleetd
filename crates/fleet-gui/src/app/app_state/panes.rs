@@ -375,6 +375,34 @@ impl AppState {
         })
     }
 
+    /// Closes `pane` (in whichever tab) because its agent `id` finished
+    /// cleanly (ADR 0194), detaching it as Close Pane does; ⌘⇧T reopens
+    /// it. A tab's last pane stays, empty. False for an unknown pane.
+    pub(super) fn close_pane_of_finished(
+        &mut self,
+        pane: PaneId,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(next) = self.tabs.close_pane(pane) else {
+            return false;
+        };
+        self.closed.push(id);
+        if self.diff_panes.remove(&pane).is_none() {
+            self.session.close_pane(pane);
+        }
+        self.panes.remove(&pane);
+        if self.maximized == Some(pane) {
+            self.maximized = None;
+        }
+        self.forget_pending(pane);
+        if next == pane {
+            // A tab's last pane: a fresh, empty connection in its place.
+            self.open(pane, None, cx);
+        }
+        true
+    }
+
     /// Drops what was on its way into `pane`.
     fn forget_pending(&mut self, pane: PaneId) {
         self.pane_sync.forget(pane);

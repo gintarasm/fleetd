@@ -13,6 +13,7 @@ pub mod drop_paste;
 pub mod ended;
 pub mod feedback;
 pub mod find;
+pub mod finished;
 pub mod fuzzy;
 pub mod git;
 pub mod glass;

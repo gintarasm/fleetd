@@ -104,17 +104,23 @@ impl AppState {
     }
 
     /// Agents that exited just now: a toast each (with Restart), and the
-    /// celebration for a success when it is turned on. Toasts whose agent
-    /// was restarted or removed meanwhile go.
+    /// celebration for a success when it is turned on. A clean finish (a
+    /// done report, ADR 0194) is quiet: no toast. Toasts whose agent was
+    /// restarted or removed meanwhile go.
     pub(super) fn show_exits(&mut self, exited: Vec<ExitNote>, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let mut changed = !exited.is_empty();
+        let mut changed = false;
         for note in exited {
             if feedback::celebrates(self.config.celebrate, &note) {
                 crate::app::native::play_sound(crate::app::native::CELEBRATION_SOUND);
                 self.celebrating = Some((note.agent_id, now));
+                changed = true;
+            }
+            if self.finish(note.agent_id) == Some(crate::core::finished::Finish::Clean) {
+                continue;
             }
             self.exit_toasts.push(note, now);
+            changed = true;
         }
         changed |= self.exit_toasts.prune(&self.agents, now);
         if changed {

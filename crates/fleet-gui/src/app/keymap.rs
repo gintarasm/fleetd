@@ -137,6 +137,14 @@ pub struct Remove {
     pub agent_id: u64,
 }
 
+/// Dismiss a failed or unreported finish: its row folds into the
+/// Finished list (ADR 0194).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = fleet, no_json)]
+pub struct DismissFinished {
+    pub agent_id: u64,
+}
+
 /// Key context of the workspace window.
 pub const WORKSPACE_CONTEXT: &str = "Workspace";
 /// Key context of a terminal pane.
