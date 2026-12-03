@@ -1,42 +1,12 @@
 //! The `fixture` module's core part: one action per thing the host tests
 //! check. Rebuild `../fixture.wasm` with `../build.sh` after a change.
 
-// The bindings wit-bindgen generates.
-#![allow(clippy::too_many_arguments)]
-
-wit_bindgen::generate!({
-    path: "../../../../../wit/fleet-module-core.wit",
-    world: "core",
-});
-
-use fleet::module::host;
-use fleet::module::types::{
-    Agent, AgentState, Caller, ExecRequest, Param, Refused, SpawnRequest, Spawned, TableRow,
-    TableView, TextView, Value, View,
-};
+use fleet_module_sdk::prelude::*;
 
 struct Fixture;
 
 fn str_param<'a>(call: &'a Call, key: &str) -> &'a str {
-    call.params
-        .iter()
-        .find(|p| p.key == key)
-        .and_then(|p| match &p.value {
-            Value::Str(s) => Some(s.as_str()),
-            _ => None,
-        })
-        .unwrap_or("")
-}
-
-fn int_param(call: &Call, key: &str) -> i64 {
-    call.params
-        .iter()
-        .find(|p| p.key == key)
-        .and_then(|p| match &p.value {
-            Value::Int(i) => Some(*i),
-            _ => None,
-        })
-        .unwrap_or(0)
+    call.str(key).unwrap_or("")
 }
 
 fn show(v: &Value) -> String {
@@ -53,15 +23,6 @@ fn show(v: &Value) -> String {
     }
 }
 
-fn error_text(e: &Error) -> String {
-    match e {
-        Error::Forbidden(m) => format!("forbidden: {m}"),
-        Error::Invalid(m) => format!("invalid: {m}"),
-        Error::Failed(m) => format!("failed: {m}"),
-        Error::Cancelled => "cancelled".into(),
-    }
-}
-
 impl Guest for Fixture {
     fn run(call: Call) -> Result<Outcome, Error> {
         match call.action.as_str() {
@@ -70,11 +31,7 @@ impl Guest for Fixture {
                 let mut rows: Vec<TableRow> = call
                     .params
                     .iter()
-                    .map(|p| TableRow {
-                        cells: vec![p.key.clone(), show(&p.value)],
-                        agent_id: None,
-                        path: String::new(),
-                    })
+                    .map(|p| TableRow::new([p.key.clone(), show(&p.value)]))
                     .collect();
                 let caller = match call.caller {
                     Caller::User => "user".to_string(),
@@ -98,17 +55,8 @@ impl Guest for Fixture {
             "outcome" => match str_param(&call, "kind") {
                 "done" => Ok(Outcome::Done("all done".into())),
                 "data" => Ok(Outcome::Data("{\"n\":1}".into())),
-                "text" => Ok(Outcome::View(View::Text(TextView {
-                    title: "t".into(),
-                    text: "hello".into(),
-                }))),
-                "refused" => Ok(Outcome::Refused(Refused {
-                    reason: "dirty".into(),
-                    retry: vec![Param {
-                        key: "force".into(),
-                        value: Value::Flag(true),
-                    }],
-                })),
+                "text" => Ok(Outcome::text("t", "hello")),
+                "refused" => Ok(Outcome::refused("dirty", vec![Param::new("force", true)])),
                 "failed" => Err(Error::Failed("it broke".into())),
                 other => Err(Error::Invalid(format!("no kind {other}"))),
             },
@@ -119,24 +67,16 @@ impl Guest for Fixture {
                 Ok(Outcome::Done("notified".into()))
             }
             "message" => {
-                let agent = int_param(&call, "agent") as u64;
+                let agent = call.int("agent").unwrap_or(0) as u64;
                 host::message(agent, "hi from fixture")?;
                 Ok(Outcome::Done("sent".into()))
             }
             // A host call the guest handles itself when refused.
             "try-exec" => {
-                let req = ExecRequest {
-                    argv: vec![str_param(&call, "program").into()],
-                    cwd: "/".into(),
-                    env: Vec::new(),
-                    clear_env: false,
-                    stdin: None,
-                    timeout_ms: 0,
-                    max_output: 0,
-                };
+                let req = ExecRequest::new([str_param(&call, "program")], "/");
                 let seen = match host::exec(&req) {
                     Ok(out) => format!("ran: {}", String::from_utf8_lossy(&out.stdout)),
-                    Err(e) => format!("guest saw {}", error_text(&e)),
+                    Err(e) => format!("guest saw {}", e.message()),
                 };
                 Ok(Outcome::Done(seen))
             }
@@ -195,4 +135,4 @@ impl Guest for Fixture {
     }
 }
 
-export!(Fixture);
+fleet_module_sdk::export!(Fixture);

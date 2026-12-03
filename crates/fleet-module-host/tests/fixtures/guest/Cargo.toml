@@ -1,4 +1,5 @@
-# The test component of `fleet-module-host` (ADR 0183). Not a workspace
+# The test component of `fleet-module-host` (ADR 0183), built with
+# `fleet-module-sdk`. Not a workspace
 # member: built by `build.sh` for `wasm32-unknown-unknown` and committed
 # as `../fixture.wasm`, so CI needs no wasm toolchain.
 [package]
@@ -13,7 +14,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc"] }
+fleet-module-sdk = { path = "../../../../fleet-module-sdk" }
 
 [profile.release]
 opt-level = "s"

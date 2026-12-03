@@ -1,0 +1,14 @@
+# The Rust SDK for a module's WASM core part (ADR 0183, M5.1 slice 15).
+# A library for guests: fleetd does not depend on it.
+[package]
+name = "fleet-module-sdk"
+version = "0.1.0"
+edition = "2024"
+description = "Write a fleetd module's core part in Rust: the fleet:module@1 bindings (wit-bindgen) plus helpers"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc"] }

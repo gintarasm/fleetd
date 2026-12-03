@@ -1,0 +1,24 @@
+# A module with only a core part (ADR 0180, 0181): its actions run in
+# hello.wasm, built from src/ by build.sh. Rename `hello` everywhere
+# (here, Cargo.toml, build.sh) to your module's name.
+schema = 1
+name = "hello"
+version = "0.1.0"
+api = "fleet:module@1"
+description = "A starting point for a module written in Rust"
+
+[core]
+wasm = "hello.wasm"
+# What the code may do through host calls; the user approves these on
+# install. `storage:own` is for `count`.
+capabilities = ["storage:own"]
+
+[[core.actions]]
+name = "hello.greet"
+description = "Say hello"
+callers = ["user", "agents"]
+params = [{ key = "name", kind = "string", default = "world" }]
+
+[[core.actions]]
+name = "hello.count"
+description = "Count the calls, in the module's storage"
