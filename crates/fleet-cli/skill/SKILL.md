@@ -59,8 +59,9 @@ fitting tool:
 - **`fleet report <working|waiting|done|error> "note"`**: tell your parent
   (or the user, for a root agent) how you are doing. A note is at most 200
   characters. Report `waiting` when blocked (only one with `--question` flags
-  the user), `done` or `error` when your task ends. Your parent also gets an
-  automatic message when you exit or are lost: report results, not exits.
+  the user) and `working` when you resume, `done` or `error` when your task
+  ends. Your parent also gets an automatic message when you exit or are
+  lost: report results, not exits.
 
   ```sh
   fleet report waiting "CI running on the PR"
@@ -198,8 +199,7 @@ is the protocol all roles share:
 - **Limits.** Respect the caps your parent gives you; by default
   3 task agents per supervisor and 2 helpers per task.
 - **Long-running agents** keep a journal file (done, open, who runs what).
-  When your context gets long, bring it up to date and ask (`--question`)
-  to be restarted fresh from it, with its path.
+  When your context gets long, update it and ask (`--question`) to be restarted from it.
 
 ## Work in parallel: worktrees
 

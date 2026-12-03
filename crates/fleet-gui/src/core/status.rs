@@ -121,6 +121,13 @@ pub fn statuses(rows: &[AgentRow], bells: &HashSet<u64>, now_ms: i64) -> HashMap
         .collect()
 }
 
+/// Whether a sidebar row that rang is tinted: not when the agent reported a
+/// calm `waiting`, since agent CLIs ring at the end of every turn
+/// (ADR 0195).
+pub fn bell_tint(rang: bool, status: Option<AgentStatus>) -> bool {
+    rang && status != Some(AgentStatus::Waiting)
+}
+
 /// How many agents need you.
 pub fn needs_you_count(statuses: &HashMap<u64, AgentStatus>) -> usize {
     statuses
@@ -424,6 +431,14 @@ mod tests {
         // A later report closes the question: no stale needs-you.
         let back = reported(quiet, fleet_proto::ReportedState::ReportedWorking);
         assert_eq!(agent_status(&back, false, NOW), Some(AgentStatus::Working));
+    }
+
+    #[test]
+    fn a_calm_wait_row_gets_no_bell_tint() {
+        assert!(bell_tint(true, Some(AgentStatus::NeedsYou)));
+        assert!(bell_tint(true, None));
+        assert!(!bell_tint(true, Some(AgentStatus::Waiting)));
+        assert!(!bell_tint(false, Some(AgentStatus::NeedsYou)));
     }
 
     #[test]
