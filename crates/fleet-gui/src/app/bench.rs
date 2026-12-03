@@ -228,7 +228,7 @@ pub fn window_opened(window: &Window) {
     }
 }
 
-fn raise(window: &Window) {
+pub(super) fn raise(window: &Window) {
     use objc2_app_kit::{NSFloatingWindowLevel, NSView, NSWindowCollectionBehavior};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 

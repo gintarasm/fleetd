@@ -74,6 +74,7 @@ impl AppState {
                     status = true;
                     if self.live {
                         crate::app::bench::agents_listed();
+                        crate::app::snapshot::agents_listed();
                         if self.session.listed() {
                             layout |= self.follow_list(cx);
                         }
@@ -354,6 +355,7 @@ impl AppState {
             self.refresh_role_chips();
             self.refresh_membership();
             crate::app::bench::agents_listed();
+            crate::app::snapshot::agents_listed();
         }
     }
 

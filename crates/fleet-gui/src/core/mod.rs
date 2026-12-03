@@ -54,6 +54,7 @@ pub mod settings;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod sidebar_tree;
+pub mod snapshot;
 pub mod spawn;
 pub mod split_chooser;
 pub mod state;
