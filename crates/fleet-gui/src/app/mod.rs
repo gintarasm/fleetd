@@ -37,6 +37,7 @@ mod send_sheet;
 mod settings_projects;
 mod settings_window;
 mod sidebar_view;
+mod snapshot;
 mod split_chooser;
 mod split_dividers;
 mod status_dot;
@@ -72,6 +73,7 @@ pub use theme::Theme;
 pub use workspace::{Workspace, open_main_window};
 
 use crate::core::config::{GuiConfig, load_config};
+use crate::core::snapshot::Snapshot;
 use crate::core::target::Target;
 
 /// Starts the app. The window opens at once, unconnected; then the startup
@@ -80,10 +82,10 @@ use crate::core::target::Target;
 /// daemon is only ever started from the sheet. Closing the window keeps
 /// the app, the session and every pane attached in the menu bar (no Dock
 /// icon; the status menu reopens it); Quit detaches everything and leaves
-/// the agents running.
-pub fn run(state_dir: PathBuf, target: Option<Target>) {
+/// the agents running. `shot`: `--snapshot` mode (ADR 0193).
+pub fn run(state_dir: PathBuf, target: Option<Target>, shot: Option<Snapshot>) {
     bench::init();
-    let (config, config_error) = match load_config(&state_dir) {
+    let (mut config, config_error) = match load_config(&state_dir) {
         Ok(c) => (c, None),
         Err(e) => {
             let message = format!("{e}; using the default settings");
@@ -91,6 +93,10 @@ pub fn run(state_dir: PathBuf, target: Option<Target>) {
             (GuiConfig::default(), Some(message))
         }
     };
+    if let Some(shot) = shot {
+        shot.apply(&mut config);
+        snapshot::init(shot);
+    }
     // Off the main thread while the app launches.
     fonts::preload(&config.font_family);
     // `--target` beats `[gui] connection`.

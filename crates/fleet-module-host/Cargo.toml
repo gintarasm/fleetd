@@ -1,0 +1,22 @@
+[package]
+name = "fleet-module-host"
+version = "0.1.0"
+edition = "2024"
+description = "Hosts for modules' code (ADR 0183): WASM components on wasmtime and subprocesses over JSON-RPC, behind fleet-module's Module and checked Host"
+
+[lints]
+workspace = true
+
+[dependencies]
+fleet-module = { version = "0.1.0", path = "../fleet-module" }
+fleet-proto = { version = "0.1.0", path = "../fleet-proto" }
+base64 = "0.22.1"
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros", "process", "io-util"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "component-model", "async", "std"] }
+
+[dev-dependencies]
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }

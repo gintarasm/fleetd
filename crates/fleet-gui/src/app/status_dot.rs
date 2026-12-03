@@ -14,6 +14,8 @@ pub fn dot_color(status: AgentStatus, theme: &Theme) -> Hsla {
     match status {
         AgentStatus::Working => theme.accent,
         AgentStatus::NeedsYou => theme.warning,
+        // Blocked, not on you: calm, no attention colour (ADR 0195).
+        AgentStatus::Waiting => theme.secondary,
         AgentStatus::Idle => theme.tertiary,
         AgentStatus::Done => theme.success,
         AgentStatus::Failed => theme.danger,

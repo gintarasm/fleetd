@@ -3,8 +3,23 @@
 //! has run or how an ended one ended.
 
 use fleet_proto::AgentState;
+use fleet_proto::status::{AgentStatus, live_report};
 
 use super::session::AgentRow;
+
+/// The line a row (or graph card) shows under its name for `status`: a
+/// calm `Waiting: <note>` for an agent that reported waiting on something
+/// other than you (ADR 0195), else its last output line ([`preview_line`]).
+pub fn activity_line(row: &AgentRow, status: Option<AgentStatus>) -> String {
+    if status == Some(AgentStatus::Waiting)
+        && let Some(note) = live_report(&row.info)
+            .map(|r| preview_line(&r.message))
+            .filter(|n| !n.is_empty())
+    {
+        return format!("Waiting: {note}");
+    }
+    preview_line(&row.last_line)
+}
 
 /// The row's second line: the last line of `last_line`, with control
 /// characters dropped and runs of whitespace (tabs included) shown as one
@@ -67,6 +82,41 @@ pub fn only_activity_changed(old: &[AgentRow], new: &[AgentRow]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_calm_wait_shows_its_note_instead_of_the_last_line() {
+        use fleet_proto::{AgentInfo, Reported, ReportedState};
+        let mut info = AgentInfo {
+            id: 1,
+            ..Default::default()
+        };
+        info.set_state(AgentState::Running);
+        info.reported = Some(Reported {
+            state: ReportedState::ReportedWaiting.into(),
+            message: "screenshots queued:\tscreen locked".into(),
+            at_unix_ms: 1,
+            question: None,
+        });
+        let mut row = AgentRow {
+            info,
+            last_line: "❯ ".into(),
+            last_output_unix_ms: Some(1),
+        };
+        assert_eq!(
+            super::activity_line(&row, Some(super::AgentStatus::Waiting)),
+            "Waiting: screenshots queued: screen locked"
+        );
+        // Other statuses keep the last line; so does a wait with no note.
+        assert_eq!(
+            super::activity_line(&row, Some(super::AgentStatus::NeedsYou)),
+            "❯"
+        );
+        row.info.reported.as_mut().unwrap().message.clear();
+        assert_eq!(
+            super::activity_line(&row, Some(super::AgentStatus::Waiting)),
+            "❯"
+        );
+    }
+
     use super::*;
     use fleet_proto::AgentInfo;
 

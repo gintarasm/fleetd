@@ -1,0 +1,48 @@
+# projects' manifest (ADR 0180 §6, ADR 0144): a built-in module, native
+# code in fleetd, declared in the same schema as an installed module's
+# module.toml (ADR 0181) and held to it by the same checks.
+schema = 1
+name = "projects"
+# Replaced by this build's version: a built-in ships with fleetd.
+version = "0"
+api = "fleet:module@1"
+description = "Projects: named sets of folders; stamps the project label on spawns"
+
+[core]
+capabilities = ["storage:own", "stamp:project"]
+
+[[core.actions]]
+name = "projects.ls"
+title = "List Projects"
+description = "The projects: names, folders, default folder, former names (as JSON)"
+callers = ["user", "agents"]
+
+[[core.actions]]
+name = "projects.new"
+title = "New Project"
+description = "Makes a project from one or more folders"
+params = [
+  { key = "name", title = "Name", kind = "string", required = true, help = "1–40 characters of a-z, 0-9 and -" },
+  { key = "folders", title = "Folders", kind = "argv", required = true, help = "1–20 folders (absolute or ~/…), usually repository roots" },
+  { key = "default_folder", title = "Default Folder", kind = "string", help = "Where a new agent starts: one of the folders (else the first)" },
+]
+
+[[core.actions]]
+name = "projects.edit"
+title = "Edit Project"
+description = "Changes a project's folders, default folder or name (the old name keeps working)"
+params = [
+  { key = "name", title = "Name", kind = "string", required = true, help = "The project to change" },
+  { key = "folders", title = "Folders", kind = "argv", help = "1–20 folders (absolute or ~/…), usually repository roots" },
+  { key = "default_folder", title = "Default Folder", kind = "string", help = "One of the folders; empty for none" },
+  { key = "rename_to", title = "Rename To", kind = "string", help = "1–40 characters of a-z, 0-9 and -" },
+]
+
+[[core.actions]]
+name = "projects.delete"
+title = "Delete Project"
+description = "Forgets a project; its agents and files are not touched"
+destructive = true
+params = [
+  { key = "name", title = "Name", kind = "string", required = true, help = "The project to delete" },
+]

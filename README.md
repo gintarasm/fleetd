@@ -301,6 +301,7 @@ fleet report waiting "need a design decision" --question "REST or gRPC?" --choic
 
 - A report stands until the agent reports again; nothing expires it. It counts only while the agent runs: an ended agent shows how it ended. A restarted agent starts with no report. A report is stored, so it survives a daemon restart.
 - Each change is also posted to the agent's parent as one `status` message (see the mailbox below), so a parent can `fleet wait` for it.
+- **`waiting` alone is calm.** In the GUI a plain `waiting` (CI, a child, a locked screen) shows as "Waiting: <note>" with a quiet dot: no Dock badge, no notification. Only a `waiting` with `--question` is "needs you"; `--choice` is optional ([0195](docs/decisions/0195-waiting-vs-needs-you.md)).
 - **Without a report**, the GUI and `fleet wait` guess: an agent that has been silent for 30 s with a last line that looks like a prompt is `waiting (inferred)`. A report always wins over the guess. The daemon checks this every 5 s, only while agents run. Design: [0075](docs/decisions/0075-fleet-report-and-inferred-status.md), [0088](docs/decisions/0088-inferred-waiting-sweep.md).
 
 #### Questions
@@ -552,6 +553,10 @@ fleet action run git-worktree.new-agent slug=try-it -- claude
 
 `run <workflow>.<action> [key=value]… [-- argv…] [--json]`: a bare key sets a bool, `labels=k=v` repeats, durations take `ms`, `s`, `m` or `h`, and the words after `--` fill the action's `argv` param. Tables print as aligned columns and diffs as unified diffs. Exit 0 on success, 1 when refused, 3 when forbidden. `fleet action ls --json` shows each action's params.
 
+### Actions as MCP tools: `fleet mcp`
+
+`fleet mcp` is a stdio MCP server that offers the actions agents may call (those whose callers include agents) as tools, one tool per action, named as the action (`projects.ls`, `git-worktree.new-agent`). Add it to an agent's MCP config, for example `claude mcp add fleet -e 'FLEET_AGENT_TOKEN=${FLEET_AGENT_TOKEN}' -- fleet mcp` (pass the token through: a client that starts servers outside the agent's session with a scrubbed env would otherwise make it the user's). It runs as the agent that starts it, so a tool call is that agent's `fleet action run`: its scope, quotas and role apply, and a refusal or `forbidden:` comes back as a tool error. User-only actions are never tools, and user-only params are left out of each tool's schema ([ADR 0188](docs/decisions/0188-fleet-mcp.md)).
+
 ### Run a program or read a file on the node: `fleet node` (user only)
 
 ```sh
@@ -680,6 +685,16 @@ The bundle holds `fleet-gui`, plus `fleetd` and `fleet` as siblings, so "Start f
 
 The bundle is unsigned. A copy that was downloaded (quarantined) is blocked by Gatekeeper on first open: right-click it and choose Open, or run `xattr -d com.apple.quarantine fleetd.app`. A bundle you built yourself is not quarantined. `scripts/bundle-macos.sh --icon-only` regenerates `assets/logo/fleetd.icns` (macOS 13–15) from `assets/logo/fleetd-icon.svg`; on macOS 26 the icon comes from `assets/logo/fleetd.icon`, compiled with Xcode 26's `actool` while bundling ([ADR 0104](docs/decisions/0104-macos-app-icon.md)).
 
+### Screenshots (for agents)
+
+`scripts/gui-shot.sh` builds the GUI, starts a throwaway fleetd with fixture agents, and saves a PNG of the window, with no Screen Recording prompt, also after a rebuild: the app captures its own window ([ADR 0193](docs/decisions/0193-gui-screenshots-self-capture.md)).
+
+```sh
+scripts/gui-shot.sh --theme dark --glass window --open 1,3 --out /tmp/shots/after.png
+```
+
+`--theme light|dark|system` and `--glass off|window|chrome` apply to that shot only; `--open` shows agents in panes (fixtures: 1 `lead` with child 2 `helper`, 3 `asker` with a question, 4 `done`); `--setup SCRIPT` replaces the fixtures. Shots go to `--out`, by default `$TMPDIR/fleet-gui-shots/`, never into the repository. `--help` has the rest. Underneath it is `fleet-gui --snapshot <png>`.
+
 ### Connecting
 
 On launch the GUI connects to the saved target. If that fails, or nothing is saved and no local daemon answers, a connect sheet offers:
@@ -741,7 +756,7 @@ Agents that spawn agents (see [Agents that spawn agents](#agents-that-spawn-agen
 - A new child (an agent with a parent that appears after you connected) has its row tinted for about 2.5 s, as a notice that an agent spawned an agent.
 
 **Graph view.** ⌘⇧G, the titlebar's graph button or *Show or Hide the Agent Graph* in the palette replaces the sidebar and panes with a full-window graph; the same key goes back. (In a terminal, ⌘⇧G is Find Previous while its find bar is open.)
-- **Cards:** one per agent, with a status dot, name, run time, `program · project`, the last output line and, when collapsed, `N children`. Edges run from parent to child. Cards sit in a box for the machine and one for each project (the `project` label, else the git root of the working directory, else the directory). Ended cards are dimmed. A card that needs you has the warning colour; the accent marks the selected card.
+- **Cards:** one per agent, with a status dot, name, run time, `program · project`, the last output line ("Waiting: <note>" for a calm wait) and, when collapsed, `N children`. Edges run from parent to child. Cards sit in a box for the machine and one for each project (the `project` label, else the git root of the working directory, else the directory). Ended cards are dimmed. A card that needs you has the warning colour; the accent marks the selected card.
 - **Status dots:** solid when the agent reported its status or has ended, hollow for a running agent whose status is a guess.
 - **Navigation:** pan by dragging the background or scrolling; zoom 25–200 % with ⌘+, ⌘−, ⌘0, ⌘-scroll or a pinch (below 60 % a card shows only its dot, name and run time). `/` filters by name, program, folder, label, status or id (⏎ returns to the graph, Esc clears, a second Esc gives the keys back).
 

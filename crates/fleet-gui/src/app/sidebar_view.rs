@@ -38,13 +38,13 @@ use crate::core::kill::{AgentButtons, agent_buttons};
 use crate::core::labels::{ChipTarget, chips_that_fit};
 use crate::core::layout::MAX_PANES;
 use crate::core::question::{Answered, ShownQuestion, Surface};
-use crate::core::row_preview::{preview_line, row_meta};
+use crate::core::row_preview::{activity_line, row_meta};
 use crate::core::session::AgentRow;
 use crate::core::sidebar::ended;
 pub use crate::core::sidebar::program_name;
 use crate::core::sidebar::{SidebarGroup, StatusFilter, label_chips, program_and_id};
 use crate::core::sidebar_tree::{Disclosure, RowLayout};
-use crate::core::status::{AgentStatus, dot_fill};
+use crate::core::status::{AgentStatus, bell_tint, dot_fill};
 use crate::core::style::{chrome, radius, space, text};
 
 /// The state mark of a row: ● running, ○ exited `✕code`, `?` lost.
@@ -599,8 +599,8 @@ fn render_tab(
             .into_any_element(),
     };
     let meta = row_meta(row, data.now_ms);
-    let preview = preview_line(&row.last_line);
-    let rang = data.bells.contains(&id);
+    let preview = activity_line(row, status);
+    let rang = bell_tint(data.bells.contains(&id), status);
     let fresh = data.fresh.get(&id).copied().filter(|f| *f > 0.0);
     let picked = data.selected.contains(&id);
     let buttons: Vec<RowButton> = match agent_buttons(true, ended(row)) {

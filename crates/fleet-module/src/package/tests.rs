@@ -505,6 +505,26 @@ fn wasm_and_command_are_exclusive_and_paths_stay_in_the_package() {
     }
 }
 
+/// A bare `command` program is looked up on `PATH`, so the approval must
+/// name it (ADR 0184): it needs `exec:<program>`, as a `run` action does.
+#[test]
+fn a_bare_command_program_needs_its_exec_capability() {
+    refused(
+        &with_header("[core]\ncommand = [\"python3\", \"core.py\"]"),
+        &["command", "python3", "exec:python3"],
+    );
+    let ok = parse(&with_header(
+        "[core]\ncommand = [\"python3\", \"core.py\"]\ncapabilities = [\"exec:python3\"]",
+    ))
+    .unwrap();
+    assert_eq!(
+        ok.core.code,
+        Code::Command(vec!["python3".into(), "core.py".into()])
+    );
+    // A program in the package is named by the package's hash instead.
+    parse(&with_header("[core]\ncommand = [\"./core.py\"]")).unwrap();
+}
+
 #[test]
 fn timers_take_an_interval_or_a_cron_and_need_code() {
     let timer = |body: &str| {
@@ -706,7 +726,12 @@ fn paths_name_files_and_programs_are_not_empty() {
             &["command"],
         );
     }
-    assert!(parse(&with_header("[core]\ncommand = [\"python3\", \"core.py\"]")).is_ok());
+    assert!(
+        parse(&with_header(
+            "[core]\ncommand = [\"python3\", \"core.py\"]\ncapabilities = [\"exec:python3\"]"
+        ))
+        .is_ok()
+    );
 }
 
 #[test]

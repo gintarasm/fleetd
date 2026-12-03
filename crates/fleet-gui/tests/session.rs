@@ -291,11 +291,12 @@ fn sidebar_follows_an_agents_report() {
             .and_then(|r| r.info.reported.clone())
             .is_some_and(|r| r.message == "need a review")
     });
-    // Its status is the reported one, drawn solid.
+    // Its status is the reported one: a `waiting` with no question is
+    // a calm wait, not needs-you (ADR 0195).
     let row = s.agents().into_iter().find(|r| r.info.id == id).unwrap();
     assert_eq!(
         fleet_gui::core::status::agent_status(&row, false, i64::MAX / 2),
-        Some(fleet_gui::core::status::AgentStatus::NeedsYou)
+        Some(fleet_gui::core::status::AgentStatus::Waiting)
     );
     s.shutdown();
 }

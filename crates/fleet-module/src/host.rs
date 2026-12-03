@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use fleet_proto::{AgentInfo, Forgotten, SpawnAgent};
+use fleet_proto::action_result::Outcome;
+use fleet_proto::{AgentInfo, Forgotten, RunAction, SpawnAgent};
 
 use crate::error::ActionError;
 use crate::params::Params;
@@ -145,6 +146,33 @@ pub trait Host: Send + Sync {
     fn settings(&self) -> BoxFuture<'_, HostResult<Params>>;
     /// The module's own storage (capability `storage:own`).
     fn storage(&self) -> &dyn Storage;
+    /// Shows the user a notification (capability `notify`, ADR 0183).
+    /// A host that cannot refuses (the default); fleetd writes it to the
+    /// user's mailbox (ADR 0189).
+    fn notify(&self, title: String, body: String) -> BoxFuture<'_, HostResult<()>> {
+        let _ = (title, body);
+        unsupported("notify")
+    }
+    /// Writes `text` to the mailbox of `agent`, an agent in the caller's
+    /// scope, as `fleet message` does (capability `message`, ADR 0183).
+    /// [`crate::Checked`] refuses an agent [`Host::list_agents`] does not
+    /// list before this is called.
+    fn message(&self, agent: u64, text: String) -> BoxFuture<'_, HostResult<()>> {
+        let _ = (agent, text);
+        unsupported("message")
+    }
+    /// Runs another module's action as the caller, through `RunAction`
+    /// (capability `action:<module>.<action>`, ADR 0183).
+    fn run_action(&self, req: RunAction) -> BoxFuture<'_, HostResult<Outcome>> {
+        let _ = req;
+        unsupported("run-action")
+    }
+}
+
+/// What a host without a call answers.
+fn unsupported<'a, T: Send + 'a>(call: &str) -> BoxFuture<'a, HostResult<T>> {
+    let e = ActionError::failed(format!("{call}: this host does not support it yet"));
+    Box::pin(std::future::ready(Err(e)))
 }
 
 /// A module's key-value storage (ADR 0092: `module_kv`, 64 KiB per
@@ -201,6 +229,15 @@ impl<H: Host + ?Sized> Host for &H {
     }
     fn storage(&self) -> &dyn Storage {
         (**self).storage()
+    }
+    fn notify(&self, title: String, body: String) -> BoxFuture<'_, HostResult<()>> {
+        (**self).notify(title, body)
+    }
+    fn message(&self, agent: u64, text: String) -> BoxFuture<'_, HostResult<()>> {
+        (**self).message(agent, text)
+    }
+    fn run_action(&self, req: RunAction) -> BoxFuture<'_, HostResult<Outcome>> {
+        (**self).run_action(req)
     }
 }
 

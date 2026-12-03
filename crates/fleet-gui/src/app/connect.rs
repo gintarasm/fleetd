@@ -418,6 +418,9 @@ impl ConnectSheet {
                 if bench::active() {
                     bench::connect_failed(reason.as_deref());
                 }
+                if super::snapshot::active() {
+                    super::snapshot::connect_failed(reason.as_deref());
+                }
                 if let Some(r) = &reason {
                     eprintln!("fleet-gui: connect sheet: {r}");
                 } else {
@@ -456,7 +459,7 @@ impl ConnectSheet {
     /// it stays quiet, and a failure exits.
     fn arm_quiet(&mut self, cx: &mut Context<Self>) {
         self.quiet = true;
-        self._quiet_timer = (!bench::active()).then(|| {
+        self._quiet_timer = (!bench::active() && !super::snapshot::active()).then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(STARTUP_QUIET).await;
                 let _ = this.update(cx, |s, cx| {
@@ -740,6 +743,7 @@ pub fn switch_target(target: Target, cx: &mut App) {
     let session = backend.session(&target, ui_tx);
     app.update(cx, |a, cx| a.replace_session(session, ui_rx, target, cx));
     bench::connected(cx);
+    super::snapshot::connected(cx);
 }
 
 /// The launch flow over the open workspace window, waiting for `attempt`.

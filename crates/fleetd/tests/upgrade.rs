@@ -70,7 +70,9 @@ impl Daemon {
             .spawn()
             .expect("spawn fleetd");
         let sock = dir.path().join("fleetd.sock");
-        wait_for("daemon ready", 5, || UnixStream::connect(&sock).is_ok());
+        // A fresh copy's first exec is scanned by macOS, slower for a bigger
+        // binary (fleetd links wasmtime, ADR 0189) and with tests in parallel.
+        wait_for("daemon ready", 30, || UnixStream::connect(&sock).is_ok());
         Daemon { child, dir }
     }
 
@@ -518,7 +520,7 @@ fn force_stop_stops_the_old_daemon_and_takes_over() {
         .unwrap();
     // It serves once the old one is gone: a handshake naming its binary.
     let sock = dir.join("fleetd.sock");
-    wait_for("new daemon", 8, || {
+    wait_for("new daemon", 30, || {
         Connection::unix(&sock, "test").is_ok_and(|c| c.hello().binary.is_some())
     });
     // SAFETY: plain signal to our child.

@@ -50,8 +50,10 @@ use crate::scope;
 use crate::wait;
 
 pub(crate) mod action;
+mod events;
 pub(crate) mod lease;
 mod module;
+pub(crate) mod pane;
 pub(crate) mod role;
 mod stamp;
 
@@ -126,6 +128,9 @@ struct Shared {
     settle: Mutex<()>,
     /// Modules (ADR 0092): the registry, built on first use.
     actions: action::Actions,
+    /// Module events and timers (ADR 0185): none until a loaded module
+    /// subscribes.
+    events: events::Events,
     /// The state folder (`config.toml`'s): user roles are in its `roles/`.
     state_dir: PathBuf,
 }
@@ -207,6 +212,7 @@ impl Server {
                 settle: Mutex::new(()),
                 state_dir: config.parent().map(PathBuf::from).unwrap_or_default(),
                 actions: action::Actions::new(config),
+                events: events::Events::default(),
             }),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         }
@@ -234,6 +240,16 @@ impl Server {
                     reject(&mut writer, "too many connections".into()).await;
                 });
             }
+        }
+    }
+
+    /// Starts module events if an enabled module subscribes (ADR 0185);
+    /// with no module installed, it reads nothing.
+    pub(crate) fn start_module_events(&self) {
+        let (shared, node) = (Arc::clone(&self.shared), Arc::clone(&self.node));
+        let dir = fleet_module::package::install::modules_dir(&shared.state_dir);
+        if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
+            tokio::spawn(async move { events::refresh(&shared, &node).await });
         }
     }
 
@@ -430,6 +446,7 @@ async fn connection(
         role_expected: HashMap::new(),
         spawned_tx,
         actions: action::ConnActions::new(),
+        panes: pane::ConnPanes::default(),
     };
     // Boxed: kept out of every connection's future.
     Box::pin(conn.scope.warm()).await;
@@ -579,6 +596,8 @@ struct Connection {
     spawned_tx: mpsc::UnboundedSender<(u64, Box<AgentInfo>)>,
     /// Running `RunAction`s' limit; cancels them when dropped (ADR 0092).
     actions: action::ConnActions,
+    /// Its terminal panes (ADR 0187), killed when it closes.
+    panes: pane::ConnPanes,
 }
 
 impl Drop for Connection {
@@ -679,6 +698,12 @@ impl Connection {
             }
             Some(request::Kind::Input(_)) if self.shared.stopped.load(Ordering::SeqCst) => Err(()),
             Some(request::Kind::Input(_)) => Ok(None),
+            // As input: never in flight, so never holding off a restart
+            // (ADR 0187); it only queues.
+            Some(request::Kind::PaneInput(_)) if self.shared.stopped.load(Ordering::SeqCst) => {
+                Err(())
+            }
+            Some(request::Kind::PaneInput(_)) => Ok(None),
             // A long poll: not in flight, so it never holds off a restart
             // (which ends the connection, and the wait with it).
             Some(request::Kind::Wait(_)) if self.shared.stopped.load(Ordering::SeqCst) => Err(()),
@@ -745,6 +770,14 @@ impl Connection {
                 })
                 .await)
             }
+            // Module terminal panes (ADR 0187). Boxed: kept out of every
+            // request's future.
+            Some(request::Kind::OpenPane(open)) => {
+                return Box::pin(self.open_pane(req.id, *open)).await;
+            }
+            Some(request::Kind::PaneInput(input)) => self.pane_input(input),
+            Some(request::Kind::PaneResize(r)) => self.pane_resize(r),
+            Some(request::Kind::ClosePane(c)) => self.close_pane(c),
             Some(request::Kind::Resize(r)) => {
                 let conn = self.id;
                 ack(blocking(&self.node, move |n| {
@@ -2077,6 +2110,7 @@ mod tests {
             role_expected: HashMap::new(),
             spawned_tx: mpsc::unbounded_channel().0,
             actions: action::ConnActions::new(),
+            panes: pane::ConnPanes::default(),
         };
         (server, conn, rx)
     }

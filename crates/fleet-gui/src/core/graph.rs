@@ -11,6 +11,7 @@ use fleet_proto::AgentInfo;
 
 use super::ended::{format_run_time, run_time};
 use super::question::open_question;
+use super::row_preview::activity_line;
 use super::session::{AgentRow, PaneId};
 use super::sidebar::{ended, program_name, query_matches, tilde};
 pub use super::status::DotFill;
@@ -199,7 +200,11 @@ pub fn card_content(
         role: super::roles::role_of(&row.info).map(str::to_owned),
         project,
         dot,
-        activity: row.last_line.trim().to_owned(),
+        activity: match dot.map(|d| d.status) {
+            // A calm wait shows its note (ADR 0195).
+            Some(AgentStatus::Waiting) => activity_line(row, Some(AgentStatus::Waiting)),
+            _ => row.last_line.trim().to_owned(),
+        },
         run_time: run_time(row.info.created_unix_ms, until).map(format_run_time),
         ended: is_ended,
         waiting: dot.is_some_and(|d| d.status == AgentStatus::NeedsYou),
@@ -420,6 +425,28 @@ mod tests {
         let asked = card_content(&r, "a".into(), "~".into(), None, None, 0);
         assert_eq!(asked.question.as_deref(), Some("Which?"));
         assert_eq!(asked.question_id, Some(1));
+    }
+
+    #[test]
+    fn a_calm_wait_card_shows_its_note_without_the_accent() {
+        let mut r = row(3, None);
+        r.last_line = "❯".into();
+        r.info.reported = Some(fleet_proto::Reported {
+            state: fleet_proto::ReportedState::ReportedWaiting.into(),
+            message: "CI running".into(),
+            at_unix_ms: 1,
+            question: None,
+        });
+        let c = card_content(
+            &r,
+            "a".into(),
+            "~".into(),
+            Some(AgentStatus::Waiting),
+            None,
+            0,
+        );
+        assert_eq!(c.activity, "Waiting: CI running");
+        assert!(!c.waiting);
     }
 
     #[test]

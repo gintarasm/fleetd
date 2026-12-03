@@ -6,6 +6,10 @@
 //! It is held to everything a native module is: the registry validates
 //! the call (callers, params, scope) and the checked host holds `exec` to
 //! the manifest's `exec:` capabilities.
+//!
+//! Its `pane = [...]` actions are [`Module::panes`] (ADR 0187): the
+//! registry validates them the same way, then fleetd runs the substituted
+//! argv in a terminal pane.
 
 use fleet_proto::action_result::Outcome;
 use fleet_proto::param_value::Value;
@@ -15,14 +19,15 @@ use fleet_proto::{ActionDone, ActionSpec, ParamKind, ParamSpec, TextView, View};
 use super::caps::{Piece, pieces};
 use super::manifest::{ActionRun, Package};
 use crate::error::ActionError;
+use crate::events::Subscriptions;
 use crate::host::{BoxFuture, ExecOutput, ExecRequest, Host};
 use crate::manifest::{Manifest, plain_absolute};
 use crate::params::Params;
-use crate::registry::{ActionCall, ActionOutcome, Module};
+use crate::registry::{ActionCall, ActionOutcome, Module, PaneCommand};
 
-/// A package's manifest-only part as a [`Module`]. It lists only the
-/// `run` actions: `pane` actions wait for terminal panes (slice 11), and
-/// actions without either for the code hosts (slices 5, 6).
+/// A package's manifest-only part as a [`Module`]. It lists the `run`
+/// actions as actions and the `pane` actions as panes; actions with
+/// neither wait for the code hosts (slices 5, 6).
 pub struct ManifestModule {
     package: Package,
 }
@@ -36,18 +41,36 @@ impl ManifestModule {
         &self.package
     }
 
-    /// The `run` argv and spec of action `short`.
-    fn find(&self, short: &str) -> Option<(&ActionSpec, &[String])> {
+    /// The spec and argv of action `short`: its `run` one, or with `pane`
+    /// its `pane` one.
+    fn find(&self, short: &str, pane: bool) -> Option<(&ActionSpec, &[String])> {
         let name = format!("{}.{short}", self.package.name);
         self.package
             .core
             .actions
             .iter()
             .find(|a| a.spec.name == name)
-            .and_then(|a| match &a.run {
-                Some(ActionRun::Run(argv)) => Some((&a.spec, argv.as_slice())),
+            .and_then(|a| match (&a.run, pane) {
+                (Some(ActionRun::Run(argv)), false) | (Some(ActionRun::Pane(argv)), true) => {
+                    Some((&a.spec, argv.as_slice()))
+                }
                 _ => None,
             })
+    }
+
+    /// The specs of its actions that `run` (or with `pane`, open a pane).
+    fn specs(&self, pane: bool) -> Vec<ActionSpec> {
+        self.package
+            .core
+            .actions
+            .iter()
+            .filter(|a| match &a.run {
+                Some(ActionRun::Run(_)) => !pane,
+                Some(ActionRun::Pane(_)) => pane,
+                None => false,
+            })
+            .map(|a| a.spec.clone())
+            .collect()
     }
 }
 
@@ -212,17 +235,45 @@ impl Module for ManifestModule {
     }
 
     fn actions(&self) -> Vec<ActionSpec> {
-        self.package
-            .core
-            .actions
-            .iter()
-            .filter(|a| matches!(a.run, Some(ActionRun::Run(_))))
-            .map(|a| a.spec.clone())
-            .collect()
+        self.specs(false)
+    }
+
+    fn panes(&self) -> Vec<ActionSpec> {
+        self.specs(true)
+    }
+
+    fn pane(&self, call: &ActionCall) -> Result<PaneCommand, ActionError> {
+        let Some((spec, template)) = self.find(&call.action, true) else {
+            return Err(ActionError::invalid(format!(
+                "no pane action {}.{}",
+                self.package.name, call.action
+            )));
+        };
+        let title = if spec.title.is_empty() {
+            spec.name.clone()
+        } else {
+            spec.title.clone()
+        };
+        Ok(PaneCommand {
+            argv: substitute(spec, template, &call.params)?,
+            cwd: cwd_of(&call.cwd, std::env::var("HOME").ok()),
+            title,
+        })
     }
 
     fn settings(&self) -> Vec<ParamSpec> {
         self.package.core.settings.clone()
+    }
+
+    /// None: a manifest-only package has no events or timers (ADR 0181:
+    /// they need code), and nothing here runs a package's code yet, so a
+    /// package never gets an event worker.
+    // TODO(slice 9, ADR 0185): the WASM core's `Module` (#311's
+    // `WasmModule`) returns `package.core.events` and `timers` here and
+    // forwards `Module::handle` to a guest export; #311's world `core`
+    // exports only `run`, so a `handle` export is still to add there.
+    fn subscriptions(&self) -> Subscriptions {
+        Subscriptions::default()
     }
 
     fn run<'a>(
@@ -231,7 +282,7 @@ impl Module for ManifestModule {
         call: ActionCall,
     ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
         Box::pin(async move {
-            let Some((spec, template)) = self.find(&call.action) else {
+            let Some((spec, template)) = self.find(&call.action, false) else {
                 return Err(ActionError::invalid(format!(
                     "no action {}.{}",
                     self.package.name, call.action
@@ -660,5 +711,101 @@ params = [
         };
         assert!(ManifestModule::new(package).actions().is_empty());
         assert!(host.calls().is_empty());
+    }
+
+    async fn open(host: &FakeHost, req: RunAction) -> Result<PaneCommand, ActionError> {
+        let r = Registry::new(vec![module()]).unwrap();
+        r.open_pane(req, CancelFlag::default(), |_| host).await
+    }
+
+    #[tokio::test]
+    async fn pane_actions_are_listed_as_panes_and_open_without_running_anything() {
+        let r = Registry::new(vec![module()]).unwrap();
+        let panes: Vec<_> = r
+            .list_panes(Caller::User)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(panes, ["gh.shell"]);
+        assert!(r.list_panes(Caller::Agent(1)).is_empty());
+        assert!(!r.list(Caller::User).iter().any(|a| a.name == "gh.shell"));
+        let host = FakeHost::new(Caller::User);
+        let got = open(&host, req("gh.shell", &[pod("a b; sh")], "/repo"))
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            PaneCommand {
+                argv: vec![
+                    "kubectl".into(),
+                    "exec".into(),
+                    "-it".into(),
+                    "a b; sh".into(),
+                    "--".into(),
+                    "sh".into()
+                ],
+                cwd: "/repo".into(),
+                title: "gh.shell".into(),
+            }
+        );
+        assert!(host.calls().is_empty(), "opening runs nothing");
+    }
+
+    #[tokio::test]
+    async fn a_pane_is_refused_to_agents_unknown_names_run_actions_and_bad_params() {
+        let agent = FakeHost::new(Caller::Agent(7));
+        let e = open(&agent, req("gh.shell", &[pod("p")], "/r"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ActionError::Forbidden(_)), "{e}");
+        let user = FakeHost::new(Caller::User);
+        for name in ["gh.prs", "gh.nope"] {
+            let e = open(&user, req(name, &[], "/r")).await.unwrap_err();
+            assert!(e.to_string().contains("no pane action"), "{e}");
+        }
+        let e = open(&user, req("gh.shell", &[], "/r")).await.unwrap_err();
+        assert!(matches!(e, ActionError::Invalid(_)), "{e}");
+        assert!(e.to_string().contains("pod"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_pane_action_without_ui_pane_is_refused_at_load() {
+        let text = GH.replace(r#""ui:pane""#, r#""exec:sh""#);
+        let e = super::super::parse(&text, &[LOCAL_NODE]).unwrap_err();
+        assert!(e.contains("ui:pane"), "{e}");
+        // A package built past the loader keeps its run actions, but its
+        // panes are refused when opened.
+        let mut package = super::super::parse(GH, &[LOCAL_NODE]).unwrap();
+        package.core.manifest = Manifest::parse(&["exec:kubectl"]).unwrap();
+        let r = Registry::new(vec![Arc::new(ManifestModule::new(package))]).unwrap();
+        let host = FakeHost::new(Caller::User);
+        let e = r
+            .open_pane(
+                req("gh.shell", &[pod("p")], "/r"),
+                CancelFlag::default(),
+                |_| &host,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ActionError::Forbidden(_)), "{e}");
+        assert!(e.to_string().contains("ui:pane"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_pane_program_outside_exec_is_refused_when_opened() {
+        let mut package = super::super::parse(GH, &[LOCAL_NODE]).unwrap();
+        package.core.manifest = Manifest::parse(&["exec:gh", "ui:pane"]).unwrap();
+        let r = Registry::new(vec![Arc::new(ManifestModule::new(package))]).unwrap();
+        let host = FakeHost::new(Caller::User);
+        let e = r
+            .open_pane(
+                req("gh.shell", &[pod("p")], "/r"),
+                CancelFlag::default(),
+                |_| &host,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ActionError::Forbidden(_)), "{e}");
+        assert!(e.to_string().contains("exec:kubectl"), "{e}");
     }
 }

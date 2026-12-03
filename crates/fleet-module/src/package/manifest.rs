@@ -30,6 +30,13 @@ pub struct Package {
     pub roles: Vec<String>,
 }
 
+impl Package {
+    /// Its actions' specs, in the file's order.
+    pub fn specs(&self) -> Vec<ActionSpec> {
+        self.core.actions.iter().map(|a| a.spec.clone()).collect()
+    }
+}
+
 /// The core part (`[core]`); empty when the file has none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Core {
@@ -54,6 +61,9 @@ pub enum Code {
     /// A subprocess's argv; `argv[0]` with a `/` is relative to the
     /// package folder, else looked up on `PATH`.
     Command(Vec<String>),
+    /// Native Rust in fleetd: a built-in module's (ADR 0180 §6). Only
+    /// [`parse_builtin`] gives it; no `module.toml` can.
+    Native,
 }
 
 /// One `[[core.actions]]`.
@@ -232,6 +242,19 @@ struct RawEvent {
 
 /// Parses and validates `text` (see [`super::parse`]).
 pub fn parse(text: &str, nodes: &[&str]) -> Result<Package, String> {
+    parse_as(text, nodes, false)
+}
+
+/// A built-in module's manifest (ADR 0180 §6): the same schema and checks
+/// as [`parse`], but its core part's code is [`Code::Native`] (so it takes
+/// no `wasm` or `command`), and its version is this build's.
+pub fn parse_builtin(text: &str) -> Result<Package, String> {
+    let mut package = parse_as(text, &[super::LOCAL_NODE], true)?;
+    package.version = env!("CARGO_PKG_VERSION").into();
+    Ok(package)
+}
+
+fn parse_as(text: &str, nodes: &[&str], builtin: bool) -> Result<Package, String> {
     let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
     check_header(&table)?;
     let raw: RawPackage = table.try_into().map_err(|e| e.to_string())?;
@@ -248,7 +271,7 @@ pub fn parse(text: &str, nodes: &[&str]) -> Result<Package, String> {
         check_inside("roles", role)?;
     }
     let core = match raw.core {
-        Some(c) => core(&raw.name, c, nodes)?,
+        Some(c) => core(&raw.name, c, nodes, builtin)?,
         None => Core::default(),
     };
     Ok(Package {
@@ -301,8 +324,10 @@ fn check_inside(what: &str, path: &str) -> Result<(), String> {
     }
 }
 
-fn core(module: &str, raw: RawCore, nodes: &[&str]) -> Result<Core, String> {
+fn core(module: &str, raw: RawCore, nodes: &[&str], builtin: bool) -> Result<Core, String> {
     let code = match (raw.wasm, raw.command) {
+        (None, None) if builtin => Code::Native,
+        _ if builtin => return Err("a built-in's code is native: no wasm or command".into()),
         (Some(_), Some(_)) => return Err("[core] takes wasm or command, not both".into()),
         (Some(w), None) => {
             check_inside("wasm", &w)?;
@@ -323,6 +348,17 @@ fn core(module: &str, raw: RawCore, nodes: &[&str]) -> Result<Core, String> {
     };
     let capabilities: Vec<&str> = raw.capabilities.iter().map(String::as_str).collect();
     let manifest = Manifest::parse(&capabilities)?;
+    // A bare program comes from `PATH`, outside the hashed package, so the
+    // approval names it as a capability (ADR 0184).
+    if let Code::Command(argv) = &code
+        && !argv[0].contains('/')
+        && !manifest.allows_exec(&argv[0])
+    {
+        return Err(format!(
+            "command: {:?} is looked up on PATH, so it needs the capability exec:{}",
+            argv[0], argv[0]
+        ));
+    }
 
     let mut actions = Vec::new();
     let mut names = HashSet::new();

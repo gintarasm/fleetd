@@ -122,7 +122,8 @@ impl AppState {
     /// Writes the saved state if it changed (also at quit). A failure
     /// shows in the error toast, once until a save works again.
     pub fn save_now(&mut self) {
-        if !std::mem::take(&mut self.dirty) {
+        // A `--snapshot` launch saves nothing (ADR 0193).
+        if !std::mem::take(&mut self.dirty) || crate::app::snapshot::active() {
             return;
         }
         match self.gui_state.save(&self.state_dir) {
