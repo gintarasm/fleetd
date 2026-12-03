@@ -14,6 +14,7 @@ mod budget;
 mod convert;
 mod engine;
 mod rpc;
+mod slots;
 mod subprocess;
 mod wasm;
 

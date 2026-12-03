@@ -780,6 +780,9 @@ name = "script.pid"
 [[core.actions]]
 name = "script.message"
 params = [{{ key = "agent", kind = "int", required = true }}]
+
+[[core.actions]]
+name = "script.exit"
 "#
     );
     std::fs::write(dir.join("module.toml"), text).unwrap();
@@ -848,4 +851,54 @@ fn an_installed_subprocess_module_runs_through_fleetd() {
     wait_dead(&pid);
     let e = f.run("script.pid", vec![]).unwrap_err();
     assert!(e.contains("changed since it was installed"), "{e}");
+}
+
+/// ADR 0196: five faults within ten minutes turn an installed module off,
+/// tell the user, and refuse its next call naming why; `fleet module
+/// enable` turns it back on with its faults forgiven.
+#[test]
+fn five_faults_disable_a_module_until_it_is_enabled_again() {
+    let mut f = fixture();
+    let src = f.src.path().join("script");
+    script_package(&src, &[]);
+    f.add_approved(src.to_str().unwrap());
+    for i in 0..5 {
+        let e = f.run("script.exit", vec![]).unwrap_err();
+        assert!(e.contains("script.exit faulted"), "fault {i}: {e}");
+    }
+    let e = f.run("script.pid", vec![]).unwrap_err();
+    assert!(
+        e.contains("module script was disabled after 5 faults or timeouts"),
+        "{e}"
+    );
+    assert!(e.contains("fleet module enable script"), "{e}");
+
+    // Turned off in the store, and the user is told, off the call's path.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.ls()[0].enabled {
+        assert!(Instant::now() < deadline, "still enabled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let listed = &f.ls()[0];
+    assert!(
+        listed.problem.contains("disabled after 5 faults"),
+        "{listed:?}"
+    );
+    assert!(!f.actions().iter().any(|a| a.starts_with("script.")));
+    let e = f.run("script.pid", vec![]).unwrap_err();
+    assert!(e.contains("disabled after 5 faults"), "still says why: {e}");
+    let inbox = f.user_inbox();
+    assert!(
+        inbox
+            .iter()
+            .any(|m| m.starts_with("[script] module script was disabled after 5 faults")),
+        "{inbox:?}"
+    );
+
+    f.enable("script", true).unwrap();
+    assert_eq!(f.ls()[0].problem, "");
+    assert!(f.run("script.pid", vec![]).is_ok());
+    // Forgiven: one more fault does not turn it off again.
+    f.run("script.exit", vec![]).unwrap_err();
+    assert!(f.run("script.pid", vec![]).is_ok());
 }

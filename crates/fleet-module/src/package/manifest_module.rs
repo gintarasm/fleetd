@@ -304,9 +304,12 @@ impl Module for ManifestModule {
                     // A refusal or a cancel reads as itself.
                     ActionError::Forbidden(_) | ActionError::Cancelled => e,
                     // A missing program or cwd: name the action and both.
-                    ActionError::Invalid(m) | ActionError::Failed(m) => ActionError::failed(
-                        format!("{}: could not run {program} in {cwd}: {m}", spec.name),
-                    ),
+                    ActionError::Invalid(m) | ActionError::Failed(m) | ActionError::Fault(m) => {
+                        ActionError::failed(format!(
+                            "{}: could not run {program} in {cwd}: {m}",
+                            spec.name
+                        ))
+                    }
                 })?;
             outcome(spec, &program, out)
         })

@@ -33,6 +33,7 @@ use tokio::sync::{mpsc, watch};
 use crate::budget::Budget;
 use crate::convert;
 use crate::rpc::{self, Conv};
+use crate::slots::Slots;
 use crate::wasm::bindings::fleet::module::{host::Host as _, types as wit};
 use crate::wasm::{Job, Limits, State, show_duration, trust_spawned};
 
@@ -69,6 +70,7 @@ pub struct SubprocessModule {
     hash: Option<String>,
     process: tokio::sync::Mutex<Option<Arc<Process>>>,
     next_id: AtomicU64,
+    slots: Slots,
 }
 
 impl SubprocessModule {
@@ -86,6 +88,7 @@ impl SubprocessModule {
             hash: None,
             process: tokio::sync::Mutex::new(None),
             next_id: AtomicU64::new(0),
+            slots: Slots::new(limits.max_calls),
         })
     }
 
@@ -102,6 +105,11 @@ impl SubprocessModule {
 
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// How many calls hold one of its call slots.
+    pub fn calls_running(&self) -> usize {
+        self.slots.busy()
     }
 
     /// The running process's id, if one runs.
@@ -208,23 +216,32 @@ impl SubprocessModule {
         &self,
         host: &dyn Host,
         call: ActionCall,
+        deadline: Instant,
     ) -> Result<ActionOutcome, ActionError> {
         let id = self.package().name.clone();
         let name = format!("{id}.{}", call.action);
-        let deadline = Instant::now() + self.limits.call_timeout;
         let timed_out = || {
-            ActionError::failed(format!(
+            ActionError::fault(format!(
                 "{name} timed out after {}",
                 show_duration(self.limits.call_timeout)
             ))
         };
-        let fault = |why: &str| ActionError::failed(format!("module {id}: {name} faulted: {why}"));
+        let fault = |why: &str| ActionError::fault(format!("module {id}: {name} faulted: {why}"));
 
         let process = tokio::time::timeout_at(deadline.into(), self.process())
             .await
             .map_err(|_| timed_out())??;
+        // The process died or was stopped: one fault for it, whichever
+        // call sees it first; to the others it is a plain failure.
+        let died = |why: &str| {
+            if process.shared.blame() {
+                fault(why)
+            } else {
+                ActionError::failed(format!("module {id}: {name} failed: {why}"))
+            }
+        };
         let rid = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut incoming = process.shared.open(rid).map_err(|why| fault(&why))?;
+        let mut incoming = process.shared.open(rid).map_err(|why| died(&why))?;
         let _route = Route {
             shared: &process.shared,
             id: rid,
@@ -240,7 +257,7 @@ impl SubprocessModule {
                 process.send(&request).await;
                 while let Some(msg) = incoming.recv().await {
                     match msg {
-                        Incoming::Dead(why) => return Err(fault(&why)),
+                        Incoming::Dead(why) => return Err(died(&why)),
                         Incoming::Reply(reply) => {
                             return reply_outcome(reply).map_err(|e| e.or_fault(&fault));
                         }
@@ -251,7 +268,7 @@ impl SubprocessModule {
                     }
                 }
                 // Its route was dropped without a word: bury's queue was full.
-                Err(fault(&process.shared.dead_reason()))
+                Err(died(&process.shared.dead_reason()))
             };
             let serve = async {
                 while let Some(job) = queue.recv().await {
@@ -273,7 +290,9 @@ impl SubprocessModule {
             Ok(r) => r?,
             Err(_) => {
                 // The process may be stuck on it: stop it, so the next
-                // call gets a fresh one.
+                // call gets a fresh one. This timeout is the stop's one
+                // fault.
+                process.shared.blame();
                 process.stop(format!("it was stopped: {}", timed_out()));
                 return Err(timed_out());
             }
@@ -311,10 +330,18 @@ impl Module for SubprocessModule {
         call: ActionCall,
     ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
         Box::pin(async move {
+            let name = format!("{}.{}", self.package().name, call.action);
+            let timeout = self.limits.call_timeout;
+            let _slot = self
+                .slots
+                .take(&name, Instant::now() + timeout, timeout)
+                .await?;
+            // Its own time starts with its slot (ADR 0196 §3).
+            let deadline = Instant::now() + timeout;
             if self.is_manifest_action(&call.action) {
                 return self.manifest_part.run(host, call).await;
             }
-            self.run_child(host, call).await
+            self.run_child(host, call, deadline).await
         })
     }
 }
@@ -351,6 +378,9 @@ struct Shared {
     stderr: Mutex<VecDeque<u8>>,
     /// Set once it has been waited for: its pid may be another's now.
     exited: AtomicBool,
+    /// Set once one call was failed as the fault for its death (ADR 0196
+    /// §1): the other calls on it fail as plain failures.
+    blamed: AtomicBool,
 }
 
 /// What became of a message for a call.
@@ -363,6 +393,12 @@ enum Routed {
 }
 
 impl Shared {
+    /// Whether the caller is the first to fail a call for this process's
+    /// death or stop, and so counts the one fault for it.
+    fn blame(&self) -> bool {
+        !self.blamed.swap(true, Ordering::SeqCst)
+    }
+
     /// Whether it ended, or is being stopped: no new call goes to it.
     fn is_dead(&self) -> bool {
         self.stopped.lock().unwrap().is_some() || self.calls.lock().unwrap().dead.is_some()

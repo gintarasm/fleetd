@@ -27,13 +27,14 @@ use fleet_module::manifest::valid_name;
 use fleet_module::package::install::{self, Source, Staged};
 use fleet_module::package::{LOCAL_NODE, Package};
 use fleet_node::node::Node;
+use fleet_node::scope::Caller;
 use fleet_node::store::ModuleRecord;
 use fleet_proto::{
     Ack, InstalledModule, InstalledModules, ModuleAdd, ModulePlan, ModuleReload, ModuleRemove,
     ModuleUpdate, response,
 };
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::action::Actions;
 use super::{Shared, error};
@@ -198,6 +199,14 @@ pub(super) async fn list(node: &Arc<Node>, shared: &Arc<Shared>) -> response::Ki
             {
                 m.problem = problem.to_owned();
             }
+            // Turned off for its faults (ADR 0196).
+            // (Also while its record still says enabled: turning it off
+            // failed, and its calls are refused all the same.)
+            if let Some(why) = actions.faults.disabled(&m.name)
+                && m.problem.is_empty()
+            {
+                m.problem = why;
+            }
             m
         };
         let builtins = builtin::packages().into_iter().map(builtin_listed);
@@ -225,6 +234,7 @@ pub(super) async fn add(node: &Arc<Node>, shared: &Arc<Shared>, r: ModuleAdd) ->
         let rec = new_record(&staged, &r.source, true);
         install::install(staged, dir)?;
         node.put_module(&rec).map_err(|e| e.to_string())?;
+        actions.faults.clear(&name);
         info!(module = %name, hash = %rec.hash, source = %r.source, "module installed");
         swap_in(node, actions, &name)?;
         plan.done = true;
@@ -258,6 +268,7 @@ pub(super) async fn update(
         let rec = new_record(&staged, &old.source, old.enabled);
         install::install(staged, dir)?;
         node.put_module(&rec).map_err(|e| e.to_string())?;
+        actions.faults.clear(&rec.name);
         info!(module = %rec.name, hash = %rec.hash, "module updated");
         if rec.enabled {
             swap_in(node, actions, &rec.name)?;
@@ -278,6 +289,7 @@ pub(super) async fn remove(
         install::remove(dir, &rec.name)?;
         node.delete_module(&rec.name, r.purge)
             .map_err(|e| e.to_string())?;
+        actions.faults.clear(&rec.name);
         actions.invalidate();
         info!(module = %rec.name, purge = r.purge, "module removed");
         Ok(response::Kind::Ack(Ack {}))
@@ -300,6 +312,8 @@ pub(super) async fn set_enabled(
         node.set_module_enabled(&rec.name, enabled)
             .map_err(|e| e.to_string())?;
         if enabled {
+            // Its faults are forgiven (ADR 0196).
+            actions.faults.clear(&rec.name);
             swap_in(node, actions, &rec.name)?;
         } else {
             actions.invalidate();
@@ -336,4 +350,41 @@ pub(super) async fn reload(
         }))
     })
     .await
+}
+
+/// Turns module `name` off for its faults (ADR 0196): its record is
+/// disabled, as `fleet module disable` would, and the user is told why in
+/// their mailbox. Its calls are refused already (the registry asks
+/// `Actions::faults`); `fleet module enable` turns it back on.
+pub(super) async fn auto_disable(
+    node: &Arc<Node>,
+    shared: &Arc<Shared>,
+    name: String,
+    why: String,
+) {
+    warn!(module = %name, reason = %why, "module auto-disabled");
+    let text = format!("[{name}] {why}");
+    let answer = changing(node, shared, move |node, _dir, actions| {
+        // Enabled again (or removed) meanwhile: leave it.
+        if actions.faults.disabled(&name).is_none() {
+            return Ok(response::Kind::Ack(Ack {}));
+        }
+        if node.module(&name).map_err(|e| e.to_string())?.is_some() {
+            node.set_module_enabled(&name, false)
+                .map_err(|e| e.to_string())?;
+            actions.invalidate();
+        }
+        let note = fleet_proto::SendMessage {
+            body: text,
+            to_user: true,
+            ..Default::default()
+        };
+        node.send_message(Caller::User, &note)
+            .map_err(|e| e.to_string())?;
+        Ok(response::Kind::Ack(Ack {}))
+    })
+    .await;
+    if let response::Kind::Error(e) = answer {
+        warn!(error = %e.message, "auto-disabling a module failed");
+    }
 }

@@ -29,8 +29,8 @@ use fleet_module::package::{Code, LOCAL_NODE, ManifestModule};
 use fleet_module::projects::Projects;
 use fleet_module::{
     ActionError, BoxFuture, Caller, CancelFlag, DirEntry, DirListing, EntryKind, ExecOutput,
-    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Live, Module, PaneCommand,
-    Params, ReadFileRequest, Registry, Storage,
+    ExecRequest, Faults, FileData, Host, HostResult, Labels, ListDirRequest, Live, Module,
+    PaneCommand, Params, ReadFileRequest, Registry, Storage,
 };
 use fleet_module_host::{Limits, SubprocessModule, WasmModule};
 use fleet_node::approval as node_approval;
@@ -205,6 +205,8 @@ fn read_config(path: &Path) -> Result<Option<String>, String> {
 pub(super) struct Actions {
     live: Live<Loaded>,
     slots: Arc<Semaphore>,
+    /// The modules' faults, kept across builds (ADR 0196).
+    pub(super) faults: Arc<Faults>,
     /// The node's `config.toml`, which modules read their settings from.
     config: PathBuf,
     /// Where installed modules are (`<state_dir>/modules`).
@@ -221,6 +223,7 @@ impl Actions {
         Actions {
             live: Live::new(),
             slots: Arc::new(Semaphore::new(MAX_PER_DAEMON)),
+            faults: Arc::default(),
             modules_dir: install::modules_dir(&state_dir),
             config,
             #[cfg(test)]
@@ -374,7 +377,7 @@ impl Actions {
         Loaded {
             #[cfg(test)]
             modules: modules.clone(),
-            registry: Registry::new(modules),
+            registry: Registry::new(modules).map(|r| r.with_faults(Arc::clone(&self.faults))),
             settings,
             config,
             problems,
@@ -709,7 +712,8 @@ fn run_in(
             Ok(r) => r,
             Err(e) => return Err(ActionError::failed(format!("modules unavailable: {e}"))),
         };
-        registry
+        let module = req.name.split('.').next().unwrap_or_default().to_owned();
+        let result = registry
             .run(req, call.cancel.clone(), |w| NodeHost {
                 module: w.id.clone(),
                 owned_prefix: w.owned_prefix.clone(),
@@ -722,7 +726,18 @@ fn run_in(
                 },
                 call: call.clone(),
             })
-            .await
+            .await;
+        if let Err(ActionError::Fault(_)) = &result
+            && let Some(why) = call.shared.actions.faults.announce(&module)
+        {
+            // Off the call's path: it answers now, and the next call is
+            // refused already (the registry asks `faults`).
+            let (node, shared) = (Arc::clone(&call.node), Arc::clone(&call.shared));
+            tokio::spawn(async move {
+                super::module::auto_disable(&node, &shared, module, why).await;
+            });
+        }
+        result
     })
 }
 
@@ -1117,7 +1132,14 @@ impl Host for NodeHost {
         let mut call = self.call.clone();
         call.depth += 1;
         info!(action = ?req.name, depth = call.depth, "action called by a module");
-        run_in(call, req, None)
+        Box::pin(async move {
+            // The fault is the called module's (counted for it): to the
+            // caller it is a failure.
+            run_in(call, req, None).await.map_err(|e| match e {
+                ActionError::Fault(m) => ActionError::Failed(m),
+                e => e,
+            })
+        })
     }
 }
 

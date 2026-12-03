@@ -94,12 +94,24 @@ fn registry_with(module: &Arc<SubprocessModule>) -> Registry {
 
 fn faulted(r: &Result<Outcome, ActionError>, needles: &[&str]) {
     match r {
-        Err(ActionError::Failed(m)) => {
+        Err(ActionError::Fault(m)) => {
             for n in needles {
                 assert!(m.contains(n), "{m:?} lacks {n:?}");
             }
         }
         other => panic!("not a fault: {other:?}"),
+    }
+}
+
+/// Failed without a fault of its code (not counted toward auto-disable).
+fn failed(r: &Result<Outcome, ActionError>, needles: &[&str]) {
+    match r {
+        Err(ActionError::Failed(m)) => {
+            for n in needles {
+                assert!(m.contains(n), "{m:?} lacks {n:?}");
+            }
+        }
+        other => panic!("not a plain failure: {other:?}"),
     }
 }
 
@@ -273,7 +285,7 @@ async fn a_spawned_outcome_must_name_an_agent_the_call_spawned() {
     let host = TestHost::new(Caller::User);
     let reg = registry_with(&script(&["spawn"], Limits::default()));
     let r = run(&reg, &host, "script.forge", no_params()).await;
-    faulted(&r, &["agent 99", "did not spawn"]);
+    failed(&r, &["agent 99", "did not spawn"]);
 }
 
 #[tokio::test]
@@ -383,7 +395,7 @@ async fn a_program_that_cannot_start_fails_naming_the_module() {
     let reg = registry_with(&module);
     let host = TestHost::new(Caller::User);
     let r = run(&reg, &host, "script.pid", no_params()).await;
-    faulted(&r, &["module script", "cannot start ./missing"]);
+    failed(&r, &["module script", "cannot start ./missing"]);
 }
 
 #[test]
@@ -456,4 +468,99 @@ async fn what_the_process_started_dies_with_it() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(!alive(), "helper {helper} outlived the module's process");
+}
+
+/// ADR 0183 §10, ADR 0196: with four calls stuck in the process, a fifth
+/// is not sent to it (it would be failed with them when the stuck process
+/// is stopped) but waits for a slot, and then runs on a fresh process.
+#[tokio::test]
+async fn the_fifth_concurrent_call_waits_for_a_slot() {
+    let limits = Limits {
+        call_timeout: Duration::from_secs(2),
+        ..Limits::default()
+    };
+    let host = Arc::new(TestHost::new(Caller::User));
+    let module = script(&[], limits);
+    let reg = Arc::new(registry_with(&module));
+    let call = |name: &'static str| {
+        let (reg, host) = (Arc::clone(&reg), Arc::clone(&host));
+        tokio::spawn(async move { run(&reg, &host, name, no_params()).await })
+    };
+    let stuck: Vec<_> = (0..4).map(|_| call("script.sleep")).collect();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while module.calls_running() < 4 {
+        assert!(Instant::now() < deadline, "four calls running");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Its slot wait ends a second past their deadline: room to start a
+    // new process.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let first_pid = module.pid().expect("the stuck calls' process runs");
+    let fifth = call("script.pid");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!fifth.is_finished(), "the fifth call waits");
+    assert_eq!(module.calls_running(), 4);
+    // One stop, one fault: the call that timed out first; the others on
+    // the same process fail plainly.
+    let mut faults = 0;
+    for s in stuck {
+        match s.await.unwrap() {
+            Err(ActionError::Fault(m)) => {
+                assert!(m.contains("timed out after 2s"), "{m}");
+                faults += 1;
+            }
+            Err(ActionError::Failed(m)) => assert!(m.contains("was stopped"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(faults >= 1, "the stop is a fault");
+    let r = fifth.await.unwrap();
+    let Ok(Outcome::Done(d)) = r else {
+        panic!("the fifth call did not run: {r:?}")
+    };
+    assert_ne!(
+        d.message.parse::<u32>().unwrap(),
+        first_pid,
+        "a fresh process"
+    );
+}
+
+/// ADR 0196 §1: a process that dies with two calls on it is one fault,
+/// not two: the other call fails plainly.
+#[tokio::test]
+async fn one_death_with_two_calls_in_flight_is_one_fault() {
+    let host = Arc::new(TestHost::new(Caller::User));
+    let module = script(&[], Limits::default());
+    let reg = Arc::new(registry_with(&module));
+    let call = |name: &'static str| {
+        let (reg, host) = (Arc::clone(&reg), Arc::clone(&host));
+        tokio::spawn(async move { run(&reg, &host, name, no_params()).await })
+    };
+    let calls = [call("script.sleep"), call("script.sleep")];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        if let Some(pid) = module.pid()
+            && module.calls_running() == 2
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "two calls on one process");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    // Both requests are written before it dies.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    let mut kinds = Vec::new();
+    for c in calls {
+        match c.await.unwrap() {
+            Err(ActionError::Fault(_)) => kinds.push("fault"),
+            Err(ActionError::Failed(_)) => kinds.push("failed"),
+            other => panic!("{other:?}"),
+        }
+    }
+    kinds.sort();
+    assert_eq!(kinds, ["failed", "fault"]);
 }

@@ -267,7 +267,7 @@ async fn an_infinite_loop_hits_the_timeout_and_the_daemon_stays_responsive() {
     let took = started.elapsed();
     ticker.abort();
     match &r {
-        Err(ActionError::Failed(m)) => {
+        Err(ActionError::Fault(m)) => {
             assert!(m.contains("fixture.spin") && m.contains("timed out"), "{m}")
         }
         other => panic!("{other:?}"),
@@ -296,7 +296,7 @@ async fn a_guest_allocating_past_the_cap_traps_without_harm() {
     let reg = registry(fixture(&[], Limits::default()));
     let r = run(&reg, &host, "fixture.hog", HashMap::new()).await;
     match &r {
-        Err(ActionError::Failed(m)) => {
+        Err(ActionError::Fault(m)) => {
             assert!(m.contains("fixture.hog") && m.contains("memory"), "{m}")
         }
         other => panic!("{other:?}"),
@@ -419,7 +419,7 @@ async fn a_call_waiting_in_a_host_call_times_out_too() {
     )
     .await;
     match &r {
-        Err(ActionError::Failed(m)) => assert!(m.contains("timed out after 300ms"), "{m}"),
+        Err(ActionError::Fault(m)) => assert!(m.contains("timed out after 300ms"), "{m}"),
         other => panic!("{other:?}"),
     }
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -489,4 +489,67 @@ async fn a_wasm_packages_pane_actions_are_listed_and_open_as_panes() {
         .await
         .unwrap();
     assert_eq!(pane.argv, ["date", "-u"]);
+}
+
+/// ADR 0183 §10, ADR 0196: four calls blocked in a host call hold every
+/// slot; a fifth waits until one ends, and then runs.
+#[tokio::test]
+async fn the_fifth_concurrent_call_waits_for_a_slot() {
+    let host = Arc::new(TestHost::new(Caller::User));
+    let module = Arc::new(fixture(&["exec:hang"], Limits::default()));
+    module.prepare().await.unwrap();
+    let reg = Arc::new(registry_of(Arc::clone(&module)));
+    let hang = || {
+        let (reg, host) = (Arc::clone(&reg), Arc::clone(&host));
+        tokio::spawn(async move {
+            let params = [("program".to_string(), string("hang"))].into();
+            run(&reg, &host, "fixture.try-exec", params).await
+        })
+    };
+    let hung: Vec<_> = (0..4).map(|_| hang()).collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.calls().iter().filter(|c| *c == "exec hang").count() < 4 {
+        assert!(Instant::now() < deadline, "{:?}", host.calls());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(module.calls_running(), 4);
+
+    let fifth = {
+        let (reg, host) = (Arc::clone(&reg), Arc::clone(&host));
+        tokio::spawn(async move { run(&reg, &host, "fixture.echo", HashMap::new()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!fifth.is_finished(), "the fifth call waits");
+    assert_eq!(module.calls_running(), 4);
+
+    hung[0].abort();
+    let r = tokio::time::timeout(Duration::from_secs(10), fifth)
+        .await
+        .expect("it ran once a slot was free")
+        .unwrap();
+    assert!(matches!(r, Ok(Outcome::View(_))), "{r:?}");
+    for h in &hung {
+        h.abort();
+    }
+}
+
+/// A trap is a fault (counted toward auto-disable), a guest's own error
+/// is not.
+#[tokio::test]
+async fn traps_and_timeouts_are_faults_and_guest_errors_are_not() {
+    let host = TestHost::new(Caller::User);
+    let module = Arc::new(fixture(
+        &[],
+        Limits {
+            call_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        },
+    ));
+    module.prepare().await.unwrap();
+    let reg = registry_of(module);
+    let spin = run(&reg, &host, "fixture.spin", HashMap::new()).await;
+    assert!(matches!(spin, Err(ActionError::Fault(_))), "{spin:?}");
+    let params = [("kind".to_string(), string("failed"))].into();
+    let failed = run(&reg, &host, "fixture.outcome", params).await;
+    assert!(matches!(failed, Err(ActionError::Failed(_))), "{failed:?}");
 }
