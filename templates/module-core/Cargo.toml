@@ -1,0 +1,25 @@
+# A fleetd module's core part (see README.md). Its own workspace, so it
+# builds the same copied out of the fleetd repository.
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Outside the fleetd repository, use the fleetd commit you run, so the
+# bindings match its fleet:module API:
+# fleet-module-sdk = { git = "https://github.com/gintarasm/fleetd", rev = "<commit>" }
+fleet-module-sdk = { path = "../../crates/fleet-module-sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
