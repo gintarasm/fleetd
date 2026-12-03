@@ -40,6 +40,7 @@ const NOT_IN_PALETTE: &[(&str, &str)] = &[
     ("fleet::Kill", "names an agent (row menu)"),
     ("fleet::Restart", "names an agent (row menu)"),
     ("fleet::Remove", "names an agent (row menu)"),
+    ("fleet::DismissFinished", "names an agent (row)"),
     // The graph's keys (ADR 0105): they act on the graph's selected card
     // or its terminal panel, which the palette takes the focus from.
     ("fleet::OpenAgentPanel", "graph only"),

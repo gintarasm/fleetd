@@ -81,6 +81,8 @@ pub struct GraphView {
     app: Entity<AppState>,
     focus: FocusHandle,
     pub(super) filter: Entity<TextField>,
+    /// Each agent's children folded away as finished (ADR 0194).
+    finished: HashMap<u64, usize>,
     /// Agents whose children are hidden (for the session).
     collapsed: HashSet<u64>,
     selected: Option<u64>,
@@ -127,6 +129,7 @@ impl GraphView {
             app,
             focus: cx.focus_handle(),
             filter,
+            finished: HashMap::new(),
             collapsed: HashSet::new(),
             selected: None,
             viewport: Viewport::default(),
@@ -184,7 +187,25 @@ impl GraphView {
     fn refresh_layout(&mut self, cx: &App) {
         let app = self.app.read(cx);
         // A project's view shows its trees only (projects spec §4).
-        let rows = app.shown_agents().to_vec();
+        let mut rows = app.shown_agents().to_vec();
+        // Finished agents fold away here as in the sidebar (ADR 0194):
+        // their parent's card counts them. A typed filter shows them all,
+        // as the sidebar's does.
+        let query = self.filter.read(cx).text().to_owned();
+        let finishing = app.finishing(0);
+        let folds = if query.trim().is_empty() {
+            crate::core::finished::Folds::of(
+                finishing.all,
+                &|id| finishing.dismissed.contains(&id),
+                finishing.prefs,
+            )
+        } else {
+            crate::core::finished::Folds::with(&[], Default::default())
+        };
+        self.finished = folds.finished_children(super::workspace::now_ms());
+        if !folds.gone.is_empty() {
+            rows.retain(|r| !folds.gone.contains(&r.info.id));
+        }
         let local = *app.target() == Target::Local;
         let home = app.home.clone();
         let machine = machine_title(app.target());
@@ -207,7 +228,6 @@ impl GraphView {
             };
             projects.insert(r.info.id, title);
         }
-        let query = self.filter.read(cx).text().to_owned();
         let shown = filter_shown(
             &forest,
             &rows,
@@ -679,6 +699,20 @@ impl GraphView {
                 .text_color(theme.secondary)
                 .child(SharedString::from(format!("▸ {h}")))
         });
+        let finished = c.finished.map(|f| {
+            div()
+                .debug_selector(move || format!("graph-card-{id}-finished"))
+                .absolute()
+                .left(size(space::SM))
+                .bottom(size(space::XS))
+                .px(size(space::XS))
+                .rounded(size(radius::SM))
+                .bg(theme.selected)
+                .text_size(cap)
+                .line_height(cap_lh)
+                .text_color(theme.tertiary)
+                .child(SharedString::from(f))
+        });
         div()
             .id(("graph-card", id))
             .debug_selector(move || format!("graph-card-{id}"))
@@ -743,6 +777,7 @@ impl GraphView {
             .children(activity)
             .children(question)
             .children(hidden)
+            .children(finished)
             .into_any_element()
     }
 }
@@ -902,7 +937,7 @@ impl Render for GraphView {
             .cards_in(&view)
             .filter_map(|card| {
                 let row = rows.get(&card.id)?;
-                let content = card_content(
+                let mut content = card_content(
                     row,
                     tab_title(row, &titles_by_id),
                     self.projects.get(&card.id).cloned().unwrap_or_default(),
@@ -910,6 +945,10 @@ impl Render for GraphView {
                     card.collapsed.then_some(card.children),
                     now,
                 );
+                content.finished = self
+                    .finished
+                    .get(&card.id)
+                    .map(|n| format!("✓ {n} finished"));
                 Some((card.clone(), content))
             })
             .collect();

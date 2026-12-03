@@ -1508,9 +1508,43 @@ impl SettingsWindow {
                 setting_row("connection", "fleetd", target, theme)
                     .hint("Where agents run; Change… opens the Connect sheet"),
             );
+        // Finished agents (ADR 0194).
+        let finished = setting_group("agents-finished", theme)
+            .title("Finished agents")
+            .row(self.switch_row(
+                "fold-finished",
+                "Fold finished agents",
+                c.fold_finished,
+                Change::FoldFinished,
+                "Finished agents leave the tree for each group's Finished list",
+                &c,
+                theme,
+                cx,
+            ))
+            .row(self.switch_row(
+                "keep-failed",
+                "Keep failed agents visible",
+                c.keep_failed,
+                Change::KeepFailed,
+                "A failed exit, or one without a done report, keeps its row until dismissed",
+                &c,
+                theme,
+                cx,
+            ))
+            .row(self.switch_row(
+                "close-finished-panes",
+                "Close finished panes",
+                c.close_finished_panes,
+                Change::CloseFinishedPanes,
+                "Panes of agents that reported done close after a few seconds (⌘⇧T reopens)",
+                &c,
+                theme,
+                cx,
+            ));
         vec![
             new_agents.into_any_element(),
             files.into_any_element(),
+            finished.into_any_element(),
             connection.into_any_element(),
         ]
     }

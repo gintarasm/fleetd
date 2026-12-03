@@ -61,7 +61,9 @@ fn a_child_spawned_while_watching_is_highlighted(cx: &mut TestAppContext) {
     agents(
         &mut s,
         &fake,
-        vec![row(1, "/w", 1), child(2, 1), child(3, 2), row(4, "/w", 4)],
+        // A child of the root: a helper (depth 2) would start folded
+        // (ADR 0192).
+        vec![row(1, "/w", 1), child(2, 1), child(3, 1), row(4, "/w", 4)],
     );
     assert!(s.cx.debug_bounds("tab-3-new").is_some());
     assert!(s.cx.debug_bounds("tab-2-new").is_none());
