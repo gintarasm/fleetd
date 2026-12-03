@@ -301,6 +301,7 @@ fleet report waiting "need a design decision" --question "REST or gRPC?" --choic
 
 - A report stands until the agent reports again; nothing expires it. It counts only while the agent runs: an ended agent shows how it ended. A restarted agent starts with no report. A report is stored, so it survives a daemon restart.
 - Each change is also posted to the agent's parent as one `status` message (see the mailbox below), so a parent can `fleet wait` for it.
+- **`waiting` alone is calm.** In the GUI a plain `waiting` (CI, a child, a locked screen) shows as "Waiting: <note>" with a quiet dot: no Dock badge, no notification. Only a `waiting` with `--question` is "needs you"; `--choice` is optional ([0195](docs/decisions/0195-waiting-vs-needs-you.md)).
 - **Without a report**, the GUI and `fleet wait` guess: an agent that has been silent for 30 s with a last line that looks like a prompt is `waiting (inferred)`. A report always wins over the guess. The daemon checks this every 5 s, only while agents run. Design: [0075](docs/decisions/0075-fleet-report-and-inferred-status.md), [0088](docs/decisions/0088-inferred-waiting-sweep.md).
 
 #### Questions

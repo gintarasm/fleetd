@@ -37,7 +37,7 @@ use crate::core::kill::{AgentButtons, agent_buttons};
 use crate::core::labels::{ChipTarget, chips_that_fit};
 use crate::core::layout::MAX_PANES;
 use crate::core::question::open_question;
-use crate::core::row_preview::{preview_line, row_meta};
+use crate::core::row_preview::{activity_line, row_meta};
 use crate::core::session::AgentRow;
 use crate::core::sidebar::ended;
 pub use crate::core::sidebar::program_name;
@@ -592,7 +592,7 @@ fn render_tab(
             .into_any_element(),
     };
     let meta = row_meta(row, data.now_ms);
-    let preview = preview_line(&row.last_line);
+    let preview = activity_line(row, status);
     let rang = data.bells.contains(&id);
     let fresh = data.fresh.get(&id).copied().filter(|f| *f > 0.0);
     let picked = data.selected.contains(&id);

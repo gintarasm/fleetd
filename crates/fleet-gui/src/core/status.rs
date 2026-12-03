@@ -12,8 +12,8 @@ use fleet_proto::AgentInfo;
 
 use super::session::AgentRow;
 
-use fleet_proto::ReportedState;
 pub use fleet_proto::status::{AgentStatus, QUIET_MS, is_shell, live_report, looks_like_prompt};
+use fleet_proto::{Reported, ReportedState};
 
 /// How a status dot is drawn (ADR 0033, 0075): solid for a status the agent
 /// reported (`fleet report`) or that is a fact (it exited), hollow for one
@@ -44,11 +44,14 @@ pub fn status_tip(status: AgentStatus, fill: DotFill) -> String {
     }
 }
 
-/// The status an agent's report says (ADR 0075).
-fn reported_status(state: ReportedState) -> Option<AgentStatus> {
-    match state {
+/// The status an agent's report says (ADR 0075): `waiting` needs you only
+/// with an open question; without one the agent waits on something that is
+/// not you (CI, a child, a locked screen) and shows calmly (ADR 0195).
+fn reported_status(report: &Reported) -> Option<AgentStatus> {
+    match report.state() {
         ReportedState::ReportedWorking => Some(AgentStatus::Working),
-        ReportedState::ReportedWaiting => Some(AgentStatus::NeedsYou),
+        ReportedState::ReportedWaiting if report.question.is_some() => Some(AgentStatus::NeedsYou),
+        ReportedState::ReportedWaiting => Some(AgentStatus::Waiting),
         ReportedState::ReportedDone => Some(AgentStatus::Done),
         ReportedState::ReportedError => Some(AgentStatus::Failed),
         ReportedState::Unspecified => None,
@@ -95,8 +98,10 @@ impl Subject {
 /// else inferred (the exit for an ended agent); `rang` is an unseen bell from a pane
 /// showing it. `None` for a shell, or a state the GUI does not know.
 pub fn agent_status(row: &AgentRow, rang: bool, now_ms: i64) -> Option<AgentStatus> {
-    // What the agent said about itself beats a guess (ADR 0075).
-    if let Some(status) = live_report(&row.info).and_then(|r| reported_status(r.state())) {
+    // What the agent said about itself beats a guess, a bell included
+    // (ADR 0075): an agent CLI rings at the end of every turn, so a bell
+    // would undo a calm `waiting` (ADR 0195).
+    if let Some(status) = live_report(&row.info).and_then(reported_status) {
         return Some(status);
     }
     fleet_proto::status::inferred_status(
@@ -154,7 +159,7 @@ impl Alerts {
                             prev.is_some_and(|p| p != AgentStatus::NeedsYou && !p.ended())
                         }
                         AgentStatus::Done | AgentStatus::Failed => prev.is_none_or(|p| !p.ended()),
-                        AgentStatus::Working | AgentStatus::Idle => false,
+                        AgentStatus::Working | AgentStatus::Waiting | AgentStatus::Idle => false,
                     }
                 })
                 .map(|(id, s)| (*id, *s))
@@ -181,7 +186,7 @@ pub fn alert_text(
         AgentStatus::NeedsYou => format!("{name} needs you"),
         AgentStatus::Done => format!("{name} finished"),
         AgentStatus::Failed => format!("{name} failed"),
-        AgentStatus::Working | AgentStatus::Idle => name.to_owned(),
+        AgentStatus::Working | AgentStatus::Waiting | AgentStatus::Idle => name.to_owned(),
     };
     let body = match (status, exit_code) {
         (AgentStatus::Failed, Some(code)) => format!("Exited with code {code} · {detail}"),
@@ -369,7 +374,7 @@ mod tests {
         assert_eq!(dot_fill(&quiet.info, AgentStatus::Idle), DotFill::Hollow);
         for (state, want) in [
             (R::ReportedWorking, AgentStatus::Working),
-            (R::ReportedWaiting, AgentStatus::NeedsYou),
+            (R::ReportedWaiting, AgentStatus::Waiting),
             (R::ReportedDone, AgentStatus::Done),
             (R::ReportedError, AgentStatus::Failed),
         ] {
@@ -378,11 +383,70 @@ mod tests {
             assert_eq!(agent_status(&r, true, NOW), Some(want), "bell, {state:?}");
             assert_eq!(dot_fill(&r.info, want), DotFill::Solid);
         }
-        // Counted like any needs-you.
+        // Waiting on something else is not on you (#326, ADR 0195).
         let waiting = reported(quiet, R::ReportedWaiting);
         assert_eq!(
             needs_you_count(&statuses(&[waiting], &HashSet::new(), NOW)),
-            1
+            0
+        );
+    }
+
+    fn asking(mut r: AgentRow) -> AgentRow {
+        r = reported(r, fleet_proto::ReportedState::ReportedWaiting);
+        r.info.reported.as_mut().unwrap().question = Some(fleet_proto::Question {
+            id: 9,
+            text: "Ship it?".into(),
+            choices: vec![],
+        });
+        r
+    }
+
+    #[test]
+    fn only_a_waiting_report_with_a_question_needs_you() {
+        let quiet = row(AgentState::Running, None, "compiling", Some(NOW - 60_000));
+        let plain = reported(quiet.clone(), fleet_proto::ReportedState::ReportedWaiting);
+        // Blocked on CI, a child, a locked screen: calm, solid, not counted.
+        assert_eq!(agent_status(&plain, false, NOW), Some(AgentStatus::Waiting));
+        assert_eq!(dot_fill(&plain.info, AgentStatus::Waiting), DotFill::Solid);
+        assert_eq!(
+            status_tip(AgentStatus::Waiting, DotFill::Solid),
+            "Waiting (reported)"
+        );
+        // A question (with or without choices) is the user's to act on.
+        let q = asking(quiet.clone());
+        assert_eq!(agent_status(&q, false, NOW), Some(AgentStatus::NeedsYou));
+        let mut q2 = q;
+        q2.info.id = 2;
+        let s = statuses(&[plain.clone(), q2], &HashSet::new(), NOW);
+        assert_eq!(needs_you_count(&s), 1);
+        // The end-of-turn bell does not undo it.
+        assert_eq!(agent_status(&plain, true, NOW), Some(AgentStatus::Waiting));
+        // A later report closes the question: no stale needs-you.
+        let back = reported(quiet, fleet_proto::ReportedState::ReportedWorking);
+        assert_eq!(agent_status(&back, false, NOW), Some(AgentStatus::Working));
+    }
+
+    #[test]
+    fn waiting_alerts_nobody_and_withdraws_a_needs_you() {
+        use AgentStatus::*;
+        let mut a = Alerts::default();
+        a.update(&HashMap::from([(1, Working), (2, NeedsYou)]));
+        // Plain waiting is not news; a question after it is.
+        assert!(
+            a.update(&HashMap::from([(1, Waiting), (2, NeedsYou)]))
+                .is_empty()
+        );
+        assert_eq!(
+            a.update(&HashMap::from([(1, NeedsYou), (2, Waiting)])),
+            vec![(1, NeedsYou)]
+        );
+        // A needs-you that became plain waiting loses its notification.
+        assert_eq!(
+            withdrawals(
+                &HashMap::from([(2, NeedsYou)]),
+                &HashMap::from([(2, Waiting)])
+            ),
+            vec![2]
         );
     }
 

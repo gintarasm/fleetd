@@ -77,7 +77,12 @@ pub fn refresh_on(before: Option<AgentStatus>, after: Option<AgentStatus>) -> bo
     let settled = |s: Option<AgentStatus>| {
         matches!(
             s,
-            Some(AgentStatus::NeedsYou | AgentStatus::Done | AgentStatus::Failed)
+            Some(
+                AgentStatus::NeedsYou
+                    | AgentStatus::Waiting
+                    | AgentStatus::Done
+                    | AgentStatus::Failed
+            )
         )
     };
     before != after && settled(after)
