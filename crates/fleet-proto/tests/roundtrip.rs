@@ -544,6 +544,7 @@ fn roles_roundtrip_in_their_block() {
         path: "/r/.fleet/roles/coder.toml".into(),
         error: "bad".into(),
         shadowed_by: RoleSource::RoleUser.into(),
+        module: "k8s".into(),
     };
     let reqs = [
         request::Kind::ListRoles(ListRoles {

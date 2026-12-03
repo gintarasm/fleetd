@@ -22,15 +22,18 @@ use tracing::info;
 use super::{Connection, action, blocking, error, lock, restarting, stamp};
 use crate::approval;
 
-/// The roles seen from `from_dir`: the daemon's own user roles, presets
-/// and built-ins, and the project roles of `from_dir`'s checkout.
+/// The roles seen from `from_dir`: the daemon's own user roles, presets,
+/// enabled modules' roles and built-ins, and the project roles of
+/// `from_dir`'s checkout.
 fn listing(node: &Node, state_dir: &Path, from_dir: &str) -> Listing {
     let dirs = node.role_program_dirs();
     let lookup = Some(Path::new(from_dir)).filter(|d| d.is_absolute());
+    let modules = node.module_roles();
     let ctx = Context {
         state_dir,
         lookup_dir: lookup,
         program_dirs: &dirs,
+        modules: modules.as_deref().map_err(String::as_str),
     };
     roles::list(&RealFs, &ctx)
 }

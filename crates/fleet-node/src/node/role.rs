@@ -12,7 +12,9 @@ use fleet_proto::{AgentInfo, AttachOk, PendingSpawn, RoleSnapshot, SpawnAgent};
 use prost::Message;
 
 use super::{ConnId, Node, Subscription, check_labels, invalid, lock, store_err, unix_ms_now};
-use crate::roles::{self, Context, RealFs, RoleStamp, Source, SpawnableBy, may_spawn, rebuild};
+use crate::roles::{
+    self, Context, ModuleRoles, RealFs, RoleStamp, Source, SpawnableBy, may_spawn, rebuild,
+};
 use crate::scope::{self, Caller};
 use crate::store::{Labels, RoleRow};
 
@@ -67,6 +69,16 @@ impl Node {
     pub fn role_program_dirs(&self) -> Vec<PathBuf> {
         let path = self.base_var("PATH").unwrap_or_default();
         roles::program_dirs(&path, &self.role_home())
+    }
+
+    /// The roles of the enabled modules (ADR 0186), reading and hashing
+    /// their folders: call it off the async threads. `Err` when the
+    /// installed modules cannot be listed.
+    pub fn module_roles(&self) -> Result<Vec<ModuleRoles>, String> {
+        let records = self
+            .modules()
+            .map_err(|e| format!("cannot read the installed modules: {e}"))?;
+        Ok(roles::installed_modules(&self.state_dir, &records))
     }
 
     /// The home folder `~` in a role's `cwd` stands for: the agents'.
@@ -233,10 +245,12 @@ impl Node {
             .ok_or_else(|| invalid(format!("agent {id}'s role snapshot names no role")))?;
         let dirs = self.role_program_dirs();
         let lookup = PathBuf::from(&req.cwd);
+        let modules = self.module_roles();
         let ctx = Context {
             state_dir: &self.state_dir,
             lookup_dir: Some(&lookup),
             program_dirs: &dirs,
+            modules: modules.as_deref().map_err(String::as_str),
         };
         let current = roles::resolve(&RealFs, &ctx, &old.role);
         let rebuilt = match &current {

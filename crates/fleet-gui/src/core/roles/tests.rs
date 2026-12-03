@@ -87,6 +87,20 @@ fn the_list_model_groups_and_filters_the_usable_roles() {
 }
 
 #[test]
+fn a_module_role_is_grouped_under_modules_and_names_its_module() {
+    let mut sre = info("sre", RoleSource::RoleModule);
+    sre.module = "k8s".into();
+    let list = RoleList {
+        roles: vec![sre, info("coder", RoleSource::RoleUser)],
+        ..Default::default()
+    };
+    let roles = Roles::from_list(list);
+    let groups: Vec<&str> = roles.groups().iter().map(|(g, _)| g.title()).collect();
+    assert_eq!(groups, ["User", "Modules"]);
+    assert_eq!(roles.get("sre").unwrap().tooltip(), "module k8s role");
+}
+
+#[test]
 fn titles_summaries_and_badges() {
     let roles = Roles::from_list(fixture());
     let overseer = roles.get("overseer").unwrap();

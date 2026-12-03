@@ -1,4 +1,4 @@
-//! `fleet role` (ADR 0130, 0131, 0133; the M4b spec §4): list the roles
+//! `fleet role` (ADR 0130, 0131, 0133, 0186; the M4b spec §4): list the roles
 //! the daemon sees, show one or an agent's, and `fleet spawn --role`. The
 //! daemon resolves roles; this only sends the folder project roles are
 //! looked up from (`--cwd`, else the shell's cwd). Exit codes: 0 ok (load
@@ -24,7 +24,7 @@ pub struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// List the roles: user, project, built-in and preset
+    /// List the roles: user, preset, module, built-in and project
     #[command(alias = "ls")]
     List {
         /// Look up project roles from this folder (default: the current one)
@@ -257,7 +257,18 @@ fn source_name(s: i32) -> &'static str {
         Ok(RoleSource::RoleProject) => "project",
         Ok(RoleSource::RoleBuiltin) => "built-in",
         Ok(RoleSource::RolePreset) => "preset",
+        Ok(RoleSource::RoleModule) => "module",
         _ => "",
+    }
+}
+
+/// Where `r` comes from as text: [`source_name`], and for a module's role
+/// the module (`module k8s`).
+fn source_label(r: &RoleInfo) -> String {
+    if r.module.is_empty() {
+        source_name(r.source).to_owned()
+    } else {
+        format!("{} {}", source_name(r.source), r.module)
     }
 }
 
@@ -296,7 +307,7 @@ pub(crate) fn render_list(l: &RoleList, color: bool) -> String {
             }
             [
                 cell(&s.name),
-                source_name(r.source).to_owned(),
+                cell(&source_label(r)),
                 cell(&s.program.join(" ")),
                 if s.vars.is_empty() {
                     "-".to_owned()
@@ -354,9 +365,9 @@ fn render_detail(d: &RoleDetail) -> String {
         field("title:", &s.title);
     }
     let source = if info.path.is_empty() {
-        source_name(info.source).to_owned()
+        source_label(info)
     } else {
-        format!("{} ({})", source_name(info.source), info.path)
+        format!("{} ({})", source_label(info), info.path)
     };
     field("source:", &source);
     if info.shadowed_by != 0 {
@@ -429,9 +440,9 @@ fn render_snapshot(d: &RoleDetail) -> String {
     };
     field("role:", &spec.name);
     let source = if info.path.is_empty() {
-        source_name(info.source).to_owned()
+        source_label(info)
     } else {
-        format!("{} ({})", source_name(info.source), info.path)
+        format!("{} ({})", source_label(info), info.path)
     };
     field("source:", &source);
     field("program:", &spec.program.join(" "));
@@ -551,6 +562,7 @@ fn info_json(r: &RoleInfo) -> Value {
     json!({
         "spec": spec_json(r.spec.as_ref().unwrap_or(&RoleSpec::default())),
         "source": source_name(r.source),
+        "module": r.module,
         "path": r.path,
         "error": r.error,
         "shadowed_by": source_name(r.shadowed_by),
@@ -634,6 +646,34 @@ mod tests {
         let none = RoleList::default();
         assert!(
             render_list(&none, false).ends_with("project roles: none (not in a git checkout)\n")
+        );
+    }
+
+    #[test]
+    fn a_module_role_names_its_module_as_the_source() {
+        let mut r = info("sre", RoleSource::RoleModule);
+        r.module = "k8s".into();
+        r.path = "/s/modules/k8s/roles/sre.toml".into();
+        let mut shadowed = info("sre", RoleSource::RoleBuiltin);
+        shadowed.shadowed_by = RoleSource::RoleModule as i32;
+        let l = RoleList {
+            roles: vec![shadowed, r.clone()],
+            ..Default::default()
+        };
+        let table = render_list(&l, false);
+        assert!(table.contains("module k8s"), "{table}");
+        assert!(table.contains("(shadowed by module)"), "{table}");
+        let v = list_json(&l);
+        assert_eq!(v["roles"][1]["source"], "module");
+        assert_eq!(v["roles"][1]["module"], "k8s");
+        assert_eq!(v["roles"][0]["module"], "");
+        let detail = render_detail(&RoleDetail {
+            role: Some(r),
+            ..Default::default()
+        });
+        assert!(
+            detail.contains("source:       module k8s (/s/modules/k8s/roles/sre.toml)\n"),
+            "{detail}"
         );
     }
 

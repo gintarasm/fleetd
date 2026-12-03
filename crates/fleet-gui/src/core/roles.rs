@@ -37,6 +37,8 @@ pub const ROLE_LABEL: &str = "fleet.role";
 pub struct Role {
     pub spec: RoleSpec,
     pub source: RoleSource,
+    /// For a module's role: the module (ADR 0186).
+    pub module: String,
     /// The role file; empty for built-ins and presets.
     pub path: String,
     /// A load error: listed, never offered.
@@ -55,6 +57,7 @@ pub fn source_name(source: RoleSource) -> &'static str {
         RoleSource::RoleProject => "project",
         RoleSource::RoleBuiltin => "built-in",
         RoleSource::RolePreset => "preset",
+        RoleSource::RoleModule => "module",
         RoleSource::Unspecified => "unknown",
     }
 }
@@ -69,6 +72,7 @@ impl Role {
         Role {
             spec: info.spec.unwrap_or_default(),
             source,
+            module: info.module,
             path: info.path,
             error: (!info.error.is_empty()).then_some(info.error),
             shadowed_by,
@@ -161,7 +165,10 @@ impl Role {
 
     /// The hover text of its button: the description and the source.
     pub fn tooltip(&self) -> String {
-        let source = source_name(self.source);
+        let source = match source_name(self.source) {
+            s if self.module.is_empty() => s.to_owned(),
+            s => format!("{s} {}", self.module),
+        };
         if self.spec.description.is_empty() {
             format!("{source} role")
         } else {
@@ -196,6 +203,7 @@ pub enum Group {
     Project,
     Builtin,
     Preset,
+    Module,
 }
 
 impl Group {
@@ -205,6 +213,7 @@ impl Group {
             RoleSource::RoleProject => Group::Project,
             RoleSource::RoleBuiltin => Group::Builtin,
             RoleSource::RolePreset => Group::Preset,
+            RoleSource::RoleModule => Group::Module,
         }
     }
 
@@ -214,6 +223,7 @@ impl Group {
             Group::Project => "Project",
             Group::Builtin => "Built-in",
             Group::Preset => "Presets",
+            Group::Module => "Modules",
         }
     }
 }

@@ -8,6 +8,7 @@
 //! packages: a package is loaded by its record's name, from
 //! [`modules_dir`] only (no repository-local modules).
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -342,12 +343,6 @@ pub fn load_installed_code(
     nodes: &[&str],
 ) -> Result<Installed, String> {
     let dir = modules_dir.join(name);
-    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        return Err(format!(
-            "module {name}: {} is not a folder (fleet module update {name} reinstalls it)",
-            dir.display()
-        ));
-    }
     // Which files to keep: `module.toml`, and the component the manifest
     // names now. The package is parsed from the kept, hashed bytes, which
     // must name the same component.
@@ -360,14 +355,14 @@ pub fn load_installed_code(
     let manifest_path = Path::new(super::MANIFEST_FILE);
     let mut keep = vec![manifest_path];
     keep.extend(wasm_path.as_deref());
-    let (now, mut kept) =
-        hash_dir_keeping(&dir, &keep).map_err(|e| format!("module {name}: {e}"))?;
-    if now != hash {
-        return Err(format!(
-            "module {name}: its files changed since it was installed (fleet module update \
-             {name} reinstalls it from its source)"
-        ));
-    }
+    let mut kept: Vec<Option<Vec<u8>>> = vec![None; keep.len()];
+    check_installed(modules_dir, name, hash, |rel, chunk| {
+        if let Some(at) = keep.iter().position(|k| *k == rel) {
+            kept[at]
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(chunk);
+        }
+    })?;
     let manifest_file = dir.join(super::MANIFEST_FILE);
     let text = kept[0]
         .take()
@@ -376,12 +371,7 @@ pub fn load_installed_code(
         .map_err(|e| e.to_string())
         .and_then(|text| super::parse(&text, nodes))
         .map_err(|e| format!("module {name}: {}: {e}", manifest_file.display()))?;
-    if package.name != name {
-        return Err(format!(
-            "module {name}: its module.toml names {:?}",
-            package.name
-        ));
-    }
+    let package = named(package, name)?;
     if wasm_of(&package) != wasm_path {
         return Err(format!(
             "module {name}: its module.toml changed while it was read"
@@ -403,6 +393,101 @@ fn normal(path: &str) -> PathBuf {
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect()
+}
+
+/// Files of a package's folder, by path in it.
+pub type Files = BTreeMap<PathBuf, Vec<u8>>;
+
+/// [`load_installed`], also giving `module.toml` and the files in the role
+/// files' folders (and below) as they were hashed (ADR 0186), so what is
+/// used is what the user approved even if the folder changes right after.
+/// Each file is cut after `cap + 1` bytes, so a reader can tell one over
+/// `cap`; the package is parsed from these bytes too, so its `module.toml`
+/// must be within `cap`.
+pub fn read_installed(
+    modules_dir: &Path,
+    name: &str,
+    hash: &str,
+    nodes: &[&str],
+    cap: usize,
+) -> Result<(Package, Files), String> {
+    let manifest = super::MANIFEST_FILE;
+    // Read ahead only to pick what to keep: if it is not what gets hashed,
+    // the hash refuses the module.
+    let folders = role_folders(&modules_dir.join(name).join(manifest), nodes, cap);
+    let mut files = Files::new();
+    check_installed(modules_dir, name, hash, |rel, chunk| {
+        if rel != Path::new(manifest) && !folders.iter().any(|f| rel.starts_with(f)) {
+            return;
+        }
+        let kept = files.entry(rel.to_path_buf()).or_default();
+        let room = (cap + 1).saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    })?;
+    let text = match files.get(Path::new(manifest)) {
+        Some(b) if b.len() <= cap => std::str::from_utf8(b).map_err(|_| "is not UTF-8".to_owned()),
+        Some(_) => Err(format!("is over {} KiB", cap / 1024)),
+        None => Err("is missing".to_owned()),
+    }
+    .map_err(|e| format!("module {name}: {manifest} {e}"))?;
+    let package =
+        super::parse(text, nodes).map_err(|e| format!("module {name}: {manifest}: {e}"))?;
+    Ok((named(package, name)?, files))
+}
+
+/// The folders (in the package) of the role files `manifest` names; none
+/// if it cannot be read or parsed.
+fn role_folders(manifest: &Path, nodes: &[&str], cap: usize) -> Vec<PathBuf> {
+    let Ok((f, _)) = open_regular(manifest) else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    if f.take(cap as u64).read_to_string(&mut text).is_err() {
+        return Vec::new();
+    }
+    let Ok(package) = super::parse(&text, nodes) else {
+        return Vec::new();
+    };
+    package
+        .roles
+        .iter()
+        .filter_map(|r| normal(r).parent().map(Path::to_path_buf))
+        .collect()
+}
+
+/// `modules_dir/<name>`, checked to be a real folder with content hash
+/// `hash`; `each` sees every file's bytes as they are hashed.
+fn check_installed(
+    modules_dir: &Path,
+    name: &str,
+    hash: &str,
+    each: impl FnMut(&Path, &[u8]),
+) -> Result<PathBuf, String> {
+    let dir = modules_dir.join(name);
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return Err(format!(
+            "module {name}: {} is not a folder (fleet module update {name} reinstalls it)",
+            dir.display()
+        ));
+    }
+    let now = hash_each(&dir, each).map_err(|e| format!("module {name}: {e}"))?;
+    if now != hash {
+        return Err(format!(
+            "module {name}: its files changed since it was installed (fleet module update \
+             {name} reinstalls it from its source)"
+        ));
+    }
+    Ok(dir)
+}
+
+fn named(package: Package, name: &str) -> Result<Package, String> {
+    if package.name != name {
+        return Err(format!(
+            "module {name}: its module.toml names {:?}",
+            package.name
+        ));
+    }
+    Ok(package)
 }
 
 /// What an update changes in the approved capabilities.
@@ -436,7 +521,7 @@ pub fn cap_diff(approved: &[String], declared: &[String]) -> CapDiff {
 /// their files. A symlink or any other kind of file is an error, so a
 /// package cannot point outside its folder.
 pub fn hash_dir(dir: &Path) -> Result<String, String> {
-    hash_dir_keeping(dir, &[]).map(|(hash, _)| hash)
+    hash_each(dir, |_, _| {})
 }
 
 /// The relative paths of the regular files under `dir`, as [`hash_dir`]
@@ -450,11 +535,9 @@ fn files_of(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
-/// [`hash_dir`], also returning the bytes of the files at the relative
-/// paths `keep`, in their order (`None` for one that is not there).
-#[allow(clippy::type_complexity)]
-fn hash_dir_keeping(dir: &Path, keep: &[&Path]) -> Result<(String, Vec<Option<Vec<u8>>>), String> {
-    let mut kept = vec![None; keep.len()];
+/// [`hash_dir`], showing `each` every file's relative path and bytes, in
+/// chunks as they are hashed (an empty file as one empty chunk).
+fn hash_each(dir: &Path, mut each: impl FnMut(&Path, &[u8])) -> Result<String, String> {
     let mut files = Vec::new();
     walk(dir, Path::new(""), &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -463,16 +546,14 @@ fn hash_dir_keeping(dir: &Path, keep: &[&Path]) -> Result<(String, Vec<Option<Ve
     for (rel, path, exec) in files {
         let (mut f, meta) = open_regular(&path)?;
         let len = meta.len();
-        let at = keep
-            .iter()
-            .position(|k| *k == Path::new(std::ffi::OsStr::from_bytes(&rel)));
-        let mut keeping = at.map(|_| Vec::with_capacity(usize::try_from(len).unwrap_or(0)));
         if (meta.permissions().mode() & 0o111 != 0) != exec {
             return Err(format!("{}: changed while it was read", path.display()));
         }
         h.update(&rel);
         h.update([0, if exec { b'x' } else { b'-' }, 0]);
         h.update(len.to_be_bytes());
+        let name = Path::new(std::ffi::OsStr::from_bytes(&rel));
+        each(name, &[]);
         let mut read = 0u64;
         loop {
             let n = f
@@ -483,15 +564,10 @@ fn hash_dir_keeping(dir: &Path, keep: &[&Path]) -> Result<(String, Vec<Option<Ve
             }
             read += n as u64;
             h.update(&buf[..n]);
-            if let Some(k) = keeping.as_mut() {
-                k.extend_from_slice(&buf[..n]);
-            }
+            each(name, &buf[..n]);
         }
         if read != len {
             return Err(format!("{}: changed while it was read", path.display()));
-        }
-        if let Some(at) = at {
-            kept[at] = keeping;
         }
     }
     let digest = h.finalize();
@@ -500,7 +576,7 @@ fn hash_dir_keeping(dir: &Path, keep: &[&Path]) -> Result<(String, Vec<Option<Ve
     for b in digest {
         out.push_str(&format!("{b:02x}"));
     }
-    Ok((out, kept))
+    Ok(out)
 }
 
 /// Collects `(relative path bytes, path, executable)` of the regular files
