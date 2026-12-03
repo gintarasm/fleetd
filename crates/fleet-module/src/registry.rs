@@ -32,6 +32,17 @@ pub struct ActionCall {
     pub cwd: String,
 }
 
+/// What a terminal pane runs (ADR 0187): `argv` in `cwd`, never through
+/// a shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneCommand {
+    pub argv: Vec<String>,
+    /// A plain absolute path.
+    pub cwd: String,
+    /// The action's title (its name when it has none), for the pane's tab.
+    pub title: String,
+}
+
 /// Where a spawn starts, found on the node's host only when a spawn hook
 /// asks (ADR 0144): a spawn no hook places never touches the filesystem.
 pub trait SpawnPlace: Send + Sync {
@@ -122,6 +133,23 @@ pub trait Module: Send + Sync {
         host: &'a dyn Host,
         call: ActionCall,
     ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>>;
+
+    /// Its terminal-pane actions (ADR 0187): listed apart from
+    /// [`Module::actions`], opened with `OpenPane`, never run; static.
+    /// None by default.
+    fn panes(&self) -> Vec<ActionSpec> {
+        Vec::new()
+    }
+
+    /// What pane action `call` (one of [`Module::panes`], validated)
+    /// runs. The registry checks it against the manifest's `ui:pane` and
+    /// `exec:` before anything starts.
+    fn pane(&self, call: &ActionCall) -> Result<PaneCommand, ActionError> {
+        Err(ActionError::invalid(format!(
+            "no pane action {}",
+            call.action
+        )))
+    }
 
     /// What it observes: events and timers (ADR 0185); static (the
     /// registry reads them once). None by default.
@@ -221,6 +249,8 @@ pub struct Registry {
     entries: Vec<Entry>,
     /// Every action, in the modules' order, with its entry's index.
     actions: Vec<(ActionSpec, usize)>,
+    /// Every terminal-pane action (ADR 0187), likewise.
+    panes: Vec<(ActionSpec, usize)>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -293,6 +323,7 @@ impl Registry {
     pub fn new(modules: Vec<Arc<dyn Module>>) -> Result<Registry, String> {
         let mut entries = Vec::new();
         let mut actions = Vec::new();
+        let mut panes = Vec::new();
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
         for module in modules {
@@ -301,7 +332,16 @@ impl Registry {
                 return Err(format!("bad or repeated module id {id:?}"));
             }
             let manifest = module.manifest().map_err(|e| format!("module {id}: {e}"))?;
-            for spec in module.actions() {
+            // `ui:pane` is checked when a pane opens (the loader already
+            // refused a package without it), so a stale package keeps its
+            // `run` actions.
+            let module_panes = module.panes();
+            let all = module
+                .actions()
+                .into_iter()
+                .map(|spec| (spec, false))
+                .chain(module_panes.into_iter().map(|spec| (spec, true)));
+            for (spec, pane) in all {
                 let short = spec
                     .name
                     .strip_prefix(&id)
@@ -314,7 +354,8 @@ impl Registry {
                     ));
                 }
                 check_spec(&spec)?;
-                actions.push((spec, entries.len()));
+                let to = if pane { &mut panes } else { &mut actions };
+                to.push((spec, entries.len()));
             }
             let info = ModuleInfo {
                 id,
@@ -330,7 +371,20 @@ impl Registry {
             });
         }
         check_stamps(&entries)?;
-        Ok(Registry { entries, actions })
+        Ok(Registry {
+            entries,
+            actions,
+            panes,
+        })
+    }
+
+    /// The terminal-pane actions `caller` may open (ADR 0187): the
+    /// user's only, whatever their `callers` say.
+    pub fn list_panes(&self, caller: Caller) -> Vec<ActionSpec> {
+        if caller != Caller::User {
+            return Vec::new();
+        }
+        self.panes.iter().map(|(spec, _)| spec.clone()).collect()
     }
 
     /// Whether some module subscribes to an event or has a timer.
@@ -438,6 +492,50 @@ impl Registry {
             cwd: req.cwd,
         };
         entry.module.run(&host, call).await
+    }
+
+    /// What pane action `req` runs (ADR 0187), for the user only: its
+    /// params validated as [`Registry::run`]'s, then its argv held to the
+    /// manifest's `ui:pane` and `exec:` capabilities. Nothing is started.
+    pub async fn open_pane<'h, H: Host + 'h>(
+        &self,
+        req: RunAction,
+        cancel: CancelFlag,
+        make_host: impl FnOnce(&ModuleInfo) -> H,
+    ) -> Result<PaneCommand, ActionError> {
+        let Some((spec, at)) = self.panes.iter().find(|(s, _)| s.name == req.name) else {
+            return Err(ActionError::invalid(format!(
+                "no pane action {:?}",
+                req.name
+            )));
+        };
+        let entry = &self.entries[*at];
+        let raw = make_host(&entry.info);
+        if raw.caller() != Caller::User {
+            return Err(ActionError::forbidden("only the user opens terminal panes"));
+        }
+        let host = Checked::new(&raw, &entry.manifest, cancel);
+        let params = validate(spec, &host, entry.info.owned_prefix.as_deref(), req.params).await?;
+        let call = ActionCall {
+            action: spec.name[entry.info.id.len() + 1..].to_owned(),
+            params,
+            cwd: req.cwd,
+        };
+        let pane = entry.module.pane(&call)?;
+        let program = pane.argv.first().map(String::as_str).unwrap_or_default();
+        if !entry.manifest.allows_pane() {
+            return Err(ActionError::forbidden(format!(
+                "{}: module {} lacks the capability ui:pane",
+                spec.name, entry.info.id
+            )));
+        }
+        if program.is_empty() || !entry.manifest.allows_exec(program) {
+            return Err(ActionError::forbidden(format!(
+                "{}: module {} lacks the capability exec:{program}",
+                spec.name, entry.info.id
+            )));
+        }
+        Ok(pane)
     }
 }
 

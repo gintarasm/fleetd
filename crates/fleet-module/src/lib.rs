@@ -10,6 +10,7 @@
 //! its [`Manifest`]'s capabilities ([`checked`]), and every call's params
 //! against the action's schema and the caller's scope ([`params`]).
 
+pub mod builtin;
 pub mod checked;
 pub mod error;
 pub mod events;
@@ -33,5 +34,6 @@ pub use host::{
 pub use manifest::{Capability, Manifest};
 pub use params::{Params, validate};
 pub use registry::{
-    ActionCall, ActionOutcome, Live, Module, ModuleInfo, Registry, SpawnContext, SpawnPlace,
+    ActionCall, ActionOutcome, Live, Module, ModuleInfo, PaneCommand, Registry, SpawnContext,
+    SpawnPlace,
 };

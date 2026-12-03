@@ -408,6 +408,8 @@ impl Daemon {
             // Execs (ADR 0091) run in their own sessions: nothing else
             // would end them.
             fleet_node::primitives::kill_all_execs();
+            // Panes (ADR 0187) likewise; a no-op if none was opened.
+            crate::server::pane::kill_all();
             node.shutdown()
         })
         .await

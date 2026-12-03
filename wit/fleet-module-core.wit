@@ -1,0 +1,279 @@
+/// The core part of a fleetd module (ADR 0180, 0183): a WASM component
+/// fleetd runs on the controller. It mirrors `fleet_module::Module` (the
+/// `run` export) and `fleet_module::Host` (the `host` import). Every host
+/// call is checked against the module's approved capabilities before it
+/// reaches the node; a refused call returns `error.forbidden` to the
+/// guest, which may handle it.
+///
+/// The component may import nothing else: no WASI, so no files, clock,
+/// randomness, environment or network except through `host`.
+package fleet:module@1.0.0;
+
+interface types {
+    /// Label (or environment) pairs; keys are unique.
+    type labels = list<tuple<string, string>>;
+
+    /// A param's value, by kind: `string`, `text`, `choice`, `path` and
+    /// `node` are `str`; `bool` is `flag`; `int`, `duration` (milliseconds)
+    /// and `agent` (the agent's id) are `int`; `argv` is `items`; `labels`
+    /// is `pairs`.
+    variant value {
+        str(string),
+        flag(bool),
+        int(s64),
+        items(list<string>),
+        pairs(labels),
+    }
+
+    record param {
+        key: string,
+        value: value,
+    }
+
+    /// Who invoked the action.
+    variant caller {
+        user,
+        /// An agent, by id; its scope is its descendants.
+        agent(u64),
+    }
+
+    /// How a call fails.
+    variant error {
+        /// Scope or a capability; shown as `forbidden: <reason>`.
+        forbidden(string),
+        /// A bad call: unknown action or param, wrong kind, missing value.
+        invalid(string),
+        /// It ran and failed.
+        failed(string),
+        /// The caller went away.
+        cancelled,
+    }
+
+    enum agent-state {
+        unspecified,
+        running,
+        exited,
+        lost,
+    }
+
+    record agent {
+        id: u64,
+        program: string,
+        args: list<string>,
+        cwd: string,
+        state: agent-state,
+        exit-code: option<s32>,
+        created-unix-ms: s64,
+        labels: labels,
+    }
+
+    /// One call of one of the module's actions, already validated against
+    /// its params (kinds, choices, scope, defaults filled in).
+    record call {
+        /// The action's name without the module's (`pods` for `k8s.pods`).
+        action: string,
+        params: list<param>,
+        /// The caller's working directory (may be empty).
+        cwd: string,
+        caller: caller,
+    }
+
+    enum file-status {
+        unspecified,
+        added,
+        modified,
+        deleted,
+        renamed,
+        copied,
+        type-changed,
+    }
+
+    record hunk {
+        old-start: u32,
+        old-lines: u32,
+        new-start: u32,
+        new-lines: u32,
+        header: string,
+        /// Unified-diff lines (' ', '+', '-' or '\' first), '\n'-separated.
+        body: list<u8>,
+    }
+
+    record file-diff {
+        old-path: string,
+        new-path: string,
+        status: file-status,
+        binary: bool,
+        additions: u32,
+        deletions: u32,
+        hunks: list<hunk>,
+        hunks-omitted: bool,
+        old-mode: string,
+        new-mode: string,
+    }
+
+    record diff-view {
+        title: string,
+        from-label: string,
+        to-label: string,
+        files: list<file-diff>,
+        files-changed: u32,
+        additions: u64,
+        deletions: u64,
+        truncated: bool,
+    }
+
+    record table-row {
+        cells: list<string>,
+        agent-id: option<u64>,
+        path: string,
+    }
+
+    record table-view {
+        title: string,
+        columns: list<string>,
+        rows: list<table-row>,
+    }
+
+    record text-view {
+        title: string,
+        text: string,
+    }
+
+    variant view {
+        diff(diff-view),
+        table(table-view),
+        text(text-view),
+    }
+
+    record spawned {
+        agent: agent,
+        message: string,
+    }
+
+    /// A refusal the user can override by calling again with `retry`
+    /// merged into the params.
+    record refused {
+        reason: string,
+        retry: list<param>,
+    }
+
+    /// What an action returns when it does not fail.
+    variant outcome {
+        done(string),
+        spawned(spawned),
+        view(view),
+        refused(refused),
+        /// A JSON document whose schema the action defines.
+        data(string),
+    }
+
+    record exec-request {
+        argv: list<string>,
+        /// Absolute.
+        cwd: string,
+        env: labels,
+        clear-env: bool,
+        stdin: option<list<u8>>,
+        /// 0: the node's default (10 minutes).
+        timeout-ms: u64,
+        /// 0: the node's cap.
+        max-output: u64,
+    }
+
+    record exec-output {
+        /// None when killed by a signal or the timeout.
+        exit-code: option<s32>,
+        stdout: list<u8>,
+        stderr: list<u8>,
+        timed-out: bool,
+        stdout-truncated: bool,
+        stderr-truncated: bool,
+    }
+
+    record file-data {
+        data: list<u8>,
+        size: u64,
+        mtime-unix-ms: s64,
+        eof: bool,
+    }
+
+    enum entry-kind {
+        other,
+        file,
+        dir,
+        symlink,
+    }
+
+    record dir-entry {
+        name: string,
+        kind: entry-kind,
+        size: u64,
+        mtime-unix-ms: s64,
+    }
+
+    record dir-listing {
+        entries: list<dir-entry>,
+        truncated: bool,
+    }
+
+    record spawn-request {
+        program: string,
+        args: list<string>,
+        cwd: string,
+        env: labels,
+        labels: labels,
+    }
+
+    record forgotten {
+        ids: list<u64>,
+        refused: list<u64>,
+    }
+}
+
+/// What the module may call. Each call acts as the action's caller (its
+/// scope, quotas and approvals) and needs the capability named.
+interface host {
+    use types.{error, labels, param, outcome, agent, exec-request, exec-output, file-data, dir-listing, spawn-request, forgotten};
+
+    /// Runs a program on the node (`exec:<argv[0]>`).
+    exec: func(req: exec-request) -> result<exec-output, error>;
+    /// Reads part of a file (`fs:read:<prefix>`).
+    read-file: func(path: string, offset: u64, max-bytes: u64) -> result<file-data, error>;
+    /// Lists a folder (`fs:read:<prefix>`).
+    list-dir: func(path: string, max-entries: u32) -> result<dir-listing, error>;
+    /// Starts an agent as the caller (`spawn`).
+    spawn: func(req: spawn-request) -> result<agent, error>;
+    /// Whether the caller may spawn one more agent now (`spawn`).
+    check-spawn: func() -> result<_, error>;
+    /// The agents in the caller's scope whose labels contain `selector`.
+    list-agents: func(selector: labels) -> result<list<agent>, error>;
+    /// Every running agent on the node, reduced to id, state, cwd, name
+    /// and the module's own labels, for safety checks only.
+    running-agents: func() -> result<list<agent>, error>;
+    /// Sets and removes labels of the module's own prefix (`labels:<prefix>`).
+    set-labels: func(agent: u64, set: labels, remove: list<string>) -> result<_, error>;
+    /// Forgets exited agents in the caller's scope (`spawn`).
+    forget: func(ids: list<u64>) -> result<forgotten, error>;
+    /// The module's own settings, defaults filled in.
+    settings: func() -> result<list<param>, error>;
+    /// The module's key-value storage (`storage:own`).
+    storage-get: func(key: string) -> result<option<list<u8>>, error>;
+    storage-put: func(key: string, value: list<u8>) -> result<_, error>;
+    storage-delete: func(key: string) -> result<bool, error>;
+    storage-keys: func(prefix: string) -> result<list<string>, error>;
+    /// Shows the user a notification (`notify`).
+    notify: func(title: string, body: string) -> result<_, error>;
+    /// Writes to the mailbox of an agent in the caller's scope (`message`).
+    message: func(agent: u64, text: string) -> result<_, error>;
+    /// Runs another module's action as the caller
+    /// (`action:<module>.<action>`).
+    run-action: func(name: string, params: list<param>, cwd: string) -> result<outcome, error>;
+}
+
+world core {
+    import host;
+    use types.{call, outcome, error};
+
+    /// Runs one call of one of the module's actions.
+    export run: func(call: call) -> result<outcome, error>;
+}

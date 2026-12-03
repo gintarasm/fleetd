@@ -298,6 +298,8 @@ impl Restart {
                 // Execs (ADR 0091) are in their own sessions and would
                 // outlive the new daemon: a restart kills them.
                 fleet_node::primitives::kill_all_execs();
+                // Panes (ADR 0187) likewise; a no-op if none was opened.
+                crate::server::pane::kill_all();
                 let e = handoff::exec(binary, &self.state_dir, record_fd, &keep, &pids);
                 format!("exec {}: {e}", binary.display())
             }

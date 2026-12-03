@@ -26,6 +26,9 @@ pub enum Capability {
     UiPane,
     /// `notify`: show the user a notification.
     Notify,
+    /// `message`: write to the mailbox of an agent in the caller's scope
+    /// (ADR 0183).
+    Message,
     /// `net:<host>`: reach `host` (`*.example.com` and `host:port` too).
     /// Parsed and kept, but not granted until a slice implements network
     /// access (ADR 0181).
@@ -115,6 +118,7 @@ impl std::fmt::Display for Capability {
             Capability::Action(p) => write!(f, "action:{p}"),
             Capability::UiPane => f.write_str("ui:pane"),
             Capability::Notify => f.write_str("notify"),
+            Capability::Message => f.write_str("message"),
             Capability::Net(h) => write!(f, "net:{h}"),
         }
     }
@@ -140,6 +144,9 @@ impl Capability {
         }
         if s == "notify" {
             return Ok(Capability::Notify);
+        }
+        if s == "message" {
+            return Ok(Capability::Message);
         }
         if let Some(pattern) = s.strip_prefix("action:") {
             if !valid_action_pattern(pattern) {
@@ -264,6 +271,10 @@ impl Manifest {
         self.capabilities.contains(&Capability::Notify)
     }
 
+    pub fn allows_message(&self) -> bool {
+        self.capabilities.contains(&Capability::Message)
+    }
+
     /// The label prefix the module owns.
     pub fn owned_prefix(&self) -> Option<&str> {
         self.capabilities.iter().find_map(|c| match c {
@@ -333,6 +344,7 @@ mod tests {
             "action:k8s.*",
             "ui:pane",
             "notify",
+            "message",
             "net:*.example.com:443",
         ] {
             assert_eq!(Capability::parse(s).unwrap().to_string(), s);
@@ -451,11 +463,12 @@ mod tests {
     }
 
     #[test]
-    fn pane_and_notify_are_flags() {
-        let m = manifest(&["ui:pane", "notify"]);
-        assert!(m.allows_pane() && m.allows_notify());
+    fn pane_notify_and_message_are_flags() {
+        let m = manifest(&["ui:pane", "notify", "message"]);
+        assert!(m.allows_pane() && m.allows_notify() && m.allows_message());
         let none = manifest(&["net:x.y"]);
-        assert!(!none.allows_pane() && !none.allows_notify());
+        assert!(!none.allows_pane() && !none.allows_notify() && !none.allows_message());
+        assert!(Capability::parse("message:x").is_err());
     }
 
     #[test]

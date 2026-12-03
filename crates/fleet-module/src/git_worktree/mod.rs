@@ -23,10 +23,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fleet_proto::param_value::Value;
-use fleet_proto::{
-    ActionCallers, ActionRefused, ActionSpec, AgentInfo, AgentState, ParamKind, ParamSpec,
-    ParamValue,
-};
+use fleet_proto::{ActionRefused, ActionSpec, AgentInfo, AgentState, ParamValue};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ActionError;
@@ -319,236 +316,11 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn param(key: &str, title: &str, kind: ParamKind, help: &str) -> ParamSpec {
-    ParamSpec {
-        key: key.into(),
-        title: title.into(),
-        kind: kind as i32,
-        help: help.into(),
-        ..Default::default()
-    }
-}
-
-fn required(mut p: ParamSpec) -> ParamSpec {
-    p.required = true;
-    p
-}
-
-fn default(mut p: ParamSpec, v: Value) -> ParamSpec {
-    p.default = Some(ParamValue { value: Some(v) });
-    p
-}
-
-fn placeholder(mut p: ParamSpec, text: &str) -> ParamSpec {
-    p.placeholder = text.into();
-    p
-}
-
-fn action(
-    name: &str,
-    title: &str,
-    description: &str,
-    callers: ActionCallers,
-    destructive: bool,
-    target_param: &str,
-    params: Vec<ParamSpec>,
-) -> ActionSpec {
-    ActionSpec {
-        name: format!("{ID}.{name}"),
-        title: title.into(),
-        description: description.into(),
-        params,
-        callers: callers as i32,
-        destructive,
-        target_param: target_param.into(),
-    }
-}
-
-fn agent_or_path() -> [ParamSpec; 2] {
-    [
-        param(
-            "agent",
-            "Agent",
-            ParamKind::ParamAgent,
-            "The agent whose worktree it is (or give a path)",
-        ),
-        param(
-            "path",
-            "Worktree",
-            ParamKind::ParamPath,
-            "A folder in the worktree (or give an agent)",
-        ),
-    ]
-}
-
-fn repo_param() -> ParamSpec {
-    param(
-        "repo",
-        "Repository",
-        ParamKind::ParamPath,
-        "Any checkout of the repository; the caller's folder when not given",
-    )
-}
-
-/// The module's actions (M4 spec §3): names and params are what clients
-/// call (the GUI and `fleet wt`), so they do not change.
+/// The module's actions, as its compiled-in `module.toml` declares them
+/// (ADR 0180 §6; M4 spec §3): names and params are what clients call (the
+/// GUI and `fleet wt`), so they do not change.
 pub fn specs() -> Vec<ActionSpec> {
-    use ActionCallers::{User, UserAndAgents as Both};
-    use ParamKind::*;
-    let [agent, path] = agent_or_path();
-    vec![
-        action(
-            "new-agent",
-            "New Agent in a Worktree",
-            "Makes a git worktree on a new branch and starts an agent in it",
-            Both,
-            false,
-            "",
-            vec![
-                placeholder(
-                    required(param(
-                        "slug",
-                        "Slug",
-                        ParamString,
-                        "The worktree's folder name: letters, digits, . _ -",
-                    )),
-                    "issue-140",
-                ),
-                required(param(
-                    "command",
-                    "Command",
-                    ParamArgv,
-                    "The agent's program and arguments",
-                )),
-                repo_param(),
-                param(
-                    "base",
-                    "Base",
-                    ParamString,
-                    "The ref to branch from; the default branch when not given",
-                ),
-                param(
-                    "branch",
-                    "Branch",
-                    ParamString,
-                    "The new branch; the configured prefix + slug when not given",
-                ),
-                param("name", "Name", ParamString, "The agent's name"),
-                param("labels", "Labels", ParamLabels, "The agent's labels"),
-                default(
-                    param(
-                        "reuse",
-                        "Reuse",
-                        ParamBool,
-                        "Start the agent in the slug's existing worktree",
-                    ),
-                    Value::Bool(false),
-                ),
-                default(
-                    param(
-                        "shared",
-                        "Shared",
-                        ParamBool,
-                        "With reuse: even if another agent is working there",
-                    ),
-                    Value::Bool(false),
-                ),
-            ],
-        ),
-        action(
-            "diff",
-            "Show Changes",
-            "What changed in a worktree: against its base, uncommitted, or committed",
-            Both,
-            false,
-            "agent",
-            vec![
-                agent.clone(),
-                path.clone(),
-                ParamSpec {
-                    choices: vec!["base".into(), "uncommitted".into(), "committed".into()],
-                    ..default(
-                        param(
-                            "against",
-                            "Against",
-                            ParamChoice,
-                            "base: everything since the merge base; uncommitted: against HEAD; committed: commits only",
-                        ),
-                        Value::String("base".into()),
-                    )
-                },
-                param(
-                    "file",
-                    "File",
-                    ParamString,
-                    "Only this file (a path in the worktree)",
-                ),
-                default(
-                    param(
-                        "context",
-                        "Context",
-                        ParamInt,
-                        "Lines of context around changes",
-                    ),
-                    Value::Int(3),
-                ),
-            ],
-        ),
-        action(
-            "archive",
-            "Archive Worktree",
-            "Removes a worktree and its merged branch",
-            Both,
-            true,
-            "agent",
-            vec![
-                agent,
-                path,
-                ParamSpec {
-                    user_only: true,
-                    ..param(
-                        "force",
-                        "Force",
-                        ParamBool,
-                        "Even with uncommitted changes or unmerged commits (deletes the branch)",
-                    )
-                },
-                default(
-                    param("keep_branch", "Keep Branch", ParamBool, "Keep the branch"),
-                    Value::Bool(false),
-                ),
-            ],
-        ),
-        action(
-            "ls",
-            "List Worktrees",
-            "The repository's worktrees: branch, base, ahead/behind, dirty, merged, agents",
-            Both,
-            false,
-            "",
-            vec![repo_param()],
-        ),
-        action(
-            "prune",
-            "Prune Worktrees",
-            "Archives every worktree this module made that is clean, merged and has no running agent",
-            User,
-            true,
-            "",
-            vec![
-                repo_param(),
-                default(
-                    param(
-                        "dry_run",
-                        "Dry Run",
-                        ParamBool,
-                        "Only list what would be removed",
-                    ),
-                    Value::Bool(false),
-                ),
-            ],
-        ),
-    ]
+    crate::builtin::GIT_WORKTREE.specs()
 }
 
 /// The repository a `repo` param (else the caller's cwd) names.
@@ -568,13 +340,7 @@ impl Module for GitWorktree {
     }
 
     fn manifest(&self) -> Result<Manifest, String> {
-        Manifest::parse(&[
-            "exec:git",
-            "fs:read:*",
-            "spawn",
-            "labels:git.",
-            "storage:own",
-        ])
+        Ok(crate::builtin::GIT_WORKTREE.core.manifest.clone())
     }
 
     fn actions(&self) -> Vec<ActionSpec> {

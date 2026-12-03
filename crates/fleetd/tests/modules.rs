@@ -1,16 +1,20 @@
 //! Installed modules over the wire (ADR 0182; modules spec §2) against a
 //! real daemon with a temp state dir: add from a folder and from a bare git
 //! repository, pins, approvals, a changed folder, update, rm, enable,
-//! disable, reload; and that agents may not manage modules.
+//! disable, reload; that agents may not manage modules; and that the
+//! built-ins are listed as built-in and cannot be removed (ADR 0180 §6).
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fleet_client::Connection;
+use fleet_proto::action_result::Outcome;
+use fleet_proto::param_value::Value;
 use fleet_proto::{
-    InstalledModule, ModuleAdd, ModuleDisable, ModuleEnable, ModuleList, ModulePlan, ModuleReload,
-    ModuleRemove, ModuleUpdate, SpawnAgent, request, response,
+    ActionSpec, InstalledModule, ListActions, ModuleAdd, ModuleDisable, ModuleEnable, ModuleList,
+    ModulePlan, ModuleReload, ModuleRemove, ModuleUpdate, ParamValue, ReadInbox, RunAction,
+    SpawnAgent, request, response, view,
 };
 
 struct Daemon(Child);
@@ -143,11 +147,17 @@ impl Fixture {
         }
     }
 
-    fn ls(&mut self) -> Vec<InstalledModule> {
+    /// Every listed module, the built-ins first.
+    fn ls_all(&mut self) -> Vec<InstalledModule> {
         match self.call(request::Kind::ModuleList(ModuleList {})).unwrap() {
             response::Kind::InstalledModules(l) => l.modules,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The installed modules (not the built-ins).
+    fn ls(&mut self) -> Vec<InstalledModule> {
+        self.ls_all().into_iter().filter(|m| !m.builtin).collect()
     }
 
     fn reload(&mut self, name: &str) -> Result<Vec<InstalledModule>, String> {
@@ -340,6 +350,58 @@ fn rm_deletes_the_folder_and_the_record() {
 }
 
 #[test]
+fn ls_lists_the_built_ins_as_built_in() {
+    let mut f = fixture();
+    let all = f.ls_all();
+    let names: Vec<_> = all.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["git-worktree", "projects"]);
+    for m in &all {
+        assert!(m.builtin, "{}", m.name);
+        assert!(m.enabled, "{}", m.name);
+        assert_eq!(m.source, "built-in");
+        assert_eq!(m.problem, "");
+        assert!(!m.description.is_empty());
+        assert!(!m.version.is_empty());
+    }
+    assert_eq!(all[1].capabilities, ["storage:own", "stamp:project"]);
+    assert!(all[0].capabilities.contains(&"exec:git".to_string()));
+    // Installed modules follow them.
+    let src = f.src.path().join("k8s");
+    package(&src, "k8s", &[]);
+    f.add_approved(src.to_str().unwrap());
+    let all = f.ls_all();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2].name, "k8s");
+    assert!(!all[2].builtin);
+}
+
+#[test]
+fn a_built_in_cannot_be_removed_disabled_updated_or_shadowed() {
+    let mut f = fixture();
+    for name in ["git-worktree", "projects"] {
+        let e = f
+            .call(request::Kind::ModuleRemove(ModuleRemove {
+                name: name.into(),
+                purge: true,
+            }))
+            .unwrap_err();
+        assert!(e.contains("built in"), "{e}");
+        let e = f.enable(name, false).unwrap_err();
+        assert!(e.contains("built in"), "{e}");
+        let e = f.update(name, "").unwrap_err();
+        assert!(e.contains("built in"), "{e}");
+        // A package of a built-in's name is refused before anything is
+        // copied.
+        let src = f.src.path().join(name);
+        package(&src, name, &[]);
+        let e = f.add(src.to_str().unwrap(), "").unwrap_err();
+        assert!(e.contains("built-in module's name"), "{e}");
+        assert!(!f.modules().join(name).exists());
+    }
+    assert_eq!(f.ls_all().len(), 2, "both still listed");
+}
+
+#[test]
 fn modules_come_only_from_the_modules_folder_never_a_repository() {
     let mut f = fixture();
     let repo = f.src.path().join("repo");
@@ -363,6 +425,11 @@ fn modules_come_only_from_the_modules_folder_never_a_repository() {
 
 /// A user-spawned agent's token.
 fn agent_token(user: &mut Connection, dir: &Path) -> String {
+    spawned_agent(user, dir).1
+}
+
+/// A user-spawned agent's id and token.
+fn spawned_agent(user: &mut Connection, dir: &Path) -> (u64, String) {
     let tok = dir.join("token");
     let script = format!(
         "printf %s \"$FLEET_AGENT_TOKEN\" > {0}.tmp && mv {0}.tmp {0}; exec sleep 600",
@@ -373,11 +440,14 @@ fn agent_token(user: &mut Connection, dir: &Path) -> String {
         args: vec!["-c".into(), script],
         ..Default::default()
     };
-    user.call(request::Kind::Spawn(Box::new(req))).unwrap();
+    let id = match user.call(request::Kind::Spawn(Box::new(req))).unwrap() {
+        response::Kind::Spawned(info) => info.id,
+        other => panic!("{other:?}"),
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(s) = std::fs::read_to_string(&tok) {
-            return s;
+            return (id, s);
         }
         assert!(Instant::now() < deadline, "token never appeared");
         std::thread::sleep(Duration::from_millis(20));
@@ -450,4 +520,232 @@ fn approval_covers_only_the_content_that_was_shown() {
     assert!(!stale.done);
     assert_eq!(f.ls()[0].capabilities, ["notify", "exec:*"]);
     assert_eq!(f.ls()[0].hash, again.hash);
+}
+
+/// The WASM host crate's test component (ADR 0183 §11).
+const FIXTURE_WASM: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../fleet-module-host/tests/fixtures/fixture.wasm"
+);
+
+/// A package around the test component: `caps`, and `extra` appended to
+/// its `module.toml`.
+fn wasm_package(dir: &Path, caps: &[&str], extra: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let caps = caps
+        .iter()
+        .map(|c| format!("{c:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = format!(
+        r#"schema = 1
+name = "fixture"
+version = "0.1.0"
+api = "fleet:module@1"
+
+[core]
+wasm = "fixture.wasm"
+capabilities = [{caps}]
+
+[[core.actions]]
+name = "fixture.echo"
+callers = ["user", "agents"]
+params = [{{ key = "s", kind = "string" }}, {{ key = "n", kind = "int" }}]
+
+[[core.actions]]
+name = "fixture.notify"
+
+[[core.actions]]
+name = "fixture.message"
+params = [{{ key = "agent", kind = "int", required = true }}]
+
+[[core.actions]]
+name = "fixture.call"
+params = [{{ key = "target", kind = "string", required = true }}]
+{extra}"#
+    );
+    std::fs::write(dir.join("module.toml"), text).unwrap();
+    std::fs::copy(FIXTURE_WASM, dir.join("fixture.wasm")).unwrap();
+}
+
+impl Fixture {
+    fn actions(&mut self) -> Vec<String> {
+        match self
+            .call(request::Kind::ListActions(ListActions {}))
+            .unwrap()
+        {
+            response::Kind::ActionList(l) => {
+                l.actions.into_iter().map(|a: ActionSpec| a.name).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn run(&mut self, name: &str, params: Vec<(&str, Value)>) -> Result<Outcome, String> {
+        let req = RunAction {
+            name: name.into(),
+            params: params
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), ParamValue { value: Some(v) }))
+                .collect(),
+            cwd: "/".into(),
+        };
+        match self.call(request::Kind::RunAction(Box::new(req)))? {
+            response::Kind::ActionResult(r) => Ok(r.outcome.expect("an outcome")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn user_inbox(&mut self) -> Vec<String> {
+        let req = ReadInbox {
+            since: None,
+            max: 0,
+        };
+        match self.call(request::Kind::ReadInbox(req)).unwrap() {
+            response::Kind::Inbox(i) => i.messages.into_iter().map(|m| m.body).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn done(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Done(d) => d.message,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_installed_wasm_module_runs_through_fleetd() {
+    let mut f = fixture();
+    let src = f.src.path().join("fixture");
+    wasm_package(&src, &["notify", "message", "action:fixture.echo"], "");
+    f.add_approved(src.to_str().unwrap());
+    let actions = f.actions();
+    for a in [
+        "fixture.echo",
+        "fixture.notify",
+        "fixture.message",
+        "fixture.call",
+    ] {
+        assert!(actions.contains(&a.to_string()), "{a}: {actions:?}");
+    }
+
+    // Params in, a view out.
+    let echo = f
+        .run(
+            "fixture.echo",
+            vec![("s", Value::String("a b;c".into())), ("n", Value::Int(7))],
+        )
+        .unwrap();
+    let Outcome::View(v) = echo else {
+        panic!("{echo:?}")
+    };
+    let Some(view::Kind::Table(t)) = v.kind else {
+        panic!("{v:?}")
+    };
+    let rows: Vec<Vec<String>> = t.rows.into_iter().map(|r| r.cells).collect();
+    assert!(
+        rows.contains(&vec!["s".into(), "str a b;c".into()]),
+        "{rows:?}"
+    );
+    assert!(rows.contains(&vec!["n".into(), "int 7".into()]), "{rows:?}");
+    assert!(
+        rows.contains(&vec!["caller".into(), "user".into()]),
+        "{rows:?}"
+    );
+
+    // notify: the user's mailbox, naming the module.
+    assert_eq!(done(f.run("fixture.notify", vec![]).unwrap()), "notified");
+    let inbox = f.user_inbox();
+    assert!(
+        inbox.contains(&"[fixture] hello\nfrom fixture".to_string()),
+        "{inbox:?}"
+    );
+
+    // message: to an agent's mailbox, as the caller.
+    let (id, token) = spawned_agent(&mut f.user, f.src.path());
+    let sock = f.state.path().join("fleetd.sock");
+    let mut agent = Connection::unix_as(&sock, "agent", Some(&token)).unwrap();
+    let sent = f.run("fixture.message", vec![("agent", Value::Int(id as i64))]);
+    assert_eq!(done(sent.unwrap()), "sent");
+    let got = match agent.call(request::Kind::ReadInbox(ReadInbox {
+        since: None,
+        max: 0,
+    })) {
+        Ok(response::Kind::Inbox(i)) => i.messages,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].body, "hi from fixture");
+    assert_eq!(got[0].sender, None, "from the caller, the user");
+    // An agent that does not exist is not in the caller's scope.
+    let e = f
+        .run("fixture.message", vec![("agent", Value::Int(9999))])
+        .unwrap_err();
+    assert!(e.contains("forbidden"), "{e}");
+
+    // run-action: another action as the caller, with its capability only.
+    let nested = f
+        .run(
+            "fixture.call",
+            vec![("target", Value::String("fixture.echo".into()))],
+        )
+        .unwrap();
+    assert!(matches!(nested, Outcome::View(_)), "{nested:?}");
+    let e = f
+        .run(
+            "fixture.call",
+            vec![("target", Value::String("projects.ls".into()))],
+        )
+        .unwrap_err();
+    assert!(
+        e.contains("forbidden") && e.contains("action:projects.ls"),
+        "{e}"
+    );
+}
+
+#[test]
+fn enable_disable_update_and_reload_swap_a_wasm_module() {
+    let mut f = fixture();
+    let src = f.src.path().join("fixture");
+    wasm_package(&src, &[], "");
+    f.add_approved(src.to_str().unwrap());
+    let echo = |f: &mut Fixture| f.run("fixture.echo", vec![]).map(|_| ());
+    echo(&mut f).unwrap();
+
+    f.enable("fixture", false).unwrap();
+    assert!(!f.actions().iter().any(|a| a.starts_with("fixture.")));
+    assert!(echo(&mut f).unwrap_err().contains("no action"));
+    f.enable("fixture", true).unwrap();
+    echo(&mut f).unwrap();
+
+    // A reload builds and compiles it again; calls go on.
+    let r = f.reload("fixture").unwrap();
+    assert_eq!(r[0].problem, "");
+    echo(&mut f).unwrap();
+
+    // An update swaps in the new package: a new action of the component.
+    wasm_package(
+        &src,
+        &[],
+        "\n[[core.actions]]\nname = \"fixture.outcome\"\n\
+         params = [{ key = \"kind\", kind = \"string\", required = true }]\n",
+    );
+    assert!(f.update("fixture", "").unwrap().done);
+    let out = f
+        .run(
+            "fixture.outcome",
+            vec![("kind", Value::String("done".into()))],
+        )
+        .unwrap();
+    assert_eq!(done(out), "all done");
+    // A guest error is the call's error.
+    let e = f
+        .run(
+            "fixture.outcome",
+            vec![("kind", Value::String("failed".into()))],
+        )
+        .unwrap_err();
+    assert!(e.contains("it broke"), "{e}");
 }

@@ -5,6 +5,11 @@
 //! blocking pool, one management request at a time; nothing here runs
 //! unless one of these requests is made.
 //!
+//! The built-ins (git-worktree, projects; ADR 0180 §6) are listed first,
+//! as built-in, from their compiled-in manifests. They have no record or
+//! folder: they cannot be removed, enabled, disabled, updated or
+//! reloaded, and no package may take a built-in's name.
+//!
 //! The record in the node's store is what the user approved; the folder in
 //! `<state_dir>/modules/<name>/` must still hash to it to load.
 //!
@@ -17,9 +22,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use fleet_module::builtin;
 use fleet_module::manifest::valid_name;
-use fleet_module::package::LOCAL_NODE;
 use fleet_module::package::install::{self, Source, Staged};
+use fleet_module::package::{LOCAL_NODE, Package};
 use fleet_node::node::Node;
 use fleet_node::store::ModuleRecord;
 use fleet_proto::{
@@ -74,9 +80,21 @@ fn unknown(name: &str) -> String {
     format!("unknown module {name:?} (fleet module ls lists the installed ones)")
 }
 
+/// Refuses `doing` ("removed", …) to built-in `name`.
+fn not_builtin(name: &str, doing: &str) -> Result<(), String> {
+    match builtin::package(name) {
+        Some(_) => Err(format!(
+            "module {name} is built in: it ships with fleetd and cannot be {doing}"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// `name`'s record, or "unknown module"; a name that is not a module name
-/// never reaches the filesystem.
-fn record(node: &Node, name: &str) -> Result<ModuleRecord, String> {
+/// never reaches the filesystem. A built-in's name is refused as one that
+/// cannot be `doing`.
+fn record(node: &Node, name: &str, doing: &str) -> Result<ModuleRecord, String> {
+    not_builtin(name, doing)?;
     if !valid_name(name) {
         return Err(unknown(name));
     }
@@ -103,6 +121,21 @@ fn installed(dir: &Path, rec: ModuleRecord) -> InstalledModule {
         problem,
         installed_unix_ms: rec.installed_ms,
         updated_unix_ms: rec.updated_ms,
+        builtin: false,
+    }
+}
+
+/// A built-in as listed: always enabled, from its compiled-in manifest.
+fn builtin_listed(p: &Package) -> InstalledModule {
+    InstalledModule {
+        name: p.name.clone(),
+        version: p.version.clone(),
+        description: p.description.clone(),
+        source: builtin::SOURCE.into(),
+        capabilities: install::capabilities(p),
+        enabled: true,
+        builtin: true,
+        ..Default::default()
     }
 }
 
@@ -167,8 +200,9 @@ pub(super) async fn list(node: &Arc<Node>, shared: &Arc<Shared>) -> response::Ki
             }
             m
         };
+        let builtins = builtin::packages().into_iter().map(builtin_listed);
         Ok(response::Kind::InstalledModules(InstalledModules {
-            modules: recs.into_iter().map(listed).collect(),
+            modules: builtins.chain(recs.into_iter().map(listed)).collect(),
         }))
     })
     .await
@@ -205,7 +239,7 @@ pub(super) async fn update(
     r: ModuleUpdate,
 ) -> response::Kind {
     changing(node, shared, move |node, dir, actions| {
-        let old = record(node, &r.name)?;
+        let old = record(node, &r.name, "updated")?;
         let source = Source::parse(&old.source)?;
         let staged = install::stage(&source, dir, NODES)?;
         if staged.package.name != old.name {
@@ -240,7 +274,7 @@ pub(super) async fn remove(
     r: ModuleRemove,
 ) -> response::Kind {
     changing(node, shared, move |node, dir, actions| {
-        let rec = record(node, &r.name)?;
+        let rec = record(node, &r.name, "removed")?;
         install::remove(dir, &rec.name)?;
         node.delete_module(&rec.name, r.purge)
             .map_err(|e| e.to_string())?;
@@ -258,7 +292,8 @@ pub(super) async fn set_enabled(
     enabled: bool,
 ) -> response::Kind {
     changing(node, shared, move |node, dir, actions| {
-        let rec = record(node, &name)?;
+        let doing = if enabled { "enabled" } else { "disabled" };
+        let rec = record(node, &name, doing)?;
         if enabled {
             install::load_installed(dir, &rec.name, &rec.hash, NODES)?;
         }
@@ -284,7 +319,7 @@ pub(super) async fn reload(
             let all = node.modules().map_err(|e| e.to_string())?;
             all.into_iter().filter(|m| m.enabled).collect()
         } else {
-            vec![record(node, &r.name)?]
+            vec![record(node, &r.name, "reloaded")?]
         };
         let loaded = actions.rebuild(node);
         let checked = |m: ModuleRecord| {

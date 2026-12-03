@@ -80,7 +80,7 @@ pub fn run(client: &mut Connection, args: Args) -> Result<u8> {
     }
 }
 
-fn list(client: &mut Connection) -> Result<Vec<ActionSpec>> {
+pub(crate) fn list(client: &mut Connection) -> Result<Vec<ActionSpec>> {
     match client.call(request::Kind::ListActions(ListActions {})) {
         Ok(response::Kind::ActionList(l)) => Ok(l.actions),
         Ok(_) => Err(Error::Protocol("unexpected reply to list actions".into())),
@@ -353,7 +353,7 @@ fn render_list(actions: &[ActionSpec]) -> String {
     out
 }
 
-fn value_json(v: &ParamValue) -> serde_json::Value {
+pub(crate) fn value_json(v: &ParamValue) -> serde_json::Value {
     match &v.value {
         None => serde_json::Value::Null,
         Some(Value::String(s)) => s.clone().into(),
@@ -386,7 +386,7 @@ fn spec_json(a: &ActionSpec) -> serde_json::Value {
     })
 }
 
-fn params_json(m: &HashMap<String, ParamValue>) -> serde_json::Value {
+pub(crate) fn params_json(m: &HashMap<String, ParamValue>) -> serde_json::Value {
     serde_json::json!(
         m.iter()
             .map(|(k, v)| (k, value_json(v)))
