@@ -103,6 +103,12 @@ message Request {
     ModuleEnable module_enable = 129;
     ModuleDisable module_disable = 130;
     ModuleReload module_reload = 131;
+    // Module terminal panes (ADR 0187): 135-139 (139 spare). The user
+    // only; a pane lives as long as the connection that opened it.
+    OpenPane open_pane = 135;
+    PaneInput pane_input = 136;
+    PaneResize pane_resize = 137;
+    ClosePane close_pane = 138;
   }
 }
 
@@ -145,6 +151,9 @@ message Response {
     // ModuleDisable are answered with `ack`.
     InstalledModules installed_modules = 125;
     ModulePlan module_plan = 126;
+    // Module terminal panes (ADR 0187): 135-139. PaneInput, PaneResize and
+    // ClosePane are answered with `ack`.
+    PaneOpened pane_opened = 135;
   }
 }
 
@@ -162,6 +171,10 @@ message Event {
     // Spawn approval (ADR 0079): to the user's connections only.
     PendingSpawn spawn_pending = 75;
     SpawnDecided spawn_decided = 76;
+    // Module terminal panes (ADR 0187): to the connection that opened the
+    // pane only.
+    PaneOutput pane_output = 135;
+    PaneClosed pane_closed = 136;
   }
 }
 
@@ -735,7 +748,9 @@ message ActionSpec {
 // Every action the caller may call (an agent: only `USER_AND_AGENTS`
 // ones). Static per daemon build: clients cache it per connection.
 message ListActions {}
-message ActionList { repeated ActionSpec actions = 1; }
+// `panes` (ADR 0187): the user's terminal-pane actions, opened with
+// `OpenPane`, never with `RunAction`; empty for an agent.
+message ActionList { repeated ActionSpec actions = 1; repeated ActionSpec panes = 2; }
 
 // Runs action `name` as the caller. `cwd` is the caller's working
 // directory (the CLI sends the shell's), for actions that default to it.
@@ -1086,3 +1101,32 @@ message ModuleDisable { string name = 1; }
 // `problem` names what is wrong. It also rebuilds the live registry: calls
 // in flight finish on the old one, new calls get the new one.
 message ModuleReload { string name = 1; }
+
+// Module terminal panes (ADR 0187): a PTY in fleetd running a module's
+// `pane = [...]` argv. Not an agent: never in `ListAgents`, the graph or
+// quotas, and not messageable. It belongs to the connection that opened
+// it, which alone gets its output and may write to it; closing that
+// connection kills it.
+//
+// Opens pane action `name` with `params` (validated as `RunAction`'s) at
+// `cols` x `rows` (0: 80 x 24). `cwd` is the caller's, as in `RunAction`.
+// Answered by `PaneOpened` before any of the pane's output, or an `Error`.
+message OpenPane {
+  string name = 1;
+  map<string, ParamValue> params = 2;
+  string cwd = 3;
+  uint32 cols = 4;
+  uint32 rows = 5;
+}
+// `pane_id` is the daemon's, unrelated to agent ids. `argv` is what runs.
+message PaneOpened { uint64 pane_id = 1; string title = 2; repeated string argv = 3; }
+message PaneInput { uint64 pane_id = 1; bytes data = 2; }
+message PaneResize { uint64 pane_id = 1; uint32 cols = 2; uint32 rows = 3; }
+// Kills the pane (SIGHUP, then SIGTERM to its process group); its
+// `PaneClosed` follows.
+message ClosePane { uint64 pane_id = 1; }
+// Raw terminal output, in order; the client runs its own terminal.
+message PaneOutput { uint64 pane_id = 1; bytes data = 2; }
+// The pane's process exited (`exit_code` as `AgentExited`'s); its last
+// event.
+message PaneClosed { uint64 pane_id = 1; int32 exit_code = 2; }

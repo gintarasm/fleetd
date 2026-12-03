@@ -9,12 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::*;
-use fleet_module::{ActionError, Caller};
+use fleet_module::package::{self, LOCAL_NODE};
+use fleet_module::{ActionError, Caller, CancelFlag, Registry};
 use fleet_module_host::{Limits, WasmModule};
 use fleet_proto::action_result::Outcome;
 use fleet_proto::param_value::Value;
 use fleet_proto::view::Kind;
-use fleet_proto::{ActionData, ActionRefused, ParamValue, StringList, StringMap, TextView, View};
+use fleet_proto::{
+    ActionData, ActionRefused, ParamValue, RunAction, StringList, StringMap, TextView, View,
+};
 
 fn is_forbidden<T: std::fmt::Debug>(r: &Result<T, ActionError>, needle: &str) -> bool {
     matches!(r, Err(ActionError::Forbidden(m)) if m.contains(needle))
@@ -450,4 +453,40 @@ async fn a_component_importing_wasi_fails_naming_the_import() {
         ),
         other => panic!("{other:?}"),
     }
+}
+
+/// A pane action of a WASM package is the package's, like its `run` ones:
+/// listed as a pane (ADR 0187), never as an action, and opened without
+/// starting the component.
+#[tokio::test]
+async fn a_wasm_packages_pane_actions_are_listed_and_open_as_panes() {
+    let text = format!(
+        "{}\n[[core.actions]]\nname = \"fixture.shell\"\npane = [\"date\", \"-u\"]\n",
+        common::manifest(&["ui:pane"])
+    );
+    let package = package::parse(&text, &[LOCAL_NODE]).unwrap();
+    let module = WasmModule::new(package, fixture_wasm(), Limits::default()).unwrap();
+    let reg = Registry::new(vec![Arc::new(module)]).unwrap();
+    let panes: Vec<_> = reg
+        .list_panes(Caller::User)
+        .into_iter()
+        .map(|a| a.name)
+        .collect();
+    assert_eq!(panes, ["fixture.shell"]);
+    assert!(
+        !reg.list(Caller::User)
+            .iter()
+            .any(|a| a.name == "fixture.shell")
+    );
+    let host = TestHost::new(Caller::User);
+    let req = RunAction {
+        name: "fixture.shell".into(),
+        params: HashMap::new(),
+        cwd: "/work".into(),
+    };
+    let pane = reg
+        .open_pane(req, CancelFlag::default(), |_| &host)
+        .await
+        .unwrap();
+    assert_eq!(pane.argv, ["date", "-u"]);
 }
