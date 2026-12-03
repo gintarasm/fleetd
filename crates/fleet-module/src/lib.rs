@@ -13,6 +13,7 @@
 pub mod builtin;
 pub mod checked;
 pub mod error;
+pub mod events;
 #[cfg(test)]
 mod fake;
 pub mod git_worktree;

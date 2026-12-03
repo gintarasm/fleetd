@@ -358,6 +358,7 @@ impl Daemon {
             restore,
             state_dir.join("config.toml"),
         );
+        server.start_module_events();
         let leases = tokio::spawn(server::lease::drive(Arc::clone(&node)));
         let restarts = server.restarts();
         // The restart whose binary is being checked.

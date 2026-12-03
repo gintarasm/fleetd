@@ -64,6 +64,18 @@ async fn managing(
     }
 }
 
+/// [`managing`] for a change of the installed modules: module events
+/// follow it (ADR 0185).
+async fn changing(
+    node: &Arc<Node>,
+    shared: &Arc<Shared>,
+    f: impl FnOnce(&Node, &Path, &Actions) -> Answer + Send + 'static,
+) -> response::Kind {
+    let answer = managing(node, shared, f).await;
+    super::events::refresh(shared, node).await;
+    answer
+}
+
 fn unknown(name: &str) -> String {
     format!("unknown module {name:?} (fleet module ls lists the installed ones)")
 }
@@ -197,7 +209,7 @@ pub(super) async fn list(node: &Arc<Node>, shared: &Arc<Shared>) -> response::Ki
 }
 
 pub(super) async fn add(node: &Arc<Node>, shared: &Arc<Shared>, r: ModuleAdd) -> response::Kind {
-    managing(node, shared, move |node, dir, actions| {
+    changing(node, shared, move |node, dir, actions| {
         let source = Source::parse(&r.source)?;
         let staged = install::stage(&source, dir, NODES)?;
         let name = staged.package.name.clone();
@@ -226,7 +238,7 @@ pub(super) async fn update(
     shared: &Arc<Shared>,
     r: ModuleUpdate,
 ) -> response::Kind {
-    managing(node, shared, move |node, dir, actions| {
+    changing(node, shared, move |node, dir, actions| {
         let old = record(node, &r.name, "updated")?;
         let source = Source::parse(&old.source)?;
         let staged = install::stage(&source, dir, NODES)?;
@@ -261,7 +273,7 @@ pub(super) async fn remove(
     shared: &Arc<Shared>,
     r: ModuleRemove,
 ) -> response::Kind {
-    managing(node, shared, move |node, dir, actions| {
+    changing(node, shared, move |node, dir, actions| {
         let rec = record(node, &r.name, "removed")?;
         install::remove(dir, &rec.name)?;
         node.delete_module(&rec.name, r.purge)
@@ -279,7 +291,7 @@ pub(super) async fn set_enabled(
     name: String,
     enabled: bool,
 ) -> response::Kind {
-    managing(node, shared, move |node, dir, actions| {
+    changing(node, shared, move |node, dir, actions| {
         let doing = if enabled { "enabled" } else { "disabled" };
         let rec = record(node, &name, doing)?;
         if enabled {
@@ -302,7 +314,7 @@ pub(super) async fn reload(
     shared: &Arc<Shared>,
     r: ModuleReload,
 ) -> response::Kind {
-    managing(node, shared, move |node, dir, actions| {
+    changing(node, shared, move |node, dir, actions| {
         let recs = if r.name.is_empty() {
             let all = node.modules().map_err(|e| e.to_string())?;
             all.into_iter().filter(|m| m.enabled).collect()

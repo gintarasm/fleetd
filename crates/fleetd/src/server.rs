@@ -50,6 +50,7 @@ use crate::scope;
 use crate::wait;
 
 pub(crate) mod action;
+mod events;
 pub(crate) mod lease;
 mod module;
 pub(crate) mod pane;
@@ -127,6 +128,9 @@ struct Shared {
     settle: Mutex<()>,
     /// Modules (ADR 0092): the registry, built on first use.
     actions: action::Actions,
+    /// Module events and timers (ADR 0185): none until a loaded module
+    /// subscribes.
+    events: events::Events,
     /// The state folder (`config.toml`'s): user roles are in its `roles/`.
     state_dir: PathBuf,
 }
@@ -208,6 +212,7 @@ impl Server {
                 settle: Mutex::new(()),
                 state_dir: config.parent().map(PathBuf::from).unwrap_or_default(),
                 actions: action::Actions::new(config),
+                events: events::Events::default(),
             }),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         }
@@ -235,6 +240,16 @@ impl Server {
                     reject(&mut writer, "too many connections".into()).await;
                 });
             }
+        }
+    }
+
+    /// Starts module events if an enabled module subscribes (ADR 0185);
+    /// with no module installed, it reads nothing.
+    pub(crate) fn start_module_events(&self) {
+        let (shared, node) = (Arc::clone(&self.shared), Arc::clone(&self.node));
+        let dir = fleet_module::package::install::modules_dir(&shared.state_dir);
+        if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
+            tokio::spawn(async move { events::refresh(&shared, &node).await });
         }
     }
 
