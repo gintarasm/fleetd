@@ -1,6 +1,6 @@
 # 0192 — GUI: sidebar tree guides, folded helpers and bubbled status
 
-**Status:** accepted · 2026-12-03 (issue #318). Extends the sidebar tree of [0074](0074-sidebar-tree-and-fleet-tree.md) and the arrow keys of [0172](0172-gui-sidebar-arrow-keys.md); the statuses are [0042](0042-gui-agent-status.md)'s. Finished agents fold in [0193](0193-gui-finished-agents.md) (#317).
+**Status:** accepted · 2026-12-03 (issue #318). Extends the sidebar tree of [0074](0074-sidebar-tree-and-fleet-tree.md) and the arrow keys of [0172](0172-gui-sidebar-arrow-keys.md); the statuses are [0042](0042-gui-agent-status.md)'s. Finished agents fold in [0194](0194-gui-finished-agents.md) (#317).
 
 ## Context
 
@@ -19,7 +19,7 @@ The issue listed five ideas: tree guides, a grouping container, role cues, colla
 - **Choices persist.** What the user opened or folded is saved per target in `gui-state.toml` (`[tree_disclosure.<target>]`, `open` and `closed` id lists), loaded at launch and on a target switch. Ids no longer listed are dropped at the next change, so the file does not grow with history. A malformed entry is dropped, as for the other per-target state.
 - **Bubbled status.** A folded parent shows, after its `▸ N`, a small dot in the colour of the most urgent status below it, at any depth: needs you, then failed, working, idle, done. The tooltip names it ("Show its 2 children (Failed below)"). An open parent shows none: its children show their own.
 - **Keys.** ← and → are unchanged (0172): → opens a folded parent, ← folds it or goes to the parent. The toggle now takes what is drawn (open or not) rather than the child count, since the default depends on depth and status.
-- **Graph view.** The graph already draws the tree as edges between cards (0073) and lights them for messages (0164); it is unchanged here. Folding finished helpers into their parent card is 0193's.
+- **Graph view.** The graph already draws the tree as edges between cards (0073) and lights them for messages (0164); it is unchanged here. Folding finished helpers into their parent card is 0194's.
 
 ## Consequences
 
