@@ -29,8 +29,8 @@ use fleet_module::package::{Code, LOCAL_NODE, ManifestModule};
 use fleet_module::projects::Projects;
 use fleet_module::{
     ActionError, BoxFuture, Caller, CancelFlag, DirEntry, DirListing, EntryKind, ExecOutput,
-    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Live, Module, Params,
-    ReadFileRequest, Registry, Storage,
+    ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Live, Module, PaneCommand,
+    Params, ReadFileRequest, Registry, Storage,
 };
 use fleet_module_host::{Limits, SubprocessModule, WasmModule};
 use fleet_node::approval as node_approval;
@@ -56,8 +56,11 @@ pub(super) const MAX_PER_CONNECTION: usize = 4;
 /// Actions the daemon runs at once; more wait.
 pub(super) const MAX_PER_DAEMON: usize = 16;
 
-/// The built-in modules (M4: native only): git-worktree (ADR 0093), which
-/// reads `[modules.git-worktree]` from `config` each time an action runs.
+/// The built-in modules (ADR 0180 §6): native code, each declared by its
+/// compiled-in manifest (`fleet_module::builtin`), in that list's order.
+/// They go through the same registry, capability checks and host as the
+/// installed modules that follow them. git-worktree (ADR 0093) reads
+/// `[modules.git-worktree]` from `config` each time an action runs.
 fn builtin_modules(config: &Path) -> Vec<Arc<dyn Module>> {
     let config = config.to_path_buf();
     let settings: SettingsSource = Arc::new(move || Settings {
@@ -170,6 +173,11 @@ impl Loaded {
         self.problems.get(name).map(String::as_str)
     }
 
+    /// Each module's settings as read for this build.
+    pub(super) fn settings_map(&self) -> &HashMap<String, Result<Params, String>> {
+        &self.settings
+    }
+
     fn settings_of(&self, module: &str) -> Result<Params, String> {
         self.settings
             .get(module)
@@ -248,15 +256,22 @@ impl Actions {
     }
 
     /// [`Actions::loaded`] from a task: a build runs on the blocking pool.
+    /// Module events follow the build it returns (ADR 0185).
     pub(super) async fn loaded_async(shared: &Arc<Shared>, node: &Arc<Node>) -> Arc<Loaded> {
-        if let Some(loaded) = shared.actions.current() {
-            return loaded;
-        }
-        let (shared, node) = (Arc::clone(shared), Arc::clone(node));
-        match tokio::task::spawn_blocking(move || shared.actions.loaded(&node)).await {
-            Ok(loaded) => loaded,
-            Err(e) => Arc::new(Loaded::failed(format!("loading modules failed: {e}"))),
-        }
+        let loaded = match shared.actions.current() {
+            Some(loaded) => loaded,
+            None => {
+                let (s, n) = (Arc::clone(shared), Arc::clone(node));
+                match tokio::task::spawn_blocking(move || s.actions.loaded(&n)).await {
+                    Ok(loaded) => loaded,
+                    Err(e) => {
+                        return Arc::new(Loaded::failed(format!("loading modules failed: {e}")));
+                    }
+                }
+            }
+        };
+        shared.events.follow(shared, node, &loaded);
+        loaded
     }
 
     /// Builds the registry again now and swaps it in. Blocking.
@@ -443,7 +458,8 @@ fn restarting() -> ActionError {
     ActionError::failed("fleetd is restarting")
 }
 
-/// Answers `ListActions`: the actions the caller may call.
+/// Answers `ListActions`: the actions the caller may call, and the
+/// terminal-pane actions it may open (the user's only, ADR 0187).
 pub(super) async fn list(
     node: &Arc<Node>,
     shared: &Arc<Shared>,
@@ -453,6 +469,7 @@ pub(super) async fn list(
     match &loaded.registry {
         Ok(r) => response::Kind::ActionList(Box::new(ActionList {
             actions: r.list(to_caller(caller)),
+            panes: r.list_panes(to_caller(caller)),
         })),
         Err(e) => error(format!("modules unavailable: {e}")),
     }
@@ -482,6 +499,45 @@ pub(super) fn start(s: Start, actions: &ConnActions, id: u64, req: RunAction) {
         // A closed connection no longer wants the answer.
         let _ = s.outbox.send(frame).await;
     });
+}
+
+/// What pane action `req` runs (ADR 0187), validated as the caller
+/// through the registry; nothing is started. `Err` is the error's text.
+pub(super) async fn open_pane(
+    s: &Start,
+    actions: &ConnActions,
+    req: RunAction,
+) -> Result<PaneCommand, String> {
+    // This build to the end, as `RunAction`'s.
+    let loaded = Actions::loaded_async(&s.shared, &s.node).await;
+    let registry = loaded
+        .registry
+        .as_ref()
+        .map_err(|e| format!("modules unavailable: {e}"))?;
+    let call = Call {
+        node: Arc::clone(&s.node),
+        shared: Arc::clone(&s.shared),
+        caller: s.caller,
+        loaded: Arc::clone(&loaded),
+        cancel: actions.cancel.clone(),
+        closed: actions.closed.subscribe(),
+        depth: 0,
+    };
+    registry
+        .open_pane(req, actions.cancel.clone(), |w| NodeHost {
+            module: w.id.clone(),
+            owned_prefix: w.owned_prefix.clone(),
+            settings: loaded.settings_of(&w.id),
+            role: None,
+            storage: NodeStorage {
+                node: Arc::clone(&s.node),
+                shared: Arc::clone(&s.shared),
+                module: w.id.clone(),
+            },
+            call,
+        })
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// A role spawned through a module (a `worktree = true` role, ADR
@@ -693,6 +749,38 @@ async fn admitted<T: Send + 'static>(
         return Err(restarting());
     };
     blocking(node, f).await
+}
+
+/// The host a module's event handler gets (ADR 0185): the node, acting
+/// as the user, with the module's settings of `loaded`. Dropping `closed`'s
+/// sender withdraws a spawn it has waiting for approval.
+pub(super) fn event_host(
+    node: &Arc<Node>,
+    shared: &Arc<Shared>,
+    loaded: &Arc<Loaded>,
+    module: &fleet_module::ModuleInfo,
+    closed: watch::Receiver<()>,
+) -> impl Host + use<> {
+    NodeHost {
+        call: Call {
+            node: Arc::clone(node),
+            shared: Arc::clone(shared),
+            caller: NodeCaller::User,
+            loaded: Arc::clone(loaded),
+            cancel: CancelFlag::default(),
+            closed,
+            depth: 0,
+        },
+        module: module.id.clone(),
+        owned_prefix: module.owned_prefix.clone(),
+        settings: loaded.settings_of(&module.id),
+        role: None,
+        storage: NodeStorage {
+            node: Arc::clone(node),
+            shared: Arc::clone(shared),
+            module: module.id.clone(),
+        },
+    }
 }
 
 /// The node, as one module's host for one call of `caller`'s.
@@ -1441,6 +1529,17 @@ mod tests {
     #[tokio::test]
     async fn the_built_in_registry_is_well_formed() {
         assert!(Registry::new(builtin_modules(Path::new("/nonexistent/config.toml"))).is_ok());
+    }
+
+    #[test]
+    fn the_registry_starts_with_the_built_ins_fleet_module_ls_lists() {
+        let modules = builtin_modules(Path::new("/nonexistent/config.toml"));
+        let ids: Vec<&str> = modules.iter().map(|m| m.id()).collect();
+        let listed: Vec<&str> = fleet_module::builtin::packages()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(ids, listed);
     }
 
     #[tokio::test]
@@ -2524,7 +2623,8 @@ run = ["printf", "x"]
         let response::Kind::InstalledModules(m) = call(&mut f, 6, ls).await else {
             panic!("ls failed");
         };
-        assert!(m.modules[0].problem.contains("\"project\""), "{m:?}");
+        let clash = m.modules.iter().find(|m| m.name == "clash").unwrap();
+        assert!(clash.problem.contains("\"project\""), "{m:?}");
         assert!(!names(call(&mut f, 7, list_req()).await).contains(&"clash.it".to_string()));
     }
 

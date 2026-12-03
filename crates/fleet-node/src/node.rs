@@ -1724,6 +1724,13 @@ impl OutputSink for NodeSink {
     }
 }
 
+/// An agent started or had its labels changed (module events, ADR 0185).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentChange {
+    Spawned(u64),
+    Labels(u64),
+}
+
 /// One node: spawns agents, persists them and serves attaches.
 ///
 /// Every method may block (SQLite, PTY writes, process spawn); call them off
@@ -1751,6 +1758,9 @@ pub struct Node {
     spawn_gate: Mutex<()>,
     refused: broadcast::Sender<SpawnRefused>,
     reported: broadcast::Sender<AgentReported>,
+    /// Agents started and labels changed, for module events (ADR 0185);
+    /// never sent on an output path.
+    changes: broadcast::Sender<AgentChange>,
     /// Named locks (ADR 0077).
     leases: Leases,
     /// Mailbox notices for waiters (ADR 0076); never on the output path.
@@ -1982,6 +1992,7 @@ impl Node {
         let (removed, _) = broadcast::channel(EXIT_EVENT_CAPACITY);
         let (refused, _) = broadcast::channel(EXIT_EVENT_CAPACITY);
         let (reported, _) = broadcast::channel(EXIT_EVENT_CAPACITY);
+        let (changes, _) = broadcast::channel(EXIT_EVENT_CAPACITY);
         let (notices, _) = broadcast::channel(mailbox::NOTICE_CAPACITY);
         let activity = Arc::new(ActivityHub::new());
         let store = Arc::new(Mutex::new(store));
@@ -2007,6 +2018,7 @@ impl Node {
             spawn_gate: Mutex::new(()),
             refused,
             reported,
+            changes,
             leases,
             git: GitCache::default(),
             approvals: Approvals::new(),
@@ -2204,6 +2216,17 @@ impl Node {
     /// Receives every spawn refused by a quota from now on.
     pub fn refused_events(&self) -> broadcast::Receiver<SpawnRefused> {
         self.refused.subscribe()
+    }
+
+    /// Receives every agent start and label change from now on (module
+    /// events, ADR 0185).
+    pub fn change_events(&self) -> broadcast::Receiver<AgentChange> {
+        self.changes.subscribe()
+    }
+
+    /// An agent's labels (`None`: no such agent).
+    pub fn labels_of(&self, id: u64) -> io::Result<Option<Labels>> {
+        lock(&self.store).labels(id).map_err(store_err)
     }
 
     /// Receives every status report from now on.
@@ -3078,6 +3101,8 @@ impl Node {
             labels = ?label_keys,
             "agent spawned"
         );
+        // No receivers is fine.
+        let _ = self.changes.send(AgentChange::Spawned(id));
         let git = self.git.get(&new.cwd);
         let info = AgentInfo {
             id,
@@ -3276,7 +3301,10 @@ impl Node {
             )));
         }
         store.replace_labels(id, &labels).map_err(store_err)?;
+        drop(store);
         self.labels_epoch.fetch_add(1, Ordering::SeqCst);
+        // No receivers is fine.
+        let _ = self.changes.send(AgentChange::Labels(id));
         Ok(())
     }
 

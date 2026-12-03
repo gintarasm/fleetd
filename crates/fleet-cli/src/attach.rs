@@ -17,7 +17,7 @@ const DETACH_KEY: u8 = 0x1c;
 /// How long an escape sequence that may still turn into the detach key is held
 /// back at most when input stops in the middle of it (e.g. a lone Esc key
 /// press), however busy the output stream is.
-const PENDING_INPUT_TIMEOUT: Duration = Duration::from_millis(20);
+pub(crate) const PENDING_INPUT_TIMEOUT: Duration = Duration::from_millis(20);
 /// Longest escape sequence held back while it may still be the detach key.
 /// The longest detach form is well under this (`\x1b[92:124:92;133:2u`).
 const MAX_PENDING: usize = 32;
@@ -46,12 +46,12 @@ pub enum Outcome {
 }
 
 /// Restores the terminal when dropped (every exit path, panics included).
-struct TerminalGuard {
+pub(crate) struct TerminalGuard {
     raw: bool,
 }
 
 impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
+    pub(crate) fn enter() -> io::Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
         let guard = TerminalGuard { raw: true };
         write_stdout(ENTER)?;
@@ -68,7 +68,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_stdout(bytes: &[u8]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     out.write_all(bytes)?;
     out.flush()
@@ -89,7 +89,7 @@ enum Ev {
 /// buffering output for a stalled terminal.
 const FRAME_QUEUE: usize = 64;
 
-fn terminal_size() -> (u32, u32) {
+pub(crate) fn terminal_size() -> (u32, u32) {
     crossterm::terminal::size()
         .map(|(c, r)| (u32::from(c), u32::from(r)))
         .unwrap_or((80, 24))
