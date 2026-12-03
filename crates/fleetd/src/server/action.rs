@@ -492,21 +492,27 @@ pub(super) async fn open_pane(
         .registry
         .as_ref()
         .map_err(|e| format!("modules unavailable: {e}"))?;
-    let closed = actions.closed.subscribe();
+    let call = Call {
+        node: Arc::clone(&s.node),
+        shared: Arc::clone(&s.shared),
+        caller: s.caller,
+        loaded: Arc::clone(&loaded),
+        cancel: actions.cancel.clone(),
+        closed: actions.closed.subscribe(),
+        depth: 0,
+    };
     registry
         .open_pane(req, actions.cancel.clone(), |w| NodeHost {
-            node: Arc::clone(&s.node),
-            shared: Arc::clone(&s.shared),
-            caller: s.caller,
+            module: w.id.clone(),
             owned_prefix: w.owned_prefix.clone(),
             settings: loaded.settings_of(&w.id),
-            closed,
             role: None,
             storage: NodeStorage {
                 node: Arc::clone(&s.node),
                 shared: Arc::clone(&s.shared),
                 module: w.id.clone(),
             },
+            call,
         })
         .await
         .map_err(|e| e.to_string())

@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fleet_module::package::{ActionRun, Code, ManifestModule, Package};
-use fleet_module::{ActionCall, ActionError, ActionOutcome, BoxFuture, Host, Manifest, Module};
+use fleet_module::{
+    ActionCall, ActionError, ActionOutcome, BoxFuture, Host, Manifest, Module, PaneCommand,
+};
 use fleet_proto::action_result::Outcome;
 use fleet_proto::{ActionSpec, AgentInfo, ParamSpec};
 use tokio::sync::{OnceCell, mpsc, oneshot};
@@ -86,9 +88,9 @@ impl State {
 
 type Pre = bindings::CorePre<State>;
 
-/// A package's core part that is a WASM component. Its `run` actions are
-/// the package's [`ManifestModule`]'s; every other action (except `pane`
-/// ones, slice 11) is the component's.
+/// A package's core part that is a WASM component. Its `run` and `pane`
+/// actions are the package's [`ManifestModule`]'s; every other action is
+/// the component's.
 pub struct WasmModule {
     manifest_part: ManifestModule,
     wasm_path: String,
@@ -327,6 +329,14 @@ impl Module for WasmModule {
             .filter(|a| !matches!(a.run, Some(ActionRun::Pane(_))))
             .map(|a| a.spec.clone())
             .collect()
+    }
+
+    fn panes(&self) -> Vec<ActionSpec> {
+        self.manifest_part.panes()
+    }
+
+    fn pane(&self, call: &ActionCall) -> Result<PaneCommand, ActionError> {
+        self.manifest_part.pane(call)
     }
 
     fn settings(&self) -> Vec<ParamSpec> {
