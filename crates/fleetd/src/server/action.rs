@@ -25,14 +25,14 @@ use std::time::Duration;
 
 use fleet_module::git_worktree::{GitWorktree, Settings, SettingsSource};
 use fleet_module::package::install;
-use fleet_module::package::{LOCAL_NODE, ManifestModule};
+use fleet_module::package::{Code, LOCAL_NODE, ManifestModule};
 use fleet_module::projects::Projects;
 use fleet_module::{
     ActionError, BoxFuture, Caller, CancelFlag, DirEntry, DirListing, EntryKind, ExecOutput,
     ExecRequest, FileData, Host, HostResult, Labels, ListDirRequest, Live, Module, PaneCommand,
     Params, ReadFileRequest, Registry, Storage,
 };
-use fleet_module_host::{Limits, WasmModule};
+use fleet_module_host::{Limits, SubprocessModule, WasmModule};
 use fleet_node::approval as node_approval;
 use fleet_node::lease::now_ms;
 use fleet_node::node::{Node, ROLE_LABEL};
@@ -103,15 +103,22 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
-/// An installed package as a module: a [`WasmModule`] when `[core]` names
-/// a component (built from the bytes that were hashed; nothing is compiled
-/// until its first call, ADR 0183 §8), else manifest-only.
-fn module_of(installed: install::Installed) -> Loading {
-    match installed.wasm {
-        Some(wasm) => WasmModule::new(installed.package, wasm, Limits::default())
-            .map(|m| Arc::new(m) as Arc<dyn Module>),
-        None => Ok(Arc::new(ManifestModule::new(installed.package))),
+/// An installed package (in `dir`, with content hash `hash`) as a module:
+/// a [`WasmModule`] when `[core]` names a component (built from the bytes
+/// that were hashed; nothing is compiled until its first call, ADR 0183
+/// §8), a [`SubprocessModule`] when it names a command (started on its
+/// first call, after checking the folder's hash again, ADR 0184), else
+/// manifest-only.
+fn module_of(installed: install::Installed, dir: PathBuf, hash: String) -> Loading {
+    if let Some(wasm) = installed.wasm {
+        return WasmModule::new(installed.package, wasm, Limits::default())
+            .map(|m| Arc::new(m) as Arc<dyn Module>);
     }
+    if matches!(installed.package.core.code, Code::Command(_)) {
+        return SubprocessModule::new(installed.package, dir, Limits::default())
+            .map(|m| Arc::new(m.with_hash(hash)) as Arc<dyn Module>);
+    }
+    Ok(Arc::new(ManifestModule::new(installed.package)))
 }
 
 /// One build of the live registry (slice 4): the built-ins plus the
@@ -302,7 +309,7 @@ impl Actions {
             .map(|r| {
                 let module =
                     install::load_installed_code(&self.modules_dir, &r.name, &r.hash, NODES)
-                        .and_then(module_of);
+                        .and_then(|i| module_of(i, self.modules_dir.join(&r.name), r.hash.clone()));
                 (r.name, module)
             })
             .collect();

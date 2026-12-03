@@ -57,7 +57,7 @@ impl Default for Limits {
 }
 
 /// A job the guest's host call sends to the call's loop.
-type Job = Box<dyn for<'h> FnOnce(&'h dyn Host) -> BoxFuture<'h, ()> + Send>;
+pub(crate) type Job = Box<dyn for<'h> FnOnce(&'h dyn Host) -> BoxFuture<'h, ()> + Send>;
 
 /// A call's store data.
 pub(crate) struct State {
@@ -69,6 +69,14 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn new(jobs: mpsc::UnboundedSender<Job>, budget: Budget) -> State {
+        State {
+            jobs,
+            budget,
+            spawned: Vec::new(),
+        }
+    }
+
     /// Runs `f` on the call's host and waits for its answer.
     pub(crate) async fn ask<T: Send + 'static>(
         &self,
@@ -207,11 +215,7 @@ impl WasmModule {
         let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
         let mut store = Store::new(
             engine,
-            State {
-                jobs,
-                budget: Budget::new(self.limits.memory_bytes),
-                spawned: Vec::new(),
-            },
+            State::new(jobs, Budget::new(self.limits.memory_bytes)),
         );
         store.limiter(|s| &mut s.budget);
         // Every tick: give the runtime its thread back, or stop a guest
@@ -263,7 +267,7 @@ impl WasmModule {
 /// A `spawned` outcome names an agent the guest says it started; clients
 /// attach to it. Only an agent this call's `spawn` returned is believed,
 /// and it is reported as the host returned it, not as the guest wrote it.
-fn trust_spawned(
+pub(crate) fn trust_spawned(
     outcome: ActionOutcome,
     spawned: &[AgentInfo],
     name: &str,
@@ -291,7 +295,7 @@ fn fault(e: &wasmtime::Error) -> String {
     }
 }
 
-fn show_duration(d: Duration) -> String {
+pub(crate) fn show_duration(d: Duration) -> String {
     if d.as_millis().is_multiple_of(1000) {
         format!("{}s", d.as_secs())
     } else {
