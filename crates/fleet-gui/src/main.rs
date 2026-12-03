@@ -35,6 +35,7 @@ pub struct Cli {
     pub settle_ms: Option<u64>,
 }
 
+#[cfg(target_os = "macos")]
 impl Cli {
     fn shot(&self) -> Option<Snapshot> {
         Some(Snapshot {
