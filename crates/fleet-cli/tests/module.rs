@@ -107,23 +107,37 @@ fn the_user_adds_lists_checks_and_removes_a_module() {
         "{}",
         text(&out.stderr)
     );
+    // Only the built-ins are listed (ADR 0180 §6).
     let out = d.fleet(src.path(), &["module", "ls"]);
-    assert_eq!(text(&out.stdout), "no modules installed\n");
+    let ls = text(&out.stdout);
+    assert!(ls.contains("enabled  built-in"), "{ls}");
+    assert!(!ls.contains("k8s"), "{ls}");
 
     let out = d.fleet(src.path(), &["module", "add", "--yes", "k8s"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(text(&out.stdout).ends_with("installed k8s 0.1.0\n"));
     let out = d.fleet(Path::new("/"), &["module", "ls", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v[0]["name"], "k8s");
-    assert_eq!(v[0]["enabled"], true);
-    assert_eq!(v[0]["capabilities"], serde_json::json!(["exec:kubectl"]));
+    let k8s = &v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "k8s")
+        .unwrap();
+    assert_eq!(k8s["enabled"], true);
+    assert_eq!(k8s["builtin"], false);
+    assert_eq!(k8s["capabilities"], serde_json::json!(["exec:kubectl"]));
 
     let out = d.fleet(Path::new("/"), &["module", "disable", "k8s"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let out = d.fleet(Path::new("/"), &["module", "ls"]);
+    // Columns are as wide as the built-ins' names make them.
+    let k8s_row = text(&out.stdout)
+        .lines()
+        .find(|l| l.starts_with("k8s "))
+        .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
     assert!(
-        text(&out.stdout).contains("k8s   0.1.0    disabled"),
+        k8s_row.as_deref() == Some("k8s 0.1.0 disabled"),
         "{}",
         text(&out.stdout)
     );

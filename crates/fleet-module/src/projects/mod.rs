@@ -16,7 +16,7 @@ mod tests;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use fleet_proto::{ActionCallers, ActionData, ActionDone, ActionSpec, ParamKind, ParamSpec};
+use fleet_proto::{ActionData, ActionDone, ActionSpec};
 
 use crate::error::ActionError;
 use crate::host::{BoxFuture, Host, HostResult, Labels, Storage};
@@ -126,107 +126,10 @@ impl Projects {
     }
 }
 
-fn param(key: &str, title: &str, kind: ParamKind, required: bool, help: &str) -> ParamSpec {
-    ParamSpec {
-        key: key.into(),
-        title: title.into(),
-        kind: kind as i32,
-        required,
-        help: help.into(),
-        ..Default::default()
-    }
-}
-
-fn action(
-    name: &str,
-    title: &str,
-    description: &str,
-    callers: ActionCallers,
-    destructive: bool,
-    params: Vec<ParamSpec>,
-) -> ActionSpec {
-    ActionSpec {
-        name: format!("{ID}.{name}"),
-        title: title.into(),
-        description: description.into(),
-        params,
-        callers: callers as i32,
-        destructive,
-        target_param: String::new(),
-    }
-}
-
-const NAME_HELP: &str = "1–40 characters of a-z, 0-9 and -";
-// `folders` is the one list kind there is (`argv`): one folder per word.
-const FOLDERS_HELP: &str = "1–20 folders (absolute or ~/…), usually repository roots";
-const DEFAULT_HELP: &str = "Where a new agent starts: one of the folders (else the first)";
-
-/// The module's actions (projects spec §1): clients call them by these
-/// names and params.
+/// The module's actions, as its compiled-in `module.toml` declares them
+/// (ADR 0180 §6).
 pub fn specs() -> Vec<ActionSpec> {
-    use ActionCallers::{User, UserAndAgents};
-    use ParamKind::{ParamArgv, ParamString};
-    vec![
-        action(
-            "ls",
-            "List Projects",
-            "The projects: names, folders, default folder, former names (as JSON)",
-            UserAndAgents,
-            false,
-            vec![],
-        ),
-        action(
-            "new",
-            "New Project",
-            "Makes a project from one or more folders",
-            User,
-            false,
-            vec![
-                param("name", "Name", ParamString, true, NAME_HELP),
-                param("folders", "Folders", ParamArgv, true, FOLDERS_HELP),
-                param(
-                    "default_folder",
-                    "Default Folder",
-                    ParamString,
-                    false,
-                    DEFAULT_HELP,
-                ),
-            ],
-        ),
-        action(
-            "edit",
-            "Edit Project",
-            "Changes a project's folders, default folder or name (the old name keeps working)",
-            User,
-            false,
-            vec![
-                param("name", "Name", ParamString, true, "The project to change"),
-                param("folders", "Folders", ParamArgv, false, FOLDERS_HELP),
-                param(
-                    "default_folder",
-                    "Default Folder",
-                    ParamString,
-                    false,
-                    "One of the folders; empty for none",
-                ),
-                param("rename_to", "Rename To", ParamString, false, NAME_HELP),
-            ],
-        ),
-        action(
-            "delete",
-            "Delete Project",
-            "Forgets a project; its agents and files are not touched",
-            User,
-            true,
-            vec![param(
-                "name",
-                "Name",
-                ParamString,
-                true,
-                "The project to delete",
-            )],
-        ),
-    ]
+    crate::builtin::PROJECTS.specs()
 }
 
 fn done(message: String) -> ActionOutcome {
@@ -441,7 +344,7 @@ impl Module for Projects {
     }
 
     fn manifest(&self) -> Result<Manifest, String> {
-        Manifest::parse(&["storage:own", "stamp:project"])
+        Ok(crate::builtin::PROJECTS.core.manifest.clone())
     }
 
     fn actions(&self) -> Vec<ActionSpec> {

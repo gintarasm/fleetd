@@ -1015,7 +1015,8 @@ message SpawnRole {
 // installed in `<state_dir>/modules/<name>/`, their pins and approvals.
 // Only the user's connections may make these requests.
 
-// Answered with `InstalledModules`.
+// Answered with `InstalledModules`: the built-ins first, then the
+// installed modules.
 message ModuleList {}
 
 message InstalledModules { repeated InstalledModule modules = 1; }
@@ -1040,6 +1041,11 @@ message InstalledModule {
   string problem = 9;
   int64 installed_unix_ms = 10;
   int64 updated_unix_ms = 11;
+  // A built-in (git-worktree, projects; ADR 0180 §6): native in fleetd,
+  // declared by a compiled-in manifest, always enabled, never removed.
+  // Its `source` is "built-in", and `hash`, `commit` and the times are
+  // empty.
+  bool builtin = 12;
 }
 
 // Installs a package. Two steps: without `approve_hash` (or with one that

@@ -302,7 +302,7 @@ fn capability_diffs() {
 fn a_package_may_not_take_a_built_in_name() {
     let root = tempfile::tempdir().unwrap();
     let mods = root.path().join("modules");
-    for name in BUILT_IN {
+    for name in crate::builtin::packages().map(|p| p.name.as_str()) {
         let src = root.path().join(name);
         package(&src, name, &[]);
         let e = stage(&Source::Path(src), &mods, NODES).unwrap_err();

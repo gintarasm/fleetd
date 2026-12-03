@@ -1,0 +1,79 @@
+# git-worktree's manifest (ADR 0180 §6): a built-in module, native code in
+# fleetd, declared in the same schema as an installed module's module.toml
+# (ADR 0181) and held to it by the same checks. Its actions' names and
+# params are what clients call (the GUI and `fleet wt`, M4 spec §3), so
+# they do not change. Settings: `[modules.git-worktree]`, read by its own
+# parser (nested `repos` tables), so none are declared here.
+schema = 1
+name = "git-worktree"
+# Replaced by this build's version: a built-in ships with fleetd.
+version = "0"
+api = "fleet:module@1"
+description = "Git worktrees for agents: a new agent in a worktree, its diff, archive and prune"
+
+[core]
+capabilities = ["exec:git", "fs:read:*", "spawn", "labels:git.", "storage:own"]
+
+[[core.actions]]
+name = "git-worktree.new-agent"
+title = "New Agent in a Worktree"
+description = "Makes a git worktree on a new branch and starts an agent in it"
+callers = ["user", "agents"]
+params = [
+  { key = "slug", title = "Slug", kind = "string", required = true, help = "The worktree's folder name: letters, digits, . _ -", placeholder = "issue-140" },
+  { key = "command", title = "Command", kind = "argv", required = true, help = "The agent's program and arguments" },
+  { key = "repo", title = "Repository", kind = "path", help = "Any checkout of the repository; the caller's folder when not given" },
+  { key = "base", title = "Base", kind = "string", help = "The ref to branch from; the default branch when not given" },
+  { key = "branch", title = "Branch", kind = "string", help = "The new branch; the configured prefix + slug when not given" },
+  { key = "name", title = "Name", kind = "string", help = "The agent's name" },
+  { key = "labels", title = "Labels", kind = "labels", help = "The agent's labels" },
+  { key = "reuse", title = "Reuse", kind = "bool", default = false, help = "Start the agent in the slug's existing worktree" },
+  { key = "shared", title = "Shared", kind = "bool", default = false, help = "With reuse: even if another agent is working there" },
+]
+
+[[core.actions]]
+name = "git-worktree.diff"
+title = "Show Changes"
+description = "What changed in a worktree: against its base, uncommitted, or committed"
+callers = ["user", "agents"]
+target = "agent"
+params = [
+  { key = "agent", title = "Agent", kind = "agent", help = "The agent whose worktree it is (or give a path)" },
+  { key = "path", title = "Worktree", kind = "path", help = "A folder in the worktree (or give an agent)" },
+  { key = "against", title = "Against", kind = "choice", choices = ["base", "uncommitted", "committed"], default = "base", help = "base: everything since the merge base; uncommitted: against HEAD; committed: commits only" },
+  { key = "file", title = "File", kind = "string", help = "Only this file (a path in the worktree)" },
+  { key = "context", title = "Context", kind = "int", default = 3, help = "Lines of context around changes" },
+]
+
+[[core.actions]]
+name = "git-worktree.archive"
+title = "Archive Worktree"
+description = "Removes a worktree and its merged branch"
+callers = ["user", "agents"]
+destructive = true
+target = "agent"
+params = [
+  { key = "agent", title = "Agent", kind = "agent", help = "The agent whose worktree it is (or give a path)" },
+  { key = "path", title = "Worktree", kind = "path", help = "A folder in the worktree (or give an agent)" },
+  { key = "force", title = "Force", kind = "bool", user_only = true, help = "Even with uncommitted changes or unmerged commits (deletes the branch)" },
+  { key = "keep_branch", title = "Keep Branch", kind = "bool", default = false, help = "Keep the branch" },
+]
+
+[[core.actions]]
+name = "git-worktree.ls"
+title = "List Worktrees"
+description = "The repository's worktrees: branch, base, ahead/behind, dirty, merged, agents"
+callers = ["user", "agents"]
+params = [
+  { key = "repo", title = "Repository", kind = "path", help = "Any checkout of the repository; the caller's folder when not given" },
+]
+
+[[core.actions]]
+name = "git-worktree.prune"
+title = "Prune Worktrees"
+description = "Archives every worktree this module made that is clean, merged and has no running agent"
+destructive = true
+params = [
+  { key = "repo", title = "Repository", kind = "path", help = "Any checkout of the repository; the caller's folder when not given" },
+  { key = "dry_run", title = "Dry Run", kind = "bool", default = false, help = "Only list what would be removed" },
+]
