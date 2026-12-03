@@ -285,7 +285,10 @@ fn choices<C: Fn(usize) -> Click>(
                     .min_w_0()
                     .map(|d| {
                         if stacked {
-                            d.line_clamp(2)
+                            // Its width comes from the button: sized by its
+                            // text, gpui collapses a clamped label to nothing
+                            // (or lets it run past the edge).
+                            d.flex_1().line_clamp(2)
                         } else {
                             d.truncate()
                         }

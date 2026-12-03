@@ -279,6 +279,19 @@ fn long_questions_clamp_and_stack_and_recommended_stands_out(cx: &mut TestAppCon
     assert_eq!(yes.top(), no.top(), "side by side");
     assert!(drawn(&mut s, "row-recommended-5-0"));
     assert!(!drawn(&mut s, "row-recommended-5-1"));
+    // A stacked label fills its button, short or long: it is not squeezed
+    // to nothing or pushed past the edge.
+    let long_marked: &'static str =
+        Box::leak(format!("row-choice-4-{recommended}").into_boxed_str());
+    for (label, button) in [
+        ("row-recommended-5-0", "row-choice-5-Go (Recommended)"),
+        ("row-recommended-4-1", long_marked),
+    ] {
+        let l = s.cx.debug_bounds(label).unwrap();
+        let b = s.cx.debug_bounds(button).unwrap();
+        assert!(l.size.width > b.size.width * 0.8, "{label}: {l:?} in {b:?}");
+        assert!(l.right() <= b.right(), "{label} past the edge");
+    }
     // Long: clamped with More, stacked, the marked one highlighted.
     assert!(drawn(&mut s, "row-recommended-4-1"));
     assert!(drawn(&mut s, "row-clamped-4"));
