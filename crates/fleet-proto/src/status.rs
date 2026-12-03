@@ -32,6 +32,10 @@ pub enum AgentStatus {
     Working,
     /// Quiet and its last line looks like a prompt, or it rang the bell.
     NeedsYou,
+    /// It reported `waiting` without a question: blocked on something that
+    /// is not the user (CI, a child agent, a locked screen). Never inferred
+    /// (ADR 0195).
+    Waiting,
     /// Running, quiet, and nothing says it waits for input (or no output
     /// seen yet).
     Idle,
@@ -47,6 +51,7 @@ impl AgentStatus {
         match self {
             AgentStatus::Working => "Working",
             AgentStatus::NeedsYou => "Needs you",
+            AgentStatus::Waiting => "Waiting",
             AgentStatus::Idle => "Idle",
             AgentStatus::Done => "Done",
             AgentStatus::Failed => "Failed",

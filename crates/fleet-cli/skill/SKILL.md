@@ -58,12 +58,13 @@ fitting tool:
 
 - **`fleet report <working|waiting|done|error> "note"`**: tell your parent
   (or the user, for a root agent) how you are doing. A note is at most 200
-  characters. Report `waiting` when you are blocked on someone, and `done` or
-  `error` when your task ends. Your parent also gets an automatic message when
-  you exit or are lost, so report the result, not that you quit.
+  characters. Report `waiting` when blocked (only one with `--question` flags
+  the user) and `working` when you resume, `done` or `error` when your task
+  ends. Your parent also gets an automatic message when you exit or are
+  lost: report results, not exits.
 
   ```sh
-  fleet report waiting "need the API key name"
+  fleet report waiting "CI running on the PR"
   fleet report done "PR is open, tests green"
   ```
 - **`fleet wait [<id|name>…] [--state waiting,done,error,exited,lost,message]
@@ -104,8 +105,8 @@ Agents working in parallel on one repo each need their own git worktree
 
 ### Ask the user a question
 
-When you need a decision, report it as a question: the user sees it, with the
-choices as buttons, on your row and card in the GUI. The form is
+When the user must decide or act, report it as a question (`--choice` is
+optional): the user sees it, with choices as buttons, in the GUI. The form is
 `fleet report waiting --question "…" --choice "…" --choice "…"` (a question is
 at most 500 characters; up to 6 choices, each at most 60). The user answers in
 the GUI or with `fleet answer`; the answer arrives in your mailbox as an
@@ -198,8 +199,7 @@ is the protocol all roles share:
 - **Limits.** Respect the caps your parent gives you; by default
   3 task agents per supervisor and 2 helpers per task.
 - **Long-running agents** keep a journal file (done, open, who runs what).
-  When your context gets long, bring it up to date and report `waiting` with
-  its path, to be restarted fresh from it.
+  When your context gets long, update it and ask (`--question`) to be restarted from it.
 
 ## Work in parallel: worktrees
 

@@ -301,6 +301,7 @@ fleet report waiting "need a design decision" --question "REST or gRPC?" --choic
 
 - A report stands until the agent reports again; nothing expires it. It counts only while the agent runs: an ended agent shows how it ended. A restarted agent starts with no report. A report is stored, so it survives a daemon restart.
 - Each change is also posted to the agent's parent as one `status` message (see the mailbox below), so a parent can `fleet wait` for it.
+- **`waiting` alone is calm.** In the GUI a plain `waiting` (CI, a child, a locked screen) shows as "Waiting: <note>" with a quiet dot: no Dock badge, no notification. Only a `waiting` with `--question` is "needs you"; `--choice` is optional ([0195](docs/decisions/0195-waiting-vs-needs-you.md)).
 - **Without a report**, the GUI and `fleet wait` guess: an agent that has been silent for 30 s with a last line that looks like a prompt is `waiting (inferred)`. A report always wins over the guess. The daemon checks this every 5 s, only while agents run. Design: [0075](docs/decisions/0075-fleet-report-and-inferred-status.md), [0088](docs/decisions/0088-inferred-waiting-sweep.md).
 
 #### Questions
@@ -755,7 +756,7 @@ Agents that spawn agents (see [Agents that spawn agents](#agents-that-spawn-agen
 - A new child (an agent with a parent that appears after you connected) has its row tinted for about 2.5 s, as a notice that an agent spawned an agent.
 
 **Graph view.** ⌘⇧G, the titlebar's graph button or *Show or Hide the Agent Graph* in the palette replaces the sidebar and panes with a full-window graph; the same key goes back. (In a terminal, ⌘⇧G is Find Previous while its find bar is open.)
-- **Cards:** one per agent, with a status dot, name, run time, `program · project`, the last output line and, when collapsed, `N children`. Edges run from parent to child. Cards sit in a box for the machine and one for each project (the `project` label, else the git root of the working directory, else the directory). Ended cards are dimmed. A card that needs you has the warning colour; the accent marks the selected card.
+- **Cards:** one per agent, with a status dot, name, run time, `program · project`, the last output line ("Waiting: <note>" for a calm wait) and, when collapsed, `N children`. Edges run from parent to child. Cards sit in a box for the machine and one for each project (the `project` label, else the git root of the working directory, else the directory). Ended cards are dimmed. A card that needs you has the warning colour; the accent marks the selected card.
 - **Status dots:** solid when the agent reported its status or has ended, hollow for a running agent whose status is a guess.
 - **Navigation:** pan by dragging the background or scrolling; zoom 25–200 % with ⌘+, ⌘−, ⌘0, ⌘-scroll or a pinch (below 60 % a card shows only its dot, name and run time). `/` filters by name, program, folder, label, status or id (⏎ returns to the graph, Esc clears, a second Esc gives the keys back).
 
