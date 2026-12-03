@@ -33,7 +33,7 @@ use super::workspace::Workspace;
 use crate::core::approval::pending_text;
 use crate::core::finished::{
     Finish, FinishedEntry, FinishedList, FinishedPrefs, ago, badged, finish_of, first_link,
-    result_note,
+    link_label, note_without, result_note,
 };
 use crate::core::git;
 use crate::core::icons::Icon;
@@ -695,13 +695,17 @@ fn finished_line(
                 cx.stop_propagation();
             }))
     });
+    let rest = match &link {
+        Some(url) => note_without(&note, url),
+        None => note,
+    };
     let link_el = link.map(|url| {
-        let shown = url.clone();
+        let shown = link_label(&url);
         div()
             .id(("finished-link", id))
             .debug_selector(move || format!("finished-{id}-link"))
             .flex_none()
-            .max_w(px(chrome::SIDEBAR_WIDTH * 0.4))
+            .max_w(px(chrome::SIDEBAR_WIDTH * 0.6))
             .truncate()
             .cursor_pointer()
             .text_color(theme.accent)
@@ -713,11 +717,6 @@ fn finished_line(
             }))
     });
     let role = data.role_chips.get(&id).cloned();
-    let rest = match &link_el {
-        // The note without its link, which shows on its own.
-        Some(_) => String::new(),
-        None => note,
-    };
     div()
         .id(("finished", id))
         .debug_selector(move || format!("finished-{id}"))

@@ -293,6 +293,37 @@ pub fn first_link(text: &str) -> Option<&str> {
         .find(|w| w.starts_with("https://") || w.starts_with("http://"))
 }
 
+/// A link as the Finished list shows it, short enough to tell apart: a
+/// GitHub pull request or issue as `repo#N`, else the host and the last
+/// part of the path.
+pub fn link_label(url: &str) -> String {
+    let bare = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .trim_end_matches('/');
+    let parts: Vec<&str> = bare.split('/').collect();
+    match parts.as_slice() {
+        ["github.com", _, repo, "pull" | "issues", n] => format!("{repo}#{n}"),
+        [host, _, .., last] => format!("{host}/…/{last}"),
+        _ => bare.to_owned(),
+    }
+}
+
+/// `note` without `url` (shown on its own as a link) and without the
+/// "PR:" that only introduced it.
+pub fn note_without(note: &str, url: &str) -> String {
+    let rest: Vec<&str> = note
+        .split_whitespace()
+        // The link's own word, whatever punctuation trails it.
+        .filter(|w| {
+            !w.strip_prefix(url)
+                .is_some_and(|tail| tail.chars().all(|c| ".,;)]".contains(c)))
+        })
+        .filter(|w| !w.eq_ignore_ascii_case("PR:"))
+        .collect();
+    rest.join(" ")
+}
+
 /// The note a finished agent left: its last report's message.
 pub fn result_note(row: &AgentRow) -> &str {
     row.info.reported.as_ref().map_or("", |r| r.message.trim())
@@ -493,5 +524,21 @@ mod tests {
         assert_eq!(result_note(&r), "PR: https://x/pull/1");
         assert_eq!(ago(&r, NOW), "2h ago");
         assert_eq!(ago(&done(1, None, NOW - 42_000), NOW), "42s ago");
+    }
+
+    #[test]
+    fn a_link_is_shown_short_and_the_rest_of_the_note_kept() {
+        let pr = "https://github.com/o/fleetd/pull/408";
+        assert_eq!(link_label(pr), "fleetd#408");
+        assert_eq!(link_label("https://github.com/o/r/issues/7/"), "r#7");
+        assert_eq!(
+            link_label("https://ci.example.com/a/b/run-12"),
+            "ci.example.com/…/run-12"
+        );
+        assert_eq!(link_label("http://example.com/x"), "example.com/x");
+        let note = format!("PR: {pr} ready; CI pass");
+        assert_eq!(note_without(&note, pr), "ready; CI pass");
+        assert_eq!(note_without(&format!("PR: {pr}"), pr), "");
+        assert_eq!(note_without(&format!("opened {pr}."), pr), "opened");
     }
 }
