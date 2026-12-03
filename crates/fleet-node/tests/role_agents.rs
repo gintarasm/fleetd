@@ -28,6 +28,7 @@ fn built(node: &Node, name: &str, ask: &Ask) -> (SpawnAgent, RoleStamp) {
         state_dir: node.state_dir(),
         lookup_dir: None,
         program_dirs: &[],
+        modules: Ok(&[]),
     };
     let role = roles::resolve(&RealFs, &ctx, name).expect("the role resolves");
     let b = roles::build(&role, ask, Path::new("/home"), &[], 1).unwrap();
@@ -363,6 +364,7 @@ fn built_from(node: &Node, name: &str, ask: &Ask, lookup: &Path) -> (SpawnAgent,
         state_dir: node.state_dir(),
         lookup_dir: Some(lookup),
         program_dirs: &[],
+        modules: Ok(&[]),
     };
     let role = roles::resolve(&RealFs, &ctx, name).expect("the role resolves");
     let b = roles::build(&role, ask, Path::new("/home"), &[], 1).unwrap();

@@ -13,6 +13,7 @@ test-hooks = []
 [dependencies]
 bytes = "1.12.1"
 fleet-client = { version = "0.1.0", path = "../fleet-client" }
+fleet-module = { version = "0.1.0", path = "../fleet-module" }
 fleet-proto = { version = "0.1.0", path = "../fleet-proto" }
 fleet-term = { version = "0.1.0", path = "../fleet-term" }
 libc = "0.2.191"

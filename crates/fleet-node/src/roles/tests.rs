@@ -11,6 +11,7 @@ fn ctx<'a>(lookup: Option<&'a Path>, dirs: &'a [PathBuf]) -> Context<'a> {
         state_dir: Path::new(STATE),
         lookup_dir: lookup,
         program_dirs: dirs,
+        modules: Ok(&[]),
     }
 }
 
@@ -1304,6 +1305,7 @@ fn save_writes_a_role_the_loader_reads_back() {
         state_dir: dir.path(),
         lookup_dir: None,
         program_dirs: &dirs,
+        modules: Ok(&[]),
     };
     let r = resolve(&RealFs, &ctx, "coder").unwrap();
     assert_eq!(r.error, None);
@@ -1501,6 +1503,7 @@ fn project_roles_cannot_read_files_outside_through_links() {
         state_dir: &state,
         lookup_dir: Some(&repo),
         program_dirs: &dirs,
+        modules: Ok(&[]),
     };
     let l = list(&RealFs, &ctx);
     let a = l.resolve("a").unwrap();
@@ -1684,4 +1687,196 @@ fn concurrent_creates_have_one_winner() {
     let md = std::fs::read_to_string(path.join("roles/race.md")).unwrap();
     let i = md.strip_prefix("text ").unwrap();
     assert!(toml.contains(&format!("writer {i}")), "{toml} / {md}");
+}
+
+// Module roles (ADR 0186).
+
+const MODS: &str = "/home/u/.fleet/modules";
+
+/// Enabled module `name`, whose manifest lists `roles` and whose verified
+/// folder holds `files` (paths in it).
+fn module(name: &str, roles: &[&str], files: &[(&str, &str)]) -> ModuleRoles {
+    let dir = PathBuf::from(MODS).join(name);
+    let mut fs = FakeFs::new();
+    for (rel, text) in files {
+        fs = fs.file(dir.join(rel), text);
+    }
+    ModuleRoles {
+        module: name.into(),
+        dir,
+        files: Ok(ModuleFiles {
+            roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            fs,
+        }),
+    }
+}
+
+fn broken_module(name: &str, why: &str) -> ModuleRoles {
+    ModuleRoles {
+        module: name.into(),
+        dir: PathBuf::from(MODS).join(name),
+        files: Err(why.into()),
+    }
+}
+
+fn list_with(fs: &FakeFs, modules: &[ModuleRoles], dirs: &[PathBuf]) -> Listing {
+    let mut c = ctx(Some(Path::new(REPO)), dirs);
+    c.modules = Ok(modules);
+    list(fs, &c)
+}
+
+fn of<'a>(l: &'a Listing, name: &str) -> Vec<(Source, Option<&'a str>, Option<Source>)> {
+    l.roles
+        .iter()
+        .filter(|r| r.name == name)
+        .map(|r| (r.source, r.module.as_deref(), r.shadowed_by))
+        .collect()
+}
+
+#[test]
+fn a_module_role_loads_and_names_its_module() {
+    let k8s = module(
+        "k8s",
+        &["./roles/sre.toml"],
+        &[
+            (
+                "roles/sre.toml",
+                "program = [\"claude\"]\ninstructions = \"sre.md\"\ncwd = \"~/ops\"\n",
+            ),
+            ("roles/sre.md", "Watch the cluster."),
+        ],
+    );
+    let l = list_with(&FakeFs::new(), &[k8s], &[]);
+    let r = l.resolve("sre").expect("listed");
+    assert_eq!(r.error, None);
+    assert_eq!(r.source, Source::Module);
+    assert_eq!(r.module.as_deref(), Some("k8s"));
+    assert_eq!(r.instructions.as_deref(), Some("Watch the cluster."));
+    assert_eq!(
+        r.path.as_deref(),
+        Some(Path::new("/home/u/.fleet/modules/k8s/roles/sre.toml"))
+    );
+    assert!(r.source.is_user_side(), "the user installed the module");
+    let info = r.to_proto();
+    assert_eq!(info.source(), RoleSource::RoleModule);
+    assert_eq!(info.module, "k8s");
+}
+
+#[test]
+fn a_module_role_is_shadowed_by_the_users_and_shadows_built_in_and_project() {
+    let files: &[(&str, &str)] = &[("claude.toml", OK), ("mine.toml", OK), ("pre.toml", OK)];
+    let m = module("set", &["claude.toml", "mine.toml", "pre.toml"], files);
+    let fs = user_file(project_file(repo(FakeFs::new()), "claude", OK), "mine", OK).file(
+        format!("{STATE}/config.toml"),
+        "[[gui.presets]]\nname = \"pre\"\ncommand = [\"x\"]\n",
+    );
+    let l = list_with(&fs, std::slice::from_ref(&m), &[]);
+    assert_eq!(l.resolve("mine").unwrap().source, Source::User);
+    assert!(of(&l, "mine").contains(&(Source::Module, Some("set"), Some(Source::User))));
+    assert_eq!(l.resolve("pre").unwrap().source, Source::Preset);
+    assert!(of(&l, "pre").contains(&(Source::Module, Some("set"), Some(Source::Preset))));
+    assert_eq!(l.resolve("claude").unwrap().source, Source::Module);
+    assert!(of(&l, "claude").contains(&(Source::Project, None, Some(Source::Module))));
+
+    // Without presets the built-ins are on: the module's "claude" wins.
+    let fs = project_file(repo(FakeFs::new()), "claude", OK).file("/bin/claude", "");
+    let dirs = [PathBuf::from("/bin")];
+    let l = list_with(&fs, std::slice::from_ref(&m), &dirs);
+    assert_eq!(l.resolve("claude").unwrap().source, Source::Module);
+    assert!(of(&l, "claude").contains(&(Source::Builtin, None, Some(Source::Module))));
+
+    // No module (disabled): its roles are gone, the others take the names.
+    let l = list_with(&fs, &[], &dirs);
+    assert_eq!(l.resolve("claude").unwrap().source, Source::Builtin);
+    assert_eq!(l.resolve("mine"), None);
+    assert!(l.roles.iter().all(|r| r.source != Source::Module));
+}
+
+#[test]
+fn two_modules_with_one_role_name_the_first_by_name_wins() {
+    let a = module("a", &["sre.toml"], &[("sre.toml", OK)]);
+    let b = module("b", &["sre.toml"], &[("sre.toml", OK)]);
+    let l = list_with(&FakeFs::new(), &[a, b], &[]);
+    assert_eq!(l.resolve("sre").unwrap().module.as_deref(), Some("a"));
+    assert!(of(&l, "sre").contains(&(Source::Module, Some("b"), Some(Source::Module))));
+}
+
+#[test]
+fn a_module_role_may_manage_its_project_but_never_the_fleet() {
+    let lead = "program = [\"claude\"]\nmanages = \"project\"\nspawnable_by = [\"user\"]\n";
+    let m = module(
+        "m",
+        &[
+            "boss.toml",
+            "lead.toml",
+            "anyone.toml",
+            "rel.toml",
+            "notes.md",
+        ],
+        &[
+            (
+                "boss.toml",
+                "program = [\"claude\"]\nmanages = \"fleet\"\nspawnable_by = [\"user\"]\n",
+            ),
+            ("lead.toml", lead),
+            (
+                "anyone.toml",
+                "program = [\"claude\"]\nmanages = \"project\"\n",
+            ),
+            ("rel.toml", "program = [\"claude\"]\ncwd = \"src\"\n"),
+            ("notes.md", OK),
+        ],
+    );
+    let l = list_with(&FakeFs::new(), &[m], &[]);
+    let err = |n: &str| l.resolve(n).unwrap().error.clone().unwrap_or_default();
+    // ADR 0186: the user's answer.
+    assert_eq!(err("lead"), "");
+    assert_eq!(l.resolve("lead").unwrap().spec.manages, Manages::Project);
+    assert_eq!(err("boss"), "module roles cannot set manages = \"fleet\"");
+    assert_eq!(
+        l.resolve("boss").unwrap().spec.manages,
+        Manages::Descendants
+    );
+    assert_eq!(
+        err("anyone"),
+        "manages = \"project\" needs a user role whose spawnable_by is not \"any\""
+    );
+    assert_eq!(err("rel"), "cwd \"src\" must be absolute or start with ~/");
+    assert_eq!(err("notes.md"), "a role file's name must end in .toml");
+}
+
+#[test]
+fn an_agent_of_a_module_role_counts_for_a_user_roles_spawnable_by() {
+    let only = SpawnableBy::Only(vec!["lead".into()]);
+    let lead = Caller::Agent(Some(("lead", Source::Module)));
+    assert_eq!(may_spawn("w", Source::User, &only, lead), Ok(()));
+    assert_eq!(may_spawn("w", Source::Module, &only, lead), Ok(()));
+    let project = Caller::Agent(Some(("lead", Source::Project)));
+    assert!(may_spawn("w", Source::Module, &only, project).is_err());
+}
+
+#[test]
+fn a_module_that_cannot_be_loaded_is_reported_and_project_roles_are_not_read() {
+    // Its names are unknown: a repository must not take one of them.
+    let fs = project_file(repo(FakeFs::new()), "sre", OK);
+    let bad = broken_module("k8s", "module k8s: its files changed");
+    let good = module("ok", &["fine.toml"], &[("fine.toml", OK)]);
+    let l = list_with(&fs, &[bad, good], &[]);
+    assert_eq!(l.resolve("sre"), None);
+    assert_eq!(l.resolve("fine").unwrap().source, Source::Module);
+    assert_eq!(
+        l.errors,
+        [
+            "module k8s: its files changed",
+            "project roles not read: a module's roles could not be read"
+        ]
+    );
+    assert!(l.checkout.is_some());
+
+    // The records themselves unreadable: the same.
+    let mut c = ctx(Some(Path::new(REPO)), &[]);
+    c.modules = Err("cannot read the installed modules: boom");
+    let l = list(&fs, &c);
+    assert_eq!(l.resolve("sre"), None);
+    assert_eq!(l.errors[0], "cannot read the installed modules: boom");
 }

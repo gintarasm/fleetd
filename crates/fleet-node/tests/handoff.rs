@@ -562,6 +562,7 @@ fn an_ended_on_done_report_left_unstopped_is_stopped_after_a_handoff() {
             state_dir: dir.path(),
             lookup_dir: None,
             program_dirs: &[],
+            modules: Ok(&[]),
         };
         let role = roles::resolve(&RealFs, &ctx, name).unwrap();
         let ask = Ask {

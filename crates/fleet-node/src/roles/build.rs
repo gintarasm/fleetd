@@ -74,6 +74,12 @@ impl RoleStamp {
         spawnable_from_list(&list)
     }
 
+    /// The module that shipped the snapshot's role.
+    pub fn module(&self) -> Option<String> {
+        let info = self.snapshot.role.as_ref()?;
+        (!info.module.is_empty()).then(|| info.module.clone())
+    }
+
     /// The snapshot's `env`.
     pub fn env(&self) -> BTreeMap<String, String> {
         self.snapshot
@@ -306,6 +312,16 @@ pub fn rebuild(role: &Role, snapshot: &RoleSnapshot, now_unix_ms: i64) -> Result
                 side(old.source)
             ));
         }
+        // Nor does a restart move an agent onto a module's program, or
+        // from a module's to a built-in (ADR 0186).
+        if !may_follow(&old, role) {
+            return Err(format!(
+                "role {:?} now comes from {} (it was started from {})",
+                role.name,
+                origin(role.source, &role.module),
+                origin(old.source, &old.module())
+            ));
+        }
         // A restart never widens an agent's reach.
         if role.spec.manages.breadth() > old.manages.breadth() {
             return Err(format!(
@@ -387,6 +403,25 @@ fn reach_words(m: Manages) -> &'static str {
     }
 }
 
+/// Whether an agent of `old` may be restarted on `new`, where a module is
+/// involved: into a module's role only from the same module's, and from a
+/// module's only to that or to the user's own (a user role or preset).
+fn may_follow(old: &RoleStamp, new: &Role) -> bool {
+    match (old.source, new.source) {
+        (Source::Module, Source::Module) => old.module() == new.module,
+        (Source::Module, to) => matches!(to, Source::User | Source::Preset),
+        (_, to) => to != Source::Module,
+    }
+}
+
+/// `module k8s`, or the source's name, for notes.
+fn origin(source: Source, module: &Option<String>) -> String {
+    match module {
+        Some(m) => format!("module {m}"),
+        None => source.as_str().to_owned(),
+    }
+}
+
 /// "the user's side" or "a repository", for notes.
 fn side(source: Source) -> &'static str {
     if source.is_user_side() {
@@ -411,25 +446,30 @@ pub fn narrow_to_descendants(stamp: &mut RoleStamp) -> Manages {
 /// note. A snapshot that manages the fleet or its project keeps it only if
 /// the role, when it still exists, still grants at least that from the
 /// user's side: an edit that takes `manages` away (and breaks the file, or
-/// adds a var) must not leave the agent with it.
+/// adds a var) must not leave the agent with it. A module's role keeps it
+/// only while the role still exists and may follow it (ADR 0186): disabling
+/// the module takes the reach away.
 pub fn fallback_stamp(mut old: RoleStamp, current: Option<&Role>) -> (RoleStamp, Option<String>) {
     let kept = old.manages;
     let grants = |r: &Role| {
         r.error.is_none()
+            && may_follow(&old, r)
             && r.source.is_user_side()
             && (r.spec.manages == kept || r.spec.manages == Manages::Fleet)
     };
-    match current {
-        Some(r) if kept != Manages::Descendants && !grants(r) => {
-            narrow_to_descendants(&mut old);
-            let note = format!(
-                "without manages = \"{}\", which the role no longer grants",
-                kept.as_str()
-            );
-            (old, Some(note))
-        }
-        _ => (old, None),
+    let lost = match current {
+        Some(r) => !grants(r),
+        None => old.source == Source::Module,
+    };
+    if kept == Manages::Descendants || !lost {
+        return (old, None);
     }
+    narrow_to_descendants(&mut old);
+    let note = format!(
+        "without manages = \"{}\", which the role no longer grants",
+        kept.as_str()
+    );
+    (old, Some(note))
 }
 
 /// Whether `role`, resolved now, would build what `snapshot` was built
@@ -468,6 +508,7 @@ mod tests {
         Role {
             name: name.into(),
             source: Source::User,
+            module: None,
             path: Some(PathBuf::from(format!("/state/roles/{name}.toml"))),
             spec: Spec {
                 title: name.into(),
@@ -885,6 +926,56 @@ mod tests {
                 Manages::Descendants
             );
             assert!(note.unwrap().contains("without manages = \"fleet\""));
+        }
+    }
+
+    fn from_module(r: &Role, module: &str) -> Role {
+        let mut r = r.clone();
+        r.source = Source::Module;
+        r.module = Some(module.into());
+        r
+    }
+
+    #[test]
+    fn a_restart_moves_into_a_module_role_only_from_the_same_module() {
+        let user = role("claude", &["claude"]);
+        let mut builtin = user.clone();
+        builtin.source = Source::Builtin;
+        let mut preset = user.clone();
+        preset.source = Source::Preset;
+        let a = from_module(&user, "a");
+        let b = from_module(&user, "b");
+        let snap = |r: &Role| built(r, &ask("/w")).stamp.snapshot;
+        for old in [&user, &builtin, &preset, &b] {
+            let e = rebuild(&a, &snap(old), 0).unwrap_err();
+            assert!(e.contains("now comes from module a"), "{e}");
+        }
+        assert!(rebuild(&a, &snap(&a), 0).is_ok());
+        // The user's own role of the name takes over; so does a preset.
+        assert!(rebuild(&user, &snap(&a), 0).is_ok());
+        assert!(rebuild(&preset, &snap(&a), 0).is_ok());
+        // The module gone: a built-in does not stand in for it.
+        let e = rebuild(&builtin, &snap(&a), 0).unwrap_err();
+        assert_eq!(
+            e,
+            "role \"claude\" now comes from built-in (it was started from module a)"
+        );
+    }
+
+    #[test]
+    fn a_module_snapshot_keeps_its_project_only_while_its_module_grants_it() {
+        let mut r = role("lead", &["claude"]);
+        r.spec.manages = Manages::Project;
+        r.spec.spawnable_by = SpawnableBy::Only(s(&["user"]));
+        let a = from_module(&r, "a");
+        let old = built(&a, &ask("/w")).stamp;
+        assert_eq!(fallback_stamp(old.clone(), Some(&a)).1, None);
+        assert_eq!(fallback_stamp(old.clone(), Some(&r)).1, None, "the user's");
+        // Disabled or removed, or another module's role of the name.
+        for current in [None, Some(from_module(&r, "b"))] {
+            let (stamp, note) = fallback_stamp(old.clone(), current.as_ref());
+            assert_eq!(stamp.manages, Manages::Descendants);
+            assert!(note.unwrap().contains("without manages = \"project\""));
         }
     }
 

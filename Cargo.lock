@@ -2216,6 +2216,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "fleet-client",
+ "fleet-module",
  "fleet-node",
  "fleet-proto",
  "fleet-term",

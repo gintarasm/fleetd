@@ -855,8 +855,9 @@ message TextView {
 
 // Roles (ADR 0130, 0131, 0132; the M4b spec §1-§2). A role is a TOML file
 // in `<state_dir>/roles/` (user) or `<checkout>/.fleet/roles/` (project), a
-// `[[gui.presets]]` entry, or a built-in program default. The daemon reads
-// them on demand and resolves names: user > preset > built-in > project.
+// `[[gui.presets]]` entry, a file an enabled module ships (ADR 0186) or a
+// built-in program default. The daemon reads them on demand and resolves
+// names: user > preset > module > built-in > project.
 
 enum RoleSource {
   ROLE_SOURCE_UNSPECIFIED = 0;
@@ -864,6 +865,7 @@ enum RoleSource {
   ROLE_PROJECT = 2;
   ROLE_BUILTIN = 3;
   ROLE_PRESET = 4;
+  ROLE_MODULE = 5;
 }
 
 enum RoleManages {
@@ -919,6 +921,8 @@ message RoleInfo {
   // Set when a role of a higher source has the same name: this one cannot
   // be spawned either.
   RoleSource shadowed_by = 5;
+  // For ROLE_MODULE: the module that ships it.
+  string module = 6;
 }
 
 // Every role the daemon sees from `from_dir` (absolute; empty: no project

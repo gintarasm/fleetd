@@ -605,6 +605,7 @@ pub(crate) mod tests {
             state_dir: node.state_dir(),
             lookup_dir: None,
             program_dirs: &[],
+            modules: Ok(&[]),
         };
         let role = roles::resolve(&RealFs, &ctx, "lead").expect("the role resolves");
         let ask = Ask {
