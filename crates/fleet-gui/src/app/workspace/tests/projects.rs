@@ -28,7 +28,7 @@ fn done(message: &str) -> ActionResult {
     }
 }
 
-/// A daemon with the projects workflow, listing `json`.
+/// A daemon with the projects module, listing `json`.
 fn with_projects(fake: &Fake, json: &str) {
     *fake.actions.lock().unwrap() = [
         "projects.ls",
@@ -1008,7 +1008,7 @@ fn a_new_worktree_spawn_is_stamped(cx: &mut TestAppContext) {
         ws.action_done(
             fleet_proto::RunAction::default(),
             "New Agent in Worktree".into(),
-            super::super::workflow_ui::Origin::NewAgent,
+            super::super::module_ui::Origin::NewAgent,
             Ok(result),
             window,
             cx,

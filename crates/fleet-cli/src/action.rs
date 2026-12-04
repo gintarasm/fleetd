@@ -1,4 +1,4 @@
-//! `fleet action` (ADR 0092): list the daemon's workflow actions and run
+//! `fleet action` (ADR 0092): list the daemon's module actions and run
 //! one. Params are `key=value`, parsed by the param's kind; an `argv` param
 //! takes the words after `--`. Views print as text: a diff as a unified
 //! diff, a table as aligned columns. Exit codes: 0 ok, 1 refused (the
@@ -35,7 +35,7 @@ enum Cmd {
     },
     /// Run an action: `fleet action run <name> [key=value]... [-- argv...]`
     Run {
-        /// The action, as `<workflow>.<action>`
+        /// The action, as `<module>.<action>`
         name: String,
         /// Params as key=value (a bare key sets a bool; labels=k=v repeats;
         /// durations take ms, s, m or h, bare = seconds; relative paths are
@@ -86,7 +86,7 @@ pub(crate) fn list(client: &mut Connection) -> Result<Vec<ActionSpec>> {
         Ok(_) => Err(Error::Protocol("unexpected reply to list actions".into())),
         // An M3 daemon does not know the request.
         Err(Error::Server(m)) if m == "empty request" => Err(Error::Server(
-            "the daemon is too old for workflow actions".into(),
+            "the daemon is too old for module actions".into(),
         )),
         Err(e) => Err(e),
     }
@@ -120,7 +120,7 @@ fn run_action(
     };
     if json {
         match &outcome {
-            // Already JSON: passed through as the workflow wrote it.
+            // Already JSON: passed through as the module wrote it.
             Outcome::Data(d) => println!("{}", d.json.trim_end()),
             o => println!("{}", outcome_json(o)),
         }

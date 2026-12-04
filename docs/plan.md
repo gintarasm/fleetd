@@ -32,13 +32,13 @@ Any regression fails CI and requires explicit approval by the user. See [0014](d
  │ fleet-gui (gpui, menu-bar resident)  │          │ fleetd (role: node)      │
  │        │ unix socket (protobuf)      │          │  PTYs · terminal grids   │
  │ fleetd (roles: controller + node)    │──SSH────▶│  worktrees · SQLite      │
- │  controller: fleet view, plugins,    │  stdio   │  adapter plugins (wasm)  │
+ │  controller: fleet view, modules,    │  stdio   │  adapter plugins (wasm)  │
  │   secrets (Keychain), node bootstrap │          │  systemd --user, lingering│
  │  node: local PTYs, worktrees, SQLite │          └──────────────────────────┘
  └──────────────────────────────────────┘
 ```
 
-- **One binary, two roles.** `fleetd` runs as `node` (owns agent processes, PTYs, terminal state, SQLite) and/or `controller` (aggregates nodes, runs fleet-level plugins, holds secrets). The Mac runs both in one process; remote boxes run node only. Nodes are autonomous: agents keep running if the laptop sleeps or the GUI crashes. ([0002](decisions/0002-daemon-and-gpui-client.md), [0003](decisions/0003-node-controller-roles.md))
+- **One binary, two roles.** `fleetd` runs as `node` (owns agent processes, PTYs, terminal state, SQLite) and/or `controller` (aggregates nodes, runs modules, holds secrets). The Mac runs both in one process; remote boxes run node only. Nodes are autonomous: agents keep running if the laptop sleeps or the GUI crashes. ([0002](decisions/0002-daemon-and-gpui-client.md), [0003](decisions/0003-node-controller-roles.md))
 - **Transport:** controller → node over SSH (`ssh host fleetd --stdio` / forwarded socket). No open ports, no relay. TLS/QUIC listener later. ([0004](decisions/0004-ssh-transport.md))
 - **Protocol:** protobuf (prost) messages, length-framed over any byte stream, custom light RPC, dedicated binary frames for terminal output, version handshake. Same protocol GUI↔daemon and controller↔node. ([0006](decisions/0006-wire-protocol.md))
 - **Terminal state:** each node keeps a headless `alacritty_terminal` grid + bounded on-disk scrollback per agent. Reattach = instant snapshot + live stream. ([0005](decisions/0005-terminal-state-on-node.md))
@@ -49,11 +49,11 @@ Any regression fails CI and requires explicit approval by the user. See [0014](d
 ## Domain model ([0025](decisions/0025-core-knows-agents-workflows-own-hierarchy.md), supersedes 0009)
 
 - **The core knows nodes and agents only.** An agent is a process on a node with a cwd, env, terminal and history.
-- **Labels:** agents carry opaque key/value labels (`project=fleetd`, `git.worktree=…`). The core stores and filters them without interpreting them. Only user clients and workflows write them; agents cannot.
-- **Workflows:** projects, workspaces, worktrees and tasks are higher-level concepts owned by **workflows**, since [0180](decisions/0180-modules.md) the core parts of **modules**.
-  - Each workflow exposes named actions that any interface (CLI, GUI, iOS, web) calls with `RunAction`.
+- **Labels:** agents carry opaque key/value labels (`project=fleetd`, `git.worktree=…`). The core stores and filters them without interpreting them. Only user clients and modules write them; agents cannot.
+- **Modules** (workflows before [0180](decisions/0180-modules.md)): projects, workspaces, worktrees and tasks are higher-level concepts owned by the core parts of **modules**.
+  - Each module exposes named actions that any interface (CLI, GUI, iOS, web) calls with `RunAction`.
   - They are built on generic node primitives (`Exec`, `ReadFile`, `ListDir`) and labels.
-- **The built-in git-worktree workflow** owns worktree-per-agent, the read-only diff, archive, clone and fetch-back.
+- **The built-in git-worktree module** owns worktree-per-agent, the read-only diff, archive, clone and fetch-back.
 
 ## Storage ([0010](decisions/0010-storage-and-layout.md))
 
@@ -87,7 +87,7 @@ git-worktree and projects are built-in modules. Capabilities are declared per pa
 
 ## v1 scope
 
-**In:** spawn/manage CLI agents in PTYs · agent labels + workflows (built-in git-worktree) · live terminal + fleet sidebar (grouped by label, status badge, last line) · up to 4 splits · command palette · status detection · native notifications via menu-bar app · read-only diff view · local + remote nodes · modules (core and UI parts) · credential forwarding.
+**In:** spawn/manage CLI agents in PTYs · agent labels + actions (built-in git-worktree) · live terminal + fleet sidebar (grouped by label, status badge, last line) · up to 4 splits · command palette · status detection · native notifications via menu-bar app · read-only diff view · local + remote nodes · modules (core and UI parts) · credential forwarding.
 
 **Later:** chat UI · diff line comments → agent · agent roles are now on the roadmap (M4b, M4c, M5b, M7b; [0130](decisions/0130-roles-v1.md), [0035](decisions/0035-agent-roles.md)) · built-in browser / computer use · mobile apps · scheduled automations (now module timers, M5) · usage/account tracking · integrations · TLS/QUIC transport · agents surviving a fleetd crash (holder process per agent, [0032](decisions/0032-daemon-restart-handoff.md)) · non-git snapshot diffs · built-in agent runtime · multi-user.
 
@@ -103,10 +103,12 @@ git-worktree and projects are built-in modules. Capabilities are declared per pa
 | `fleet-client` | blocking, transport-generic protocol client (unix socket, any stdio command) ([0023](decisions/0023-crates-term-client.md)) |
 | `fleet-controller` | fleet view, SSH transport, bootstrap, secrets |
 | `fleet-module` | module manifest, capabilities, params, `Module`/`Host` traits, registry (was `fleet-workflow`) |
-| `fleet-module-host` | wasmtime and subprocess hosts for core parts, WIT worlds (the UI host lives in `fleet-gui`) |
+| `fleet-module-host` | wasmtime and subprocess hosts for core parts, over the WIT worlds in `wit/` (the UI host will live in `fleet-gui`) |
+| `fleet-module-sdk` | Rust SDK for a module's WASM core part (guest side; template in `templates/module-core/`) |
 | `fleetd` | daemon binary wiring roles |
 | `fleet-gui` | gpui client (macOS shell over a platform-neutral core) ([0028](decisions/0028-gui-client.md)) |
 | `fleet-cli` | thin scripting client |
+| `fleet-perf` | benchmarks and the performance gate ([0014](decisions/0014-performance-gate.md)) |
 
 ## Milestones
 
@@ -123,7 +125,7 @@ git-worktree and projects are built-in modules. Capabilities are declared per pa
 | **M4b** | Roles ([0130](decisions/0130-roles-v1.md)): reusable agent templates as TOML files (`~/.fleet/roles/`, `<repo>/.fleet/roles/`; user wins), with program, instructions, cwd, worktree, labels, env, name pattern and spawn-time `vars`; no inheritance; the daemon resolves them; `fleet spawn --role` from the CLI, agents and the GUI; `fleet.role` label; instructions passed per program; `fleet role list/show`; scoping: `spawnable_by` and `manages = "descendants" \| "fleet"` (the overseer); presets (0084) become roles; Settings › Roles list and Save as role — done 2026-11-29 (PRs #195, #202, #203, #204, #205, and the skill/README/plan PR; [0131](decisions/0131-m4b-roles.md), [0132](decisions/0132-role-files-and-loader.md), [0133](decisions/0133-spawning-a-role.md), [0134](decisions/0134-m4b-fleet-scope.md), [0135](decisions/0135-m4b-gui-roles.md), [0136](decisions/0136-an-agent-reads-its-own-role.md)); perf not measured (PERF_CI off) |
 | **Projects** | Projects as a workflow ([spec](superpowers/specs/2026-11-29-projects-design.md)): a name and folders in the built-in `projects` workflow; membership by the `project` label (stamped on the user's spawns, by the daemon before the agent starts since [0144](decisions/0144-daemon-stamps-project-at-spawn.md), inherited), else folder, else the repository's main checkout; the `Data` action outcome and `GitInfo.main_checkout`; `fleet project ls/new/edit/rm` and `fleet ls/tree --project`; `manages = "project"` overseers; in the GUI a picker (⌘⌥P) with per-project tabs and All, badges, notifications that switch project, and Settings › Projects — done 2026-11-30 (PRs #207, #213, #214, #215, #221; [0140](decisions/0140-projects-workflow.md), [0141](decisions/0141-action-data-outcome.md), [0142](decisions/0142-project-scoped-overseer.md), [0143](decisions/0143-gui-projects.md)); perf not measured (PERF_CI off) |
 | **M4c** | Role editor in the GUI: create, duplicate, edit (instructions included) and delete roles, saved as user or project roles through `SaveRole`/`DeleteRole` ([0130](decisions/0130-roles-v1.md) §5) |
-| **M5** | Modules ([0180](decisions/0180-modules.md), [spec](superpowers/specs/2026-12-02-modules-design.md)): **M5.1** core host (renames, manifest, `fleet module` installer, capabilities, WASM and subprocess hosts, actions, events, timers, settings, roles, panes, live reload, built-ins ported, MCP exposure), with a gpui canvas spike alongside; **M5.2** UI host (wasmtime in fleet-gui, view vocabulary, slots, keys, themes, core↔UI channel, canvas); **M5.3** proof modules (GitHub PRs, the macro-agents set, then Kubernetes) |
+| **M5** | Modules ([0180](decisions/0180-modules.md), [spec](superpowers/specs/2026-12-02-modules-design.md)): **M5.1** core host (renames, manifest, `fleet module` installer, capabilities, WASM and subprocess hosts, actions, events, timers, settings, roles, panes, live reload, built-ins ported, MCP exposure), with a gpui canvas spike alongside (M5.1 merged except its benchmarks and the WASM and subprocess event handler; perf not measured, PERF_CI off); **M5.2** UI host (wasmtime in fleet-gui, view vocabulary, slots, keys, themes, core↔UI channel, canvas); **M5.3** proof modules (GitHub PRs, the macro-agents set, then Kubernetes) |
 | **M5c** | Claude Code + Codex adapters, hook-based status, notifications |
 | **M5b** | Role supervision ([0035](decisions/0035-agent-roles.md) §3): restart policy with backoff, context rotation with a handoff note, heartbeat |
 | **M6** | Remote nodes via node providers ([0026](decisions/0026-node-providers-and-transports.md)): `node-provider` world, built-in SSH-host provider, SSH/command transports, bootstrap (systemd optional), keepalive and `on_idle`, history archive before teardown; workspace clone and fetch-back as git-worktree actions |

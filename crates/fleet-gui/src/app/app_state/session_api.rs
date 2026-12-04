@@ -24,7 +24,7 @@ pub type OutputJob = Box<dyn FnOnce() -> Result<String, String> + Send>;
 /// [`SessionApi::search_output`]).
 pub type SearchJob = Box<dyn FnOnce() -> Result<fleet_proto::SearchHits, String> + Send>;
 
-/// A blocking job listing the daemon's workflow actions (see
+/// A blocking job listing the daemon's module actions (see
 /// [`SessionApi::list_actions`]).
 pub type ActionsJob = Box<dyn FnOnce() -> Result<crate::core::worktree::Actions, String> + Send>;
 
@@ -44,7 +44,7 @@ pub type SaveRoleJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
 /// Answer sheet waits for it, and shows a refusal (#235).
 pub type ReplyJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
-/// A blocking job running one workflow action (see
+/// A blocking job running one module action (see
 /// [`SessionApi::run_action`]).
 pub type ActionJob = Box<dyn FnOnce() -> Result<fleet_proto::ActionResult, String> + Send>;
 
@@ -106,11 +106,11 @@ pub trait SessionApi: InputSink {
     fn search_output(&self, _query: String, _case_sensitive: bool) -> SearchJob {
         Box::new(|| Err("not connected to a fleetd".into()))
     }
-    /// A job listing the daemon's workflow actions (ADR 0094); it blocks.
+    /// A job listing the daemon's module actions (ADR 0094); it blocks.
     fn list_actions(&self) -> ActionsJob {
         Box::new(|| Err("not connected to a fleetd".into()))
     }
-    /// A job running a workflow action as the user (ADR 0094); it blocks.
+    /// A job running a module action as the user (ADR 0094); it blocks.
     fn run_action(&self, _call: fleet_proto::RunAction) -> ActionJob {
         Box::new(|| Err("not connected to a fleetd".into()))
     }

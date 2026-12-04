@@ -226,7 +226,7 @@ fleet wt archive m4-a
   taken: `--reuse`; dirty or unmerged: `archive`; an agent still running there:
   kill it first). Agents cannot `--force` and cannot `prune` (user-only): pass
   the reason to your parent or the user.
-- Other workflow actions: `fleet action ls`, `fleet action run <name> [key=value]…`.
+- Other module actions: `fleet action ls`, `fleet action run <name> [key=value]…`.
 
 ## See the fleet
 

@@ -96,7 +96,7 @@ pub enum Command {
     InstallSkill,
     /// The focused pane's agent's changes (ADR 0094).
     ShowChanges,
-    /// A workflow action's form (ADR 0094).
+    /// A module action's form (ADR 0094).
     RunAction,
     /// Archive the focused pane's ended agent's worktree (ADR 0094).
     ArchiveWorktree,
@@ -148,12 +148,12 @@ pub struct PaletteState {
     /// The focused pane's agent is in a git checkout and the daemon has
     /// the diff action (Show Changes, ADR 0094).
     pub can_show_changes: bool,
-    /// The focused pane's agent ended in a workflow worktree (Archive
+    /// The focused pane's agent ended in a module worktree (Archive
     /// Worktree…).
     pub can_archive: bool,
-    /// The daemon offers workflow actions (Run Action…).
+    /// The daemon offers module actions (Run Action…).
     pub has_actions: bool,
-    /// The daemon has the projects workflow (Switch Project…).
+    /// The daemon has the projects module (Switch Project…).
     pub has_projects: bool,
     /// A sidebar row is selected or the focused pane shows an agent
     /// (Peek).
@@ -401,7 +401,7 @@ impl Command {
             Command::SwitchFleetd => "connect target",
             Command::ToggleGraph => "tree spawned children satellite",
             Command::ShowChanges => "diff git worktree review changed",
-            Command::RunAction => "workflow action form git worktree",
+            Command::RunAction => "module action form git worktree",
             Command::ArchiveWorktree => "git worktree remove delete clean",
             Command::SwitchProject => "project workspace repo all",
             Command::NewProject | Command::EditProjects => "project folders repos settings",
@@ -892,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn project_commands_need_the_projects_workflow() {
+    fn project_commands_need_the_projects_module() {
         let none = PaletteState {
             has_projects: false,
             ..everything()
@@ -998,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_commands_need_what_they_act_on() {
+    fn module_commands_need_what_they_act_on() {
         let none = PaletteState {
             can_show_changes: false,
             can_archive: false,

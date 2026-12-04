@@ -1,6 +1,6 @@
-//! What the GUI knows of the built-in `git-worktree` workflow (ADR 0093,
+//! What the GUI knows of the built-in `git-worktree` module (ADR 0093,
 //! 0094): its action names and params, the slug rule, and when an agent
-//! offers Show Changes and Archive Worktree…. The workflow itself does the
+//! offers Show Changes and Archive Worktree…. The module itself does the
 //! git work; nothing here runs git.
 
 use std::collections::HashMap;
@@ -14,13 +14,13 @@ pub const NEW_AGENT: &str = "git-worktree.new-agent";
 pub const DIFF: &str = "git-worktree.diff";
 pub const ARCHIVE: &str = "git-worktree.archive";
 
-/// The worktree an agent was started for (set by the workflow).
+/// The worktree an agent was started for (set by the module).
 pub const WORKTREE_LABEL: &str = "git.worktree";
 
 /// What `against` a diff is taken, as the `diff` action names them.
 pub const AGAINST: [&str; 3] = ["base", "uncommitted", "committed"];
 
-/// The longest slug the workflow takes.
+/// The longest slug the module takes.
 pub const MAX_SLUG: usize = 64;
 
 /// The actions the daemon offers, as `ListActions` answered.
@@ -29,8 +29,8 @@ pub enum Actions {
     /// Not asked yet, or the answer is on its way.
     #[default]
     Unknown,
-    /// The daemon predates workflows (it answered the unknown-request
-    /// error): every workflow item is hidden.
+    /// The daemon predates module actions (it answered the unknown-request
+    /// error): every module item is hidden.
     Unsupported,
     Listed(Vec<ActionSpec>),
 }
@@ -63,7 +63,7 @@ pub fn can_show_changes(info: &AgentInfo, actions: &Actions) -> bool {
     info.git.is_some() && actions.has(DIFF)
 }
 
-/// Archive Worktree… is offered for an ended agent the workflow started
+/// Archive Worktree… is offered for an ended agent the module started
 /// in a worktree.
 pub fn can_archive(info: &AgentInfo, actions: &Actions) -> bool {
     matches!(info.state(), AgentState::Exited | AgentState::Lost)
@@ -95,7 +95,7 @@ pub fn in_git_checkout(dir: &std::path::Path) -> bool {
     dir.is_absolute() && dir.ancestors().any(|d| d.join(".git").exists())
 }
 
-/// Why `slug` is not one the workflow takes, else `None`.
+/// Why `slug` is not one the module takes, else `None`.
 pub fn slug_error(slug: &str) -> Option<&'static str> {
     if slug.is_empty() {
         Some("A slug is needed")
@@ -132,7 +132,7 @@ pub fn slug_from_name(name: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewWorktree {
     pub slug: String,
-    /// Empty: the workflow's prefix + slug.
+    /// Empty: the module's prefix + slug.
     pub branch: String,
     /// Empty: the repository's default branch.
     pub base: String,
@@ -247,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_needs_an_ended_agent_in_a_workflow_worktree() {
+    fn archive_needs_an_ended_agent_in_a_module_worktree() {
         let all = listed(&[DIFF, ARCHIVE]);
         let mut running = info(AgentState::Running);
         running.labels.insert(WORKTREE_LABEL.into(), "/wt/x".into());
@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gui_calls_match_the_git_worktree_workflows_specs() {
+    fn the_gui_calls_match_the_git_worktree_modules_specs() {
         let specs = fleet_module::git_worktree::specs();
         let wt = NewWorktree {
             slug: "fix-1".into(),
@@ -379,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn slugs_follow_the_workflows_rule() {
+    fn slugs_follow_the_modules_rule() {
         assert_eq!(slug_error("issue-140"), None);
         assert_eq!(slug_error("a.b_c"), None);
         assert!(slug_error("").is_some());

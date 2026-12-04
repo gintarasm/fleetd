@@ -1,6 +1,6 @@
 //! The generic action form (ADR 0094): an [`ActionSpec`]'s params as
 //! fields the Run Action… sheet draws, their validation, and the
-//! [`ParamValue`]s a `RunAction` sends. Every workflow's actions get a form
+//! [`ParamValue`]s a `RunAction` sends. Every module's actions get a form
 //! from their schema alone, with no GUI code of their own.
 
 use std::collections::HashMap;

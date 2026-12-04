@@ -255,7 +255,7 @@ enum Command {
     /// Wait until agents reach a state or a message arrives (exit 0), or
     /// time out (exit 1)
     Wait(mailbox::WaitArgs),
-    /// List and run workflow actions
+    /// List and run module actions
     Action(action::Args),
     /// List and show roles (reusable agent templates)
     Role(role::Args),
