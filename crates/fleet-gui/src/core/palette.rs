@@ -148,8 +148,8 @@ pub struct PaletteState {
     /// The focused pane's agent is in a git checkout and the daemon has
     /// the diff action (Show Changes, ADR 0094).
     pub can_show_changes: bool,
-    /// The focused pane's agent ended in a module worktree (Archive
-    /// Worktree…).
+    /// The focused pane's agent ended in a worktree the git-worktree
+    /// module made (Archive Worktree…).
     pub can_archive: bool,
     /// The daemon offers module actions (Run Action…).
     pub has_actions: bool,

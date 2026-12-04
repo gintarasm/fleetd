@@ -42,7 +42,7 @@ Any regression fails CI and requires explicit approval by the user. See [0014](d
 - **Transport:** controller → node over SSH (`ssh host fleetd --stdio` / forwarded socket). No open ports, no relay. TLS/QUIC listener later. ([0004](decisions/0004-ssh-transport.md))
 - **Protocol:** protobuf (prost) messages, length-framed over any byte stream, custom light RPC, dedicated binary frames for terminal output, version handshake. Same protocol GUI↔daemon and controller↔node. ([0006](decisions/0006-wire-protocol.md))
 - **Terminal state:** each node keeps a headless `alacritty_terminal` grid + bounded on-disk scrollback per agent. Reattach = instant snapshot + live stream. ([0005](decisions/0005-terminal-state-on-node.md))
-- **Modules** (were plugins): one package with a core part in fleetd and a UI part in fleet-gui; WASM components (wasmtime + WIT), a subprocess escape hatch for core parts, or manifest-only; no native code. UI is rich native views, a sandboxed canvas and terminal panes. ([0007](decisions/0007-plugin-system.md), [0180](decisions/0180-modules.md))
+- **Modules** (were plugins): one package with a core part in fleetd and a UI part in fleet-gui; WASM components (wasmtime + WIT), a subprocess escape hatch for core parts, or manifest-only; no native code loaded into fleetd or the GUI (a subprocess is a program of its own). UI is rich native views, a sandboxed canvas and terminal panes. ([0007](decisions/0007-plugin-system.md), [0180](decisions/0180-modules.md))
 - **Status detection:** agent CLI hooks first, PTY heuristics fallback; status carries source + confidence. ([0008](decisions/0008-agent-status-detection.md))
 - **Control-plane direction:** the controller as a control plane that runs on any host, an MCP channel per agent for messaging and spawning, and credentials split into a core broker plus secret-provider plugins ([0019](decisions/0019-control-plane-direction.md)).
 
@@ -87,7 +87,7 @@ git-worktree and projects are built-in modules. Capabilities are declared per pa
 
 ## v1 scope
 
-**In:** spawn/manage CLI agents in PTYs · agent labels + actions (built-in git-worktree) · live terminal + fleet sidebar (grouped by label, status badge, last line) · up to 4 splits · command palette · status detection · native notifications via menu-bar app · read-only diff view · local + remote nodes · modules (core and UI parts) · credential forwarding.
+**In:** spawn/manage CLI agents in PTYs · agent labels + modules (built-in git-worktree) · live terminal + fleet sidebar (grouped by label, status badge, last line) · up to 4 splits · command palette · status detection · native notifications via menu-bar app · read-only diff view · local + remote nodes · modules (core and UI parts) · credential forwarding.
 
 **Later:** chat UI · diff line comments → agent · agent roles are now on the roadmap (M4b, M4c, M5b, M7b; [0130](decisions/0130-roles-v1.md), [0035](decisions/0035-agent-roles.md)) · built-in browser / computer use · mobile apps · scheduled automations (now module timers, M5) · usage/account tracking · integrations · TLS/QUIC transport · agents surviving a fleetd crash (holder process per agent, [0032](decisions/0032-daemon-restart-handoff.md)) · non-git snapshot diffs · built-in agent runtime · multi-user.
 

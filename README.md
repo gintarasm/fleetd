@@ -673,7 +673,7 @@ An action without `run` or `pane` is handled by the module's code:
 
 ### Limits and auto-disable
 
-A WASM or subprocess module runs at most 4 calls at once (others wait), with a 10-minute timeout per call and a 64 MiB memory cap (per WASM call, or for the subprocess). A trap, crash, timeout or going over the cap is a **fault**; 5 faults within 10 minutes disable the module, say why in your mailbox and in `fleet module ls`, and refuse its calls until `fleet module enable <name>`. Built-ins are never disabled. Design: [0196](docs/decisions/0196-module-limits-and-auto-disable.md).
+A WASM or subprocess module runs at most 4 calls at once (others wait), with a 10-minute timeout per call and a 64 MiB memory cap (per WASM call, or for the subprocess). A trap, crash, timeout or going over the cap is a **fault**; 5 faults within 10 minutes disable the module, say why in your mailbox and in `fleet module ls` (there until the daemon restarts), and refuse its calls until `fleet module enable <name>`. Built-ins are never disabled. Design: [0196](docs/decisions/0196-module-limits-and-auto-disable.md).
 
 ### Settings
 

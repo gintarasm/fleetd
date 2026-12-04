@@ -136,7 +136,7 @@ pub fn row_menu(can_split: bool, ended: bool, in_selection: bool) -> Vec<MenuEnt
 
 /// What an agent's menu adds for modules (ADR 0094): Show Changes for
 /// an agent in a git checkout, Archive Worktree… for an ended one in a
-/// module worktree; nothing when neither applies.
+/// worktree the git-worktree module made; nothing when neither applies.
 pub fn module_entries<T: Copy>(
     show_changes: bool,
     archive: bool,
