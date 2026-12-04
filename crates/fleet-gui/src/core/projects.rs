@@ -1,6 +1,6 @@
 //! Projects in the GUI (projects spec §4, ADR 0143): the project shown
 //! (or All), each project's own tabs, which agents a project holds, its
-//! badge, and the forms over the `projects` workflow's actions.
+//! badge, and the forms over the `projects` module's actions.
 //!
 //! Membership is `fleet_client::projects`' (ADR 0140), cached here and
 //! computed again only when the agent list or the project list changes,
@@ -24,7 +24,7 @@ use super::tabs::Tabs;
 /// A view: a project's name, or `None` for All.
 pub type View = Option<String>;
 
-/// The `projects` workflow's actions.
+/// The `projects` module's actions.
 pub const NEW_ACTION: &str = "projects.new";
 pub const EDIT_ACTION: &str = "projects.edit";
 pub const DELETE_ACTION: &str = "projects.delete";

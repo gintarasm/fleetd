@@ -25,7 +25,7 @@ impl AppState {
         &self.projects
     }
 
-    /// The daemon has the projects workflow.
+    /// The daemon has the projects module.
     pub fn has_projects(&self) -> bool {
         self.actions.has(fleet_client::projects::LS_ACTION)
     }
@@ -226,7 +226,7 @@ impl AppState {
         self.projects_error.as_deref()
     }
 
-    /// The daemon has no projects to show (no projects workflow, or its
+    /// The daemon has no projects to show (no projects module, or its
     /// list failed): a project view falls back to All, its tabs kept
     /// saved for later, so the window is never stuck in a view it
     /// cannot leave.

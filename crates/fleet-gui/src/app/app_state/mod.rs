@@ -246,7 +246,7 @@ pub struct AppState {
     save_task: Option<Task<()>>,
     /// Diff panes (ADR 0094): layout leaves with no terminal behind them.
     diff_panes: HashMap<PaneId, Entity<DiffPane>>,
-    /// The daemon's workflow actions (ADR 0094), asked once per connect.
+    /// The daemon's module actions (ADR 0094), asked once per connect.
     actions: Actions,
     /// The project shown (`None`: All; projects spec §4). `tabs` are its.
     project: View,

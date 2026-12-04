@@ -14,6 +14,7 @@ use gpui::{
 mod agents;
 mod graph;
 mod menus;
+mod module_ui;
 mod palette;
 mod panes;
 mod projects;
@@ -21,7 +22,6 @@ mod render;
 mod sheets;
 mod sidebar;
 mod tabs;
-mod workflow_ui;
 
 use self::graph::{new_graph, pinch_to_graph};
 

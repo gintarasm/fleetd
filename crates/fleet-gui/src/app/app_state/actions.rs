@@ -1,4 +1,4 @@
-//! Diff panes and workflow actions (ADR 0094).
+//! Diff panes and module actions (ADR 0094).
 
 use std::collections::HashMap;
 
@@ -14,15 +14,15 @@ use crate::core::worktree::{Actions, refresh_on};
 
 use super::{ActionJob, AppState};
 
-/// Diff panes and workflow actions (ADR 0094).
+/// Diff panes and module actions (ADR 0094).
 impl AppState {
-    /// The daemon's workflow actions, as last listed.
+    /// The daemon's module actions, as last listed.
     pub fn actions(&self) -> &Actions {
         &self.actions
     }
 
     /// Asks the daemon for its actions (once per connect); a daemon from
-    /// before workflows hides every workflow item.
+    /// before module actions hides every module item.
     pub fn list_actions(&mut self, cx: &mut Context<Self>) {
         let job = self.session.list_actions();
         let epoch = self.session_epoch;
@@ -44,7 +44,7 @@ impl AppState {
                     }
                     Err(e) => {
                         eprintln!("fleet-gui: cannot list actions: {e}");
-                        // No workflows known: no projects either.
+                        // No modules known: no projects either.
                         s.no_projects(cx);
                     }
                 }

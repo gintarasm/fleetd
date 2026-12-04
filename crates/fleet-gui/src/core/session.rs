@@ -40,7 +40,7 @@ pub const CLIENT_NAME: &str = "gui";
 const OUTPUT_CLIENT_NAME: &str = "gui-output";
 /// How a [`Session::search_output`] connection introduces itself.
 const SEARCH_CLIENT_NAME: &str = "gui-search";
-/// The client name of a workflow action's connection (ADR 0094).
+/// The client name of a module action's connection (ADR 0094).
 const ACTION_CLIENT_NAME: &str = "gui-action";
 /// The client name of a roles request's connection (ADR 0135).
 const ROLES_CLIENT_NAME: &str = "gui-roles";
@@ -826,8 +826,8 @@ impl Session {
         }
     }
 
-    /// A job that lists the daemon's workflow actions (ADR 0094) over a
-    /// connection of its own; a daemon from before workflows answers
+    /// A job that lists the daemon's module actions (ADR 0094) over a
+    /// connection of its own; a daemon from before module actions answers
     /// [`Actions::Unsupported`](super::worktree::Actions). It blocks: run
     /// it off the UI thread.
     pub fn list_actions(
@@ -955,7 +955,7 @@ impl Session {
         }
     }
 
-    /// A job that runs a workflow action as the user (ADR 0094) over a
+    /// A job that runs a module action as the user (ADR 0094) over a
     /// connection of its own. It blocks: run it off the UI thread.
     pub fn run_action(
         &self,

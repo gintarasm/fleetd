@@ -137,7 +137,7 @@ impl Workspace {
         // Show Changes and Archive Worktree… before Close Pane.
         let agent = self.app.read(cx).layout().agent(pane);
         let close = items.len().saturating_sub(2);
-        items.splice(close..close, self.workflow_pane_items(agent, cx));
+        items.splice(close..close, self.module_pane_items(agent, cx));
         let lines = context_menu::lines(&items, |(item, enabled)| MenuLine {
             title: item.title(subject),
             enabled,
@@ -260,7 +260,7 @@ impl Workspace {
         if in_selection {
             items.extend(bulk_entries());
         }
-        items.extend(self.workflow_row_items(agent_id, cx));
+        items.extend(self.module_row_items(agent_id, cx));
         items
     }
 }

@@ -1,4 +1,4 @@
-//! `fleet project ls|new|edit|rm` over the `projects` workflow's actions,
+//! `fleet project ls|new|edit|rm` over the `projects` module's actions,
 //! the `--project` filter of `ls` and `tree`, and the `project` label
 //! stamped on the user's spawns (ADR 0140, projects spec §2–§3).
 //!
@@ -110,7 +110,7 @@ fn call(
             .ok_or_else(|| Error::Protocol("an action result without an outcome".into())),
         Ok(_) => Err(Error::Protocol("unexpected reply to run action".into())),
         Err(Error::Server(m)) if m == "empty request" || m.starts_with("no action ") => Err(
-            Error::Server("the daemon is too old for projects (no projects workflow)".into()),
+            Error::Server("the daemon is too old for projects (no projects module)".into()),
         ),
         Err(e) => Err(e),
     }
@@ -182,7 +182,7 @@ pub fn real_dir(here: &Path, path: &Path) -> PathBuf {
 /// and a failed label is a warning (an unlabelled agent is still placed
 /// by its folder).
 ///
-/// The fallback for an older daemon only: a daemon with the workflows'
+/// The fallback for an older daemon only: a daemon with the modules'
 /// spawn hook (ADR 0144) stamps `project` itself before the agent starts
 /// and says so in `projects.ls` (`stamps_at_spawn`); then this does
 /// nothing, so the two can never disagree.

@@ -6,7 +6,7 @@
 
 A fast agent fleet manager written in Rust. It runs CLI coding agents (Claude Code, Codex, Gemini CLI, …) in terminals that survive client crashes, on your machine and, later, on remote hosts. The design is in [`docs/plan.md`](docs/plan.md) and the decisions behind it are in [`docs/decisions/`](docs/decisions/).
 
-**Status:** M0 through M3 are done: the local node, the macOS GUI and its daily-drive polish, and Satellite (agents spawning agents, `fleet tree`, the graph view, reports, mailbox, leases and questions). M4 (workflows: git worktrees and a diff view) is next. Today you get a daemon (`fleetd`), a command-line client (`fleet`) and a macOS app (`fleetd.app`). Anything marked **TBD** below is planned but not implemented yet.
+**Status:** M0 through M3 are done: the local node, the macOS GUI and its daily-drive polish, and Satellite (agents spawning agents, `fleet tree`, the graph view, reports, mailbox, leases and questions). So are M4 (git worktrees and a diff view), M4b (roles), projects and M5.1, the [modules](#modules) core host (module UI parts are M5.2). Today you get a daemon (`fleetd`), a command-line client (`fleet`) and a macOS app (`fleetd.app`). Anything marked **TBD** below is planned but not implemented yet.
 
 | Milestone | What | Status |
 |---|---|---|
@@ -17,8 +17,12 @@ A fast agent fleet manager written in Rust. It runs CLI coding agents (Claude Co
 | M2c | Daily-drive polish: native-feeling GUI, restart and remove exited agents, `fleet daemon restart` | done |
 | M2d | GUI polish: new terminal, command palette, workspace tabs, find, ended-pane summary, motion | done |
 | M3 | Satellite: agents spawning agents through the `fleet` CLI, spawn quotas and approval, `fleet tree`, graph view, reports, mailbox, leases, questions | done |
-| M4 | Projects, workspaces, worktrees, tasks; diff view | TBD |
-| M5 | Plugins, Claude Code and Codex adapters, hook-based status detection, notifications | TBD |
+| M4 | Actions, the git-worktree module, `fleet wt`, the GUI diff view | done |
+| M4b | Roles | done |
+| Projects | Named sets of folders, `fleet project`, the GUI project picker | done |
+| M5.1 | [Modules](#modules), the core host: `fleet module`, WASM and subprocess cores, panes, module roles, `fleet mcp`, Rust SDK | done, except benchmarks and event handlers in installed modules |
+| M5.2–M5.3 | Module UI parts in the GUI; GitHub PR and Kubernetes modules | TBD |
+| M5c, M5b | Claude Code and Codex adapters, hook-based status, notifications; role supervision | TBD |
 | M6 | Remote nodes over SSH | TBD |
 | M7 | Credentials | TBD |
 
@@ -500,7 +504,7 @@ In the GUI, roles appear in New agent, the split chooser, the command palette an
 
 ### Worktrees: `fleet wt`
 
-One worktree and branch per agent, so agents working in parallel on one repository do not trip over each other. `fleet wt` (alias `fleet worktree`) runs the built-in `git-worktree` workflow in the daemon; agents may use all of it except `--force` and `prune` (see [the agent skill](crates/fleet-cli/skill/SKILL.md)).
+One worktree and branch per agent, so agents working in parallel on one repository do not trip over each other. `fleet wt` (alias `fleet worktree`) runs the built-in `git-worktree` [module](#modules) in the daemon; agents may use all of it except `--force` and `prune` (see [the agent skill](crates/fleet-cli/skill/SKILL.md)).
 
 ```sh
 fleet wt new issue-140 --branch feat/x --name m4-a --label m4=a -- claude "…brief…"
@@ -545,7 +549,7 @@ The table was `[workflows.git-worktree]` before modules ([ADR 0180](docs/decisio
 
 ### Actions: `fleet action`
 
-`fleet wt` is a thin client of the daemon's workflow actions; every action, from any workflow, can be listed and run generically (the GUI's Run Action… uses the same calls):
+`fleet wt` is a thin client of the daemon's module actions; every action, from any [module](#modules), can be listed and run generically (the GUI's Run Action… uses the same calls):
 
 ```sh
 fleet action ls [--json]
@@ -553,7 +557,7 @@ fleet action run git-worktree.diff agent=m4-a against=uncommitted
 fleet action run git-worktree.new-agent slug=try-it -- claude
 ```
 
-`run <workflow>.<action> [key=value]… [-- argv…] [--json]`: a bare key sets a bool, `labels=k=v` repeats, durations take `ms`, `s`, `m` or `h`, and the words after `--` fill the action's `argv` param. Tables print as aligned columns and diffs as unified diffs. Exit 0 on success, 1 when refused, 3 when forbidden. `fleet action ls --json` shows each action's params.
+`run <module>.<action> [key=value]… [-- argv…] [--json]`: a bare key sets a bool, `labels=k=v` repeats, durations take `ms`, `s`, `m` or `h`, and the words after `--` fill the action's `argv` param. Tables print as aligned columns and diffs as unified diffs. Exit 0 on success, 1 when refused, 3 when forbidden. `fleet action ls --json` shows each action's params.
 
 ### Actions as MCP tools: `fleet mcp`
 
@@ -567,7 +571,7 @@ fleet node cat /etc/hosts
 fleet node ls /tmp
 ```
 
-The primitives the workflows are built on, exposed for scripting and for testing against a remote node (M6). Agents are refused (`forbidden:`).
+The primitives the modules are built on, exposed for scripting and for testing against a remote node (M6). Agents are refused (`forbidden:`).
 - **`exec [--cwd DIR] [--timeout 30s] [--env K=V]… -- argv…`** prints the program's stdout and stderr to the matching streams and exits with its code: 124 on a timeout (default 10 minutes, at most 1 hour), 128 + n when signal n ended it. The program runs with the node's login-shell environment plus `--env`.
 - **`cat <path>`** writes a file (absolute path) to stdout. **`ls <dir> [--json]`** prints `kind size name` per entry, sorted by name, directories ending in `/`.
 
@@ -594,13 +598,111 @@ fleet logs -f              # then follow new lines until Ctrl-C
 ### Not yet in the CLI (TBD)
 
 - Remote nodes (`fleet node add user@host`): **TBD** (M6)
-- Plugins and agent adapters: **TBD** (M5)
+- Module UI parts: **TBD** (M5.2); agent adapters: **TBD** (M5c)
 - Credentials and secret grants: **TBD** (M7)
 - Setting environment variables for an agent from the CLI: **TBD** (the protocol supports it)
 
+## Modules
+
+A **module** is one package that extends `fleetd`: actions, terminal panes, roles, settings and storage. `git-worktree` and `projects` are built in; others you install into `~/.fleet/modules/<name>/`. Only the user manages modules: every `fleet module` request from an agent is refused (exit 3). There are no repository-local modules. UI parts (`[ui]`: views and keys in the GUI) are parsed but not run yet (M5.2). Design: [0180](docs/decisions/0180-modules.md) and the [spec](docs/superpowers/specs/2026-12-02-modules-design.md).
+
+### Install and manage: `fleet module`
+
+```sh
+fleet module ls [--json]                 # built-ins first, then installed, with state and problems
+fleet module add /path/to/k8s            # or a git URL, pinned at its head commit
+fleet module update k8s                  # reinstall from the source
+fleet module disable k8s
+fleet module enable k8s
+fleet module reload [k8s]                # check pins and manifests again
+fleet module rm k8s [--purge]            # --purge deletes its stored state too
+```
+
+- `add` shows the package's capabilities and asks you to approve them (`--yes` skips the question; without a terminal nothing is approved without it). An added module is enabled. `update` asks again only when the new version declares a capability you have not approved.
+- A folder source must be outside any git repository (an agent could edit it); use its git URL instead. Symlinks are refused.
+- fleetd pins a hash of every file. A module whose folder changed since it was installed is not loaded until `fleet module update` reinstalls it.
+- `enable`, `disable`, `update` and `reload` take effect without a daemon restart; calls in flight finish on the old build.
+- Built-ins cannot be removed, updated or disabled.
+- Exit codes: 0, 1 unknown module, install not approved or a `reload` that found a problem, 2 usage or other error, 3 forbidden. Design: [0182](docs/decisions/0182-module-install-and-trust.md).
+
+### `module.toml`
+
+```toml
+schema = 1
+name = "k8s"
+version = "0.1.0"
+api = "fleet:module@1"
+description = "Kubernetes pods and exec"
+roles = ["roles/sre.toml"]                 # top-level keys go above the first table
+
+[core]                                     # wasm = "core.wasm", command = ["./core"], or neither
+capabilities = ["exec:kubectl", "ui:pane"]
+
+[[core.actions]]
+name = "k8s.logs"                          # always <module>.<action>
+title = "Pod logs"
+callers = ["user", "agents"]               # default: ["user"]
+run = ["kubectl", "--context={context}", "logs", "--", "{pod}"]
+params = [
+  { key = "pod", kind = "string", required = true },
+  { key = "context", kind = "string", default = "prod" },
+]
+
+[[core.actions]]
+name = "k8s.exec"
+pane = ["kubectl", "exec", "-it", "{pod}", "--", "sh"]
+params = [{ key = "pod", kind = "string", required = true }]
+
+[core.settings]
+namespace = { kind = "string", default = "default", help = "kubectl namespace" }
+```
+
+- Unknown keys are errors. Names are `[a-z0-9-]`; paths stay inside the package.
+- **Manifest-only actions** need no code. `run` executes the argv and returns its output; `pane` opens a terminal. Each `{param}` stays one argv element (there is no shell), but a value starting with `-` is an option to the program, so put `--` before positional placeholders.
+- **Params** are `string`, `text`, `path`, `choice`, `bool`, `int`, `duration`, `agent`, `argv`, `labels` or `node` (only `local` until M6).
+- **Capabilities:** `exec:<program>` (or `exec:*`), `fs:read:<prefix>`, `spawn`, `labels:<prefix>` (at most one), `storage:own`, `stamp:…`, `action:<module>.<action>` (wildcards allowed; to call other actions), `message`, `notify`, `ui:pane`. `net:<host>` is accepted but grants nothing yet. Every host call is checked against the approved list. Design: [0181](docs/decisions/0181-module-toml-schema-1.md).
+
+### Core parts: WASM or subprocess
+
+An action without `run` or `pane` is handled by the module's code:
+
+- **WASM** (`wasm = "core.wasm"`): a component for the `fleet:module@1` world in [`wit/fleet-module-core.wit`](wit/fleet-module-core.wit). No WASI: it reaches the world only through checked host calls. Each call gets a fresh instance, so keep state in the module's storage. Design: [0183](docs/decisions/0183-wasm-core-host.md), [0189](docs/decisions/0189-wasm-modules-in-fleetd.md).
+- **Subprocess** (`command = ["./core.py"]`): the same interface as JSON-RPC over stdio, one process per module, started on first use. A bare program (`command = ["python3", "core.py"]`) needs `exec:python3`. The package folder is read-only to it (a write breaks the hash). **It is a native program running with your rights:** capabilities limit only what it does through fleetd. Protocol: [0184](docs/decisions/0184-subprocess-core-host.md); example: [`core.py`](crates/fleet-module-host/tests/fixtures/subprocess/core.py).
+
+`notify` and a module's fault notices arrive in your mailbox (`fleet inbox`).
+
+### Limits and auto-disable
+
+A WASM or subprocess module runs at most 4 calls at once (others wait), with a 10-minute timeout per call and a 64 MiB memory cap (per WASM call, or for the subprocess). A trap, crash, timeout or going over the cap is a **fault**; 5 faults within 10 minutes disable the module, say why in your mailbox and in `fleet module ls` (there until the daemon restarts), and refuse its calls until `fleet module enable <name>`. Built-ins are never disabled. Design: [0196](docs/decisions/0196-module-limits-and-auto-disable.md).
+
+### Settings
+
+A module declares settings under `[core.settings]`; you set them in `~/.fleet/config.toml`:
+
+```toml
+[modules.k8s]
+namespace = "web"
+```
+
+An unknown key or a wrong kind is an error naming it. A save is picked up the next time fleetd uses its modules; calls in flight keep the old values. `git-worktree` has [its own keys](#configuration).
+
+### Events and timers
+
+`[[core.events]]` (`on = "agent.state"`, optional `selector = "project=infra"`; also `agent.spawned`, `agent.exited`, `agent.labels`, `agent.reported`, `agent.message`, `spawn.pending`, `module.settings`) and `[[core.timers]]` (`name`, and `every = "15s"` or `cron = "0 9 * * 1-5"`) declare observe-only subscriptions. fleetd has the dispatcher (a bounded queue per module, 5 s per handler), **but installed WASM and subprocess modules cannot receive deliveries yet**: the `handle` export is still to come. Design: [0185](docs/decisions/0185-module-events-and-timers.md).
+
+### Roles and panes
+
+- **Roles:** the files listed in `roles` are [roles](#roles) while the module is enabled; see [Where roles come from](#where-roles-come-from) ([0186](docs/decisions/0186-module-roles.md)).
+- **Panes** (user only): `fleet pane` lists pane actions; `fleet pane k8s.exec pod=web-0` opens one in this terminal until it exits or you press Ctrl-\. A pane is not an agent: it is not in `fleet ls`, has no history, and ends with its client. The GUI's pane slot is M5.2 ([0187](docs/decisions/0187-module-terminal-panes.md)).
+- **Agents** call actions whose `callers` include `agents`, with `fleet action run` or as MCP tools ([`fleet mcp`](#actions-as-mcp-tools-fleet-mcp)).
+
+### Write one in Rust
+
+[`templates/module-core`](templates/module-core) is a working module with a WASM core, written with the SDK [`fleet-module-sdk`](crates/fleet-module-sdk); its [README](templates/module-core/README.md) covers the toolchain (`wasm32-unknown-unknown` and `wasm-tools`), building and installing. Copy it outside this repository first.
+
 ## Projects
 
-A **project** is a name and 1–20 **folders**, usually repository roots, kept by the daemon's built-in `projects` workflow. The CLI, the GUI and agents all see the same list, so you can look at one project's agents at a time. (Not to be confused with *project roles*, the [role files](#where-roles-come-from) in a repository.) Design: the [spec](docs/superpowers/specs/2026-11-29-projects-design.md), [0140](docs/decisions/0140-projects-workflow.md)–[0143](docs/decisions/0143-gui-projects.md).
+A **project** is a name and 1–20 **folders**, usually repository roots, kept by the daemon's built-in `projects` [module](#modules). The CLI, the GUI and agents all see the same list, so you can look at one project's agents at a time. (Not to be confused with *project roles*, the [role files](#where-roles-come-from) in a repository.) Design: the [spec](docs/superpowers/specs/2026-11-29-projects-design.md), [0140](docs/decisions/0140-projects-workflow.md)–[0143](docs/decisions/0143-gui-projects.md).
 
 ```sh
 fleet project new rent-web ~/Developer/rent-web ~/Developer/rent-web-api
@@ -642,7 +744,7 @@ fleet tree --project rent-web                     # matching agents and their an
 - **Starting agents:** in a project, New agent starts in its default folder (else its first), ahead of Settings › Agents' default folder, and offers the project's folders first; a role's own folder still wins. New terminal keeps the focused agent's folder first, then the project's.
 - **Settings › Projects** lists the projects, with **New Project…**, **Edit** and **Delete** (click again to confirm). The form takes a name, comma-separated folders (absolute or `~/…`) and **New agents in**.
 
-With a daemon that has no `projects` workflow, the picker is hidden.
+With a daemon that has no `projects` module, the picker is hidden.
 
 ### Project overseers
 
@@ -738,7 +840,7 @@ Not yet verified by hand: connecting to a remote host over ssh, the "Start fleet
 
 ### Changes and worktrees
 
-For agents in a git checkout (and a daemon with the `git-worktree` workflow):
+For agents in a git checkout (and a daemon with the `git-worktree` module):
 
 - **Show Changes** (⇧⌘C; the sidebar, graph and pane menus; the palette's "Show Changes: <agent>"; an ended agent's summary) opens a read-only **diff pane** in a split beside the agent's terminal, or focuses the one it already has. The header shows the worktree and branch, what it is against, files changed and `+/−`, a refresh button and the base / uncommitted / committed choice; a file list on the left (↑/↓ or click to jump, space to collapse) and the unified diff on the right with line numbers. It refreshes on open, with ⌘R or the button, and when the agent turns waiting, done or ended; never on a timer. Huge diffs stay cheap: only the rows on screen are drawn, and files past the caps start collapsed and load on expand. Diff panes are not saved across a relaunch.
 - **New agent** with a folder in a git checkout has a **New worktree** checkbox (remembered per target) with Slug, Branch (placeholder `fleet/<slug>`) and Base (placeholder: the default branch). Spawn then runs `git-worktree.new-agent` instead of a plain spawn.
