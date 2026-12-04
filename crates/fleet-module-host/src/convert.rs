@@ -90,7 +90,7 @@ fn error_to_wit(e: ActionError) -> wit::Error {
     match e {
         ActionError::Forbidden(m) => wit::Error::Forbidden(m),
         ActionError::Invalid(m) => wit::Error::Invalid(m),
-        ActionError::Failed(m) => wit::Error::Failed(m),
+        ActionError::Failed(m) | ActionError::Fault(m) => wit::Error::Failed(m),
         ActionError::Cancelled => wit::Error::Cancelled,
     }
 }

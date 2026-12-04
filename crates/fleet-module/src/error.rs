@@ -17,6 +17,10 @@ pub enum ActionError {
     Invalid(String),
     /// The action ran and failed.
     Failed(String),
+    /// The module's code faulted (a trap, a crashed or misbehaving
+    /// process, its memory cap) or ran past its deadline: counted toward
+    /// auto-disabling the module (ADR 0196). Sent like [`Self::Failed`].
+    Fault(String),
     /// The caller's connection closed (reported at the next host call).
     Cancelled,
 }
@@ -31,13 +35,18 @@ impl ActionError {
     pub fn failed(what: impl Into<String>) -> Self {
         ActionError::Failed(what.into())
     }
+    pub fn fault(what: impl Into<String>) -> Self {
+        ActionError::Fault(what.into())
+    }
 }
 
 impl fmt::Display for ActionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ActionError::Forbidden(m) => write!(f, "{FORBIDDEN_PREFIX} {m}"),
-            ActionError::Invalid(m) | ActionError::Failed(m) => f.write_str(m),
+            ActionError::Invalid(m) | ActionError::Failed(m) | ActionError::Fault(m) => {
+                f.write_str(m)
+            }
             ActionError::Cancelled => f.write_str("cancelled: the caller went away"),
         }
     }

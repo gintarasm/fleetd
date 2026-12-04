@@ -34,6 +34,6 @@ pub use host::{
 pub use manifest::{Capability, Manifest};
 pub use params::{Params, validate};
 pub use registry::{
-    ActionCall, ActionOutcome, Live, Module, ModuleInfo, PaneCommand, Registry, SpawnContext,
-    SpawnPlace,
+    ActionCall, ActionOutcome, Clock, FAULT_WINDOW, Faults, Live, MAX_FAULTS, Module, ModuleInfo,
+    PaneCommand, Registry, SpawnContext, SpawnPlace, SystemClock,
 };

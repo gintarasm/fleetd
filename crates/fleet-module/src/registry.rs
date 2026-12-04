@@ -14,7 +14,9 @@ use crate::host::{BoxFuture, Caller, Host, HostResult, Labels, Storage};
 use crate::manifest::Manifest;
 use crate::params::{Params, validate};
 
+mod faults;
 mod live;
+pub use faults::{Clock, FAULT_WINDOW, Faults, MAX_FAULTS, SystemClock};
 pub use live::Live;
 
 /// What an action returns when it does not fail: `done`, `spawned`, a
@@ -251,6 +253,8 @@ pub struct Registry {
     actions: Vec<(ActionSpec, usize)>,
     /// Every terminal-pane action (ADR 0187), likewise.
     panes: Vec<(ActionSpec, usize)>,
+    /// The modules' faults, across builds (ADR 0196).
+    faults: Arc<Faults>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -375,7 +379,20 @@ impl Registry {
             entries,
             actions,
             panes,
+            faults: Arc::default(),
         })
+    }
+
+    /// Counts faults in `faults` (the daemon's, kept across builds)
+    /// instead of in a tracker of this build's own.
+    pub fn with_faults(mut self, faults: Arc<Faults>) -> Registry {
+        self.faults = faults;
+        self
+    }
+
+    /// The modules' faults (ADR 0196).
+    pub fn faults(&self) -> &Arc<Faults> {
+        &self.faults
     }
 
     /// The terminal-pane actions `caller` may open (ADR 0187): the
@@ -479,9 +496,18 @@ impl Registry {
         make_host: impl FnOnce(&ModuleInfo) -> H,
     ) -> Result<ActionOutcome, ActionError> {
         let Some((spec, at)) = self.actions.iter().find(|(s, _)| s.name == req.name) else {
+            // Auto-disabled, and left out of this build: say why.
+            let module = req.name.split('.').next().unwrap_or_default();
+            if let Some(why) = self.faults.disabled(module) {
+                return Err(ActionError::failed(why));
+            }
             return Err(ActionError::invalid(format!("no action {:?}", req.name)));
         };
         let entry = &self.entries[*at];
+        // Auto-disabled while this build still has it (ADR 0196).
+        if let Some(why) = self.faults.disabled(&entry.info.id) {
+            return Err(ActionError::failed(why));
+        }
         let raw = make_host(&entry.info);
         let host = Checked::new(&raw, &entry.manifest, cancel);
         let params = validate(spec, &host, entry.info.owned_prefix.as_deref(), req.params).await?;
@@ -491,7 +517,11 @@ impl Registry {
             params,
             cwd: req.cwd,
         };
-        entry.module.run(&host, call).await
+        let result = entry.module.run(&host, call).await;
+        if let Err(ActionError::Fault(error)) = &result {
+            self.faults.record(&entry.info.id, error);
+        }
+        result
     }
 
     /// What pane action `req` runs (ADR 0187), for the user only: its
@@ -549,6 +579,7 @@ mod tests {
     use fleet_proto::{ActionDone, ParamValue};
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     /// Echoes what it got; `exec` tries to run `sh` (not in its manifest).
     struct Echo {
@@ -1066,5 +1097,138 @@ mod tests {
         assert!(labels.is_empty());
         assert_eq!(errors.len(), 1);
         assert!(errors[0].starts_with("s: "), "{errors:?}");
+    }
+
+    /// `crash.boom` faults; `crash.fail` fails plainly; `crash.ok` works.
+    struct Crash {
+        id: &'static str,
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Module for Crash {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn manifest(&self) -> Result<Manifest, String> {
+            Ok(Manifest::default())
+        }
+        fn actions(&self) -> Vec<ActionSpec> {
+            ["boom", "fail", "ok"]
+                .iter()
+                .map(|a| ActionSpec {
+                    name: format!("{}.{a}", self.id),
+                    ..Default::default()
+                })
+                .collect()
+        }
+        fn run<'a>(
+            &'a self,
+            _host: &'a dyn Host,
+            call: ActionCall,
+        ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let r = match call.action.as_str() {
+                "boom" => Err(ActionError::fault(format!(
+                    "{}.boom faulted: trap",
+                    self.id
+                ))),
+                "fail" => Err(ActionError::failed("it broke")),
+                _ => Ok(Outcome::Done(ActionDone {
+                    message: "ok".into(),
+                })),
+            };
+            Box::pin(std::future::ready(r))
+        }
+    }
+
+    fn crash(id: &'static str) -> Arc<Crash> {
+        Arc::new(Crash {
+            id,
+            runs: Default::default(),
+        })
+    }
+
+    async fn run_as_user(r: &Registry, name: &str) -> Result<ActionOutcome, ActionError> {
+        let fake = FakeHost::new(Caller::User);
+        r.run(run_req(name, vec![]), CancelFlag::default(), |_| &fake)
+            .await
+    }
+
+    #[tokio::test]
+    async fn five_faults_in_a_window_disable_a_module_and_the_next_call_says_why() {
+        let clock = faults::tests::TestClock::new();
+        let faults = Arc::new(Faults::new(clock.clone()));
+        let m = crash("pods");
+        let r = Registry::new(vec![m.clone()])
+            .unwrap()
+            .with_faults(Arc::clone(&faults));
+        // A plain failure is not a fault.
+        for _ in 0..5 {
+            assert!(matches!(
+                run_as_user(&r, "pods.fail").await,
+                Err(ActionError::Failed(_))
+            ));
+        }
+        assert_eq!(faults.count("pods"), 0);
+        for _ in 0..5 {
+            let e = run_as_user(&r, "pods.boom").await.unwrap_err();
+            assert!(matches!(e, ActionError::Fault(_)), "{e}");
+            clock.advance(Duration::from_secs(30));
+        }
+        let runs = m.runs.load(std::sync::atomic::Ordering::SeqCst);
+        let e = run_as_user(&r, "pods.ok").await.unwrap_err();
+        let text = e.to_string();
+        assert!(
+            text.contains("module pods was disabled after 5 faults or timeouts"),
+            "{text}"
+        );
+        assert!(
+            text.contains("pods.boom faulted: trap"),
+            "names the last: {text}"
+        );
+        assert_eq!(
+            m.runs.load(std::sync::atomic::Ordering::SeqCst),
+            runs,
+            "the sixth call never reached the module"
+        );
+        // A build without it (the daemon turned it off) still says why.
+        let without = Registry::new(Vec::new())
+            .unwrap()
+            .with_faults(Arc::clone(&faults));
+        let e = run_as_user(&without, "pods.ok").await.unwrap_err();
+        assert!(e.to_string().contains("was disabled after"), "{e}");
+        // Enabled again: it runs.
+        faults.clear("pods");
+        assert!(run_as_user(&r, "pods.ok").await.is_ok());
+        let e = run_as_user(&without, "pods.ok").await.unwrap_err();
+        assert!(e.to_string().contains("no action"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn faults_spread_past_the_window_do_not_disable_a_module() {
+        let clock = faults::tests::TestClock::new();
+        let faults = Arc::new(Faults::new(clock.clone()));
+        let r = Registry::new(vec![crash("pods")])
+            .unwrap()
+            .with_faults(Arc::clone(&faults));
+        for _ in 0..20 {
+            let _ = run_as_user(&r, "pods.boom").await;
+            clock.advance(FAULT_WINDOW / 4);
+        }
+        assert!(faults.count("pods") < MAX_FAULTS);
+        assert!(run_as_user(&r, "pods.ok").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_built_in_that_faults_keeps_running() {
+        let faults = Arc::new(Faults::new(faults::tests::TestClock::new()));
+        let r = Registry::new(vec![crash("projects")])
+            .unwrap()
+            .with_faults(Arc::clone(&faults));
+        for _ in 0..6 {
+            let _ = run_as_user(&r, "projects.boom").await;
+        }
+        assert_eq!(faults.count("projects"), 6, "counted");
+        assert!(run_as_user(&r, "projects.ok").await.is_ok());
     }
 }

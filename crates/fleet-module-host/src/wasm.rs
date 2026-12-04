@@ -24,6 +24,7 @@ use wasmtime::{Store, UpdateDeadline};
 use crate::budget::{Budget, OVER_MEMORY};
 use crate::convert;
 use crate::engine::{engine, ticking};
+use crate::slots::Slots;
 
 pub(crate) mod bindings {
     wasmtime::component::bindgen!({
@@ -41,17 +42,23 @@ use bindings::fleet::module::types as wit;
 pub struct Limits {
     /// The most linear memory (and table space) an instance may grow to.
     pub memory_bytes: usize,
-    /// How long one call may take, host calls included.
+    /// How long one call may take once it has a call slot, host calls
+    /// included; also how long it may wait for a slot.
     pub call_timeout: Duration,
+    /// The most calls of the module that run at once (ADR 0183 §10,
+    /// ADR 0196); another waits for a slot.
+    pub max_calls: usize,
 }
 
 impl Default for Limits {
-    /// 64 MiB (spec §6) and 10 minutes (a node's default `exec` timeout,
-    /// so an action waiting on one is not cut short).
+    /// 64 MiB (spec §6), 10 minutes (a node's default `exec` timeout,
+    /// so an action waiting on one is not cut short) and 4 calls at once
+    /// (ADR 0180 §5).
     fn default() -> Self {
         Limits {
             memory_bytes: 64 << 20,
             call_timeout: Duration::from_secs(600),
+            max_calls: 4,
         }
     }
 }
@@ -107,6 +114,7 @@ pub struct WasmModule {
     /// Compiled on the first call; a failure to compile or link is kept
     /// (and reported by every call) until the module is rebuilt.
     pre: OnceCell<Result<Pre, String>>,
+    slots: Slots,
 }
 
 impl WasmModule {
@@ -122,6 +130,7 @@ impl WasmModule {
             wasm: wasm.into(),
             limits,
             pre: OnceCell::new(),
+            slots: Slots::new(limits.max_calls),
         })
     }
 
@@ -191,16 +200,21 @@ impl WasmModule {
         pre.as_ref().map_err(|e| ActionError::failed(e.clone()))
     }
 
+    /// How many calls hold one of its call slots.
+    pub fn calls_running(&self) -> usize {
+        self.slots.busy()
+    }
+
     async fn run_guest(
         &self,
         host: &dyn Host,
         call: ActionCall,
+        deadline: Instant,
     ) -> Result<ActionOutcome, ActionError> {
         let id = self.package().name.clone();
         let name = format!("{id}.{}", call.action);
-        let deadline = Instant::now() + self.limits.call_timeout;
         let timed_out = || {
-            ActionError::failed(format!(
+            ActionError::fault(format!(
                 "{name} timed out after {}",
                 show_duration(self.limits.call_timeout)
             ))
@@ -252,7 +266,7 @@ impl WasmModule {
             Err(_) => return Err(timed_out()),
             Ok(Err(_)) if Instant::now() >= deadline => return Err(timed_out()),
             Ok(Err(trap)) => {
-                return Err(ActionError::failed(format!(
+                return Err(ActionError::fault(format!(
                     "module {id}: {name} faulted: {}",
                     fault(&trap)
                 )));
@@ -353,10 +367,18 @@ impl Module for WasmModule {
         call: ActionCall,
     ) -> BoxFuture<'a, Result<ActionOutcome, ActionError>> {
         Box::pin(async move {
+            let name = format!("{}.{}", self.package().name, call.action);
+            let timeout = self.limits.call_timeout;
+            let _slot = self
+                .slots
+                .take(&name, Instant::now() + timeout, timeout)
+                .await?;
+            // Its own time starts with its slot (ADR 0196 §3).
+            let deadline = Instant::now() + timeout;
             if self.is_manifest_action(&call.action) {
                 return self.manifest_part.run(host, call).await;
             }
-            self.run_guest(host, call).await
+            self.run_guest(host, call, deadline).await
         })
     }
 }
