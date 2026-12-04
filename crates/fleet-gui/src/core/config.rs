@@ -102,6 +102,25 @@ pub struct GuiConfig {
     /// Agents may copy text to the clipboard with OSC 52; each copy shows
     /// a notice naming the agent (ADR 0168). Reading it is never allowed.
     pub agent_clipboard: bool,
+    /// Finished agents fold out of the sidebar tree into its Finished list
+    /// (ADR 0194).
+    pub fold_finished: bool,
+    /// A failed or unreported finish keeps its row, badged, until
+    /// dismissed (ADR 0194).
+    pub keep_failed: bool,
+    /// Panes of cleanly finished agents close after a short grace
+    /// (ADR 0194).
+    pub close_finished_panes: bool,
+}
+
+impl GuiConfig {
+    /// The settings that shape finished agents.
+    pub fn finished_prefs(&self) -> super::finished::FinishedPrefs {
+        super::finished::FinishedPrefs {
+            fold: self.fold_finished,
+            keep_failed: self.keep_failed,
+        }
+    }
 }
 
 impl Default for GuiConfig {
@@ -127,6 +146,9 @@ impl Default for GuiConfig {
             agent_emoji: false,
             presets: None,
             agent_clipboard: true,
+            fold_finished: true,
+            keep_failed: true,
+            close_finished_panes: true,
         }
     }
 }

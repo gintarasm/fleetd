@@ -410,11 +410,13 @@ fleet spawn --role coder --var issue=212 --model sonnet   # one of the role's mo
 |---|---|
 | user | `~/.fleet/roles/*.toml` (the daemon's `--state-dir`) |
 | preset | `[[gui.presets]]` in `~/.fleet/config.toml` |
+| module | the `roles = [...]` files of each enabled module's `module.toml` (`fleet module`) |
 | built-in | `claude`, `claude-continue`, `codex` and `omp`, for each program the daemon finds |
 | project | `<repo>/.fleet/roles/*.toml`, in the nearest folder at or above the spawn's folder that has a `.git` entry, so a linked worktree reads its own branch's copy |
 
 - The file name is the role name.
-- **Precedence** on a name clash: user, then preset, then built-in, then project. A repository can add roles but never replace one of yours. The loser is listed as `(shadowed by …)`.
+- **Precedence** on a name clash: user, then preset, then module, then built-in, then project. A repository can add roles but never replace one of yours or a module's. The loser is listed as `(shadowed by …)`; between two modules, the first by module name wins.
+- **Module roles** are listed with the module as their source (`module k8s`) and go when the module is disabled or removed. They may set `manages = "project"` (with a `spawnable_by` other than `"any"`), never `"fleet"`. A restart moves an agent onto a module's role only if it was started from that module, and an agent of a disabled module restarts from its snapshot without `manages`. A module whose folder changed since it was installed contributes no roles, and until you `fleet module update` or disable it, no project roles are read either (design: [0186](docs/decisions/0186-module-roles.md)).
 - A file with a mistake, an unknown key included, is listed with its error and cannot be spawned. It still takes its name.
 - **Project roles** are ordinary repository files, changed by pull request like code. Anyone who can edit the repository, agents included, can edit them, so treat them as you would a script in it. They cannot set `manages = "project"` or `"fleet"`. `~/.fleet/roles/` is yours: agents are not meant to edit it.
 - **Presets are now roles.** `[[gui.presets]]` is deprecated but still works: the daemon reads each one as a role named after its `name` ("Claude (continue)" becomes `claude-continue`). Move them to `~/.fleet/roles/`. A `presets` key in `[gui]`, `presets = []` included, turns the built-ins off. A preset with an unknown key, or a `name` or `fleet.*` label, is now a load error.

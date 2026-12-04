@@ -71,6 +71,68 @@ pub struct GuiState {
     /// (ADR 0163). A malformed one reads as none.
     #[serde(deserialize_with = "lenient_option")]
     pub settings_frame: Option<SavedFrame>,
+    /// Keyed by target string: the sidebar tree's parents the user opened
+    /// or folded (ADR 0192), by agent id. Entries that do not parse are
+    /// dropped.
+    #[serde(deserialize_with = "lenient_tree_choices")]
+    pub tree_disclosure: BTreeMap<String, TreeChoices>,
+    /// Keyed by target string: failed or unreported agents the user
+    /// dismissed, which fold like clean ones (ADR 0194).
+    pub dismissed_finished: BTreeMap<String, BTreeSet<u64>>,
+    /// Keyed by target string: the sidebar groups whose Finished list is
+    /// open (ADR 0194).
+    pub finished_open: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// The sidebar tree's parents the user opened or folded, on one target
+/// (ADR 0192). Ids that left the agent list are dropped at the next
+/// change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TreeChoices {
+    pub open: BTreeSet<u64>,
+    pub closed: BTreeSet<u64>,
+}
+
+impl TreeChoices {
+    /// As the tree reads them: id → open.
+    pub fn to_map(&self) -> std::collections::HashMap<u64, bool> {
+        self.open
+            .iter()
+            .map(|&id| (id, true))
+            .chain(self.closed.iter().map(|&id| (id, false)))
+            .collect()
+    }
+
+    /// From the tree's map, keeping only the ids `listed` accepts.
+    pub fn from_map(
+        map: &std::collections::HashMap<u64, bool>,
+        listed: &dyn Fn(u64) -> bool,
+    ) -> TreeChoices {
+        let mut out = TreeChoices::default();
+        for (&id, &open) in map.iter().filter(|(id, _)| listed(**id)) {
+            if open {
+                out.open.insert(id);
+            } else {
+                out.closed.insert(id);
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty() && self.closed.is_empty()
+    }
+}
+
+fn lenient_tree_choices<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, TreeChoices>, D::Error> {
+    let raw = BTreeMap::<String, toml::Value>::deserialize(d).unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| v.try_into().ok().map(|c| (k, c)))
+        .collect())
 }
 
 /// A window's frame in points: its top-left corner, relative to its
@@ -389,6 +451,28 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["gui-state.toml"]);
+    }
+
+    #[test]
+    fn tree_choices_roundtrip_per_target_and_a_bad_entry_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let map: std::collections::HashMap<u64, bool> = [(3, true), (7, false), (9, true)].into();
+        let choices = TreeChoices::from_map(&map, &|id| id != 9);
+        assert_eq!(choices.open, [3].into());
+        assert_eq!(choices.closed, [7].into());
+        assert_eq!(choices.to_map(), [(3, true), (7, false)].into());
+        let mut s = GuiState::default();
+        s.tree_disclosure.insert("local".into(), choices);
+        s.save(dir.path()).unwrap();
+        assert_eq!(GuiState::load(dir.path()), s);
+        std::fs::write(
+            dir.path().join("gui-state.toml"),
+            "[tree_disclosure.local]\nopen = [1]\n[tree_disclosure.other]\nopen = \"x\"\n",
+        )
+        .unwrap();
+        let s = GuiState::load(dir.path());
+        assert_eq!(s.tree_disclosure.len(), 1);
+        assert_eq!(s.tree_disclosure["local"].open, [1].into());
     }
 
     #[test]

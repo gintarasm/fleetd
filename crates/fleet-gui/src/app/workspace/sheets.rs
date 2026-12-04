@@ -6,16 +6,17 @@ use fleet_client::names::name_of;
 use gpui::{App, AppContext, Context, Entity, Window};
 
 use super::{Modal, Workspace};
-use crate::app::answer_sheet::{AnswerEvent, AnswerSheet};
+use crate::app::answer_sheet::{ALREADY_SENT, AnswerEvent, AnswerSheet};
 use crate::app::connect::{ConnectEvent, ConnectSheet, StartupAttempt, new_sheet, switch_target};
 use crate::app::keymap;
-use crate::app::keymap::{Kill, NewAgent, NewTerminal, SendToAgents};
+use crate::app::keymap::{AnswerChoice, Kill, NewAgent, NewTerminal, SendToAgents};
 use crate::app::kill_sheet::{self, KillEvent, KillSheet};
 use crate::app::labels_sheet::{LabelsEvent, LabelsSheet};
 use crate::app::new_agent::{NewAgentSheet, SheetEvent, SheetSetup};
 use crate::app::rename::{RenameEvent, RenameSheet};
 use crate::app::save_role_sheet::{SaveRoleEvent, SaveRoleSheet};
 use crate::app::send_sheet::{SendEvent, SendSheet};
+use crate::app::sidebar_view::SidebarRing;
 use crate::core::broadcast::sendable;
 use crate::core::config::{save_confirm_kill, save_connection};
 use crate::core::kill::{KillFlow, kill_flow};
@@ -500,15 +501,28 @@ impl Workspace {
             self.close_modal(window, cx);
             return;
         };
+        let (agent_id, question) = (*agent_id, *question);
+        // On its way: the row and pane show it, and take no other answer.
+        let Some(sent_at) = self
+            .app
+            .update(cx, |a, cx| a.mark_answered(agent_id, question, text, cx))
+        else {
+            sheet.update(cx, |s, cx| s.failed(ALREADY_SENT.to_owned(), cx));
+            return;
+        };
         let job = self
             .app
             .read(cx)
-            .answer_job(*agent_id, *question, text.clone());
+            .answer_job(agent_id, question, text.clone());
         let sheet = sheet.clone();
         cx.spawn_in(window, async move |this, cx| {
             let done = cx.background_executor().spawn(async move { job() }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let open = this.answer_sheet() == Some(&sheet);
+                if done.is_err() {
+                    this.app
+                        .update(cx, |a, cx| a.answer_failed(agent_id, question, sent_at, cx));
+                }
                 match done {
                     Ok(()) if open => this.close_modal(window, cx),
                     Ok(()) => {}
@@ -556,8 +570,79 @@ impl Workspace {
         question: u64,
         text: String,
         cx: &mut Context<Self>,
-    ) {
-        self.app.read(cx).answer(agent_id, question, text);
+    ) -> bool {
+        self.app
+            .update(cx, |a, cx| a.answer(agent_id, question, text, cx))
+    }
+
+    /// The agent whose question ⌃⌥1…⌃⌥6 and ⌃⌥↩ answer (ADR 0190): the
+    /// keyboard row while the sidebar list has the keyboard, else the
+    /// focused pane's.
+    ///
+    /// The row only while it is drawn with the ring, which is where its
+    /// hints show: a row hidden in a collapsed group takes no answer. The
+    /// pane shows its hints only while it has the keyboard.
+    fn question_target(&self, window: &Window, cx: &App) -> Option<u64> {
+        if self.sidebar_focus.is_focused(window) {
+            let groups = self.sidebar_groups(cx);
+            return match self.sidebar_ring(&groups, cx) {
+                Some(SidebarRing::Row(row)) => Some(row),
+                _ => None,
+            };
+        }
+        let app = self.app.read(cx);
+        app.layout().agent(app.focused())
+    }
+
+    /// More or Less on a row's question (ADR 0190); only questions still
+    /// open are remembered.
+    pub fn toggle_question_more(&mut self, agent: u64, question: u64, cx: &mut Context<Self>) {
+        if !self.expanded_questions.remove(&(agent, question)) {
+            self.expanded_questions.insert((agent, question));
+        }
+        let app = self.app.read(cx);
+        self.expanded_questions
+            .retain(|&(a, q)| app.question_of(a).is_some_and(|s| s.id == q));
+        cx.notify();
+    }
+
+    /// ⌃⌥1…⌃⌥6: answers with that choice (ADR 0190).
+    pub fn answer_choice(&mut self, a: &AnswerChoice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal() {
+            return;
+        }
+        let picked = self.question_target(window, cx).and_then(|agent| {
+            let q = self.app.read(cx).question_of(agent)?;
+            let choice = q.choices.get(a.number.checked_sub(1)?)?;
+            Some((agent, q.id, choice.label.to_string()))
+        });
+        let notice = match picked {
+            Some((agent, question, text)) => {
+                if self.answer_with(agent, question, text, cx) {
+                    return;
+                }
+                "Already answered; waiting for the agent"
+            }
+            None => "No choice to answer with",
+        };
+        self.app
+            .update(cx, |a, cx| a.show_notice(notice.to_owned(), cx));
+    }
+
+    /// ⌃⌥↩: Reply… (ADR 0190).
+    pub fn reply_to_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal() {
+            return;
+        }
+        let asked = self
+            .question_target(window, cx)
+            .filter(|&agent| self.app.read(cx).question_of(agent).is_some());
+        match asked {
+            Some(agent) => self.open_answer(agent, window, cx),
+            None => self.app.update(cx, |a, cx| {
+                a.show_notice("No question to answer".to_owned(), cx)
+            }),
+        }
     }
 
     /// Opens the Edit Labels sheet for an agent (Edit Labels… in the row

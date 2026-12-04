@@ -450,3 +450,47 @@ fn a_named_file_must_be_spelled_as_it_is() {
         "{e}"
     );
 }
+
+#[test]
+fn reading_an_installed_package_gives_the_bytes_that_were_hashed() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    package(&src, "k8s", &[]);
+    let big = vec![b'x'; 300];
+    std::fs::write(src.join("assets/big.bin"), &big).unwrap();
+    std::fs::create_dir_all(src.join("roles")).unwrap();
+    std::fs::write(src.join("roles/sre.toml"), &big).unwrap();
+    std::fs::write(src.join("roles/sre.md"), "brief\n").unwrap();
+    let text = std::fs::read_to_string(src.join("module.toml")).unwrap();
+    std::fs::write(
+        src.join("module.toml"),
+        text.replace("\n[core]", "roles = [\"./roles/sre.toml\"]\n\n[core]"),
+    )
+    .unwrap();
+    let mods = root.path().join("modules");
+    let staged = stage(&Source::Path(src), &mods, NODES).unwrap();
+    let hash = staged.hash.clone();
+    install(staged, &mods).unwrap();
+
+    let (p, files) = read_installed(&mods, "k8s", &hash, NODES, 200).unwrap();
+    assert_eq!(p.name, "k8s");
+    assert_eq!(
+        files.keys().collect::<Vec<_>>(),
+        [
+            Path::new("module.toml"),
+            Path::new("roles/sre.md"),
+            Path::new("roles/sre.toml")
+        ],
+        "only the role files' folders are kept, never other assets"
+    );
+    assert_eq!(files[Path::new("roles/sre.md")], b"brief\n");
+    assert_eq!(
+        files[Path::new("roles/sre.toml")],
+        big[..201],
+        "cut after cap + 1 bytes, so a reader sees it is over the cap"
+    );
+
+    std::fs::write(mods.join("k8s/assets/readme.txt"), "evil\n").unwrap();
+    let e = read_installed(&mods, "k8s", &hash, NODES, 200).unwrap_err();
+    assert!(e.contains("module k8s: its files changed"), "{e}");
+}

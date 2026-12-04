@@ -39,6 +39,8 @@ impl AppState {
                     let before = std::mem::replace(&mut self.agents, rows);
                     self.refresh_role_chips();
                     if !quiet {
+                        // A question changes only with a report.
+                        self.refresh_questions();
                         // Membership only when what it is computed from
                         // changed; ended agents and statuses move badges.
                         if projects::inputs_changed(&before, &self.agents) {
@@ -51,7 +53,9 @@ impl AppState {
                     self.refresh_project_rows();
                     if self.live {
                         let exited = feedback::newly_exited(&before, &self.agents);
+                        let ids: Vec<u64> = exited.iter().map(|n| n.agent_id).collect();
                         self.show_exits(exited, cx);
+                        self.close_finished_later(&ids, cx);
                     }
                     let agents = &self.agents;
                     self.bells
@@ -353,6 +357,7 @@ impl AppState {
         if self.live && self.session.listed() {
             self.agents = self.session.agents();
             self.refresh_role_chips();
+            self.refresh_questions();
             self.refresh_membership();
             crate::app::bench::agents_listed();
             crate::app::snapshot::agents_listed();

@@ -276,6 +276,7 @@ fn spawn_lead(node: &Node, caller: Caller, labels: &[(&str, &str)]) -> io::Resul
         state_dir: node.state_dir(),
         lookup_dir: None,
         program_dirs: &[],
+        modules: Ok(&[]),
     };
     let role = roles::resolve(&RealFs, &ctx, "lead").expect("the role resolves");
     let ask = Ask {
@@ -489,6 +490,7 @@ fn spawn_role(node: &Node, name: &str, body: &str, labels: &[(&str, &str)]) -> u
         state_dir: node.state_dir(),
         lookup_dir: None,
         program_dirs: &[],
+        modules: Ok(&[]),
     };
     let role = roles::resolve(&RealFs, &ctx, name).expect("the role resolves");
     let ask = Ask {

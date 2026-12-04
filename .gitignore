@@ -1,3 +1,5 @@
 .superpowers/
 /target
 /target-docker
+# Built by templates/module-core/build.sh; tests/fixtures/build.sh moves it.
+/templates/module-core/hello.wasm

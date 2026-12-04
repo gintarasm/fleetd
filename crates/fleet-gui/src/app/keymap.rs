@@ -84,6 +84,9 @@ actions!(
         SearchAllAgents,
         // ⌘J: the next agent that needs you (ADR 0100).
         NextNeedsYou,
+        // ⌃⌥↩: Reply… to the keyboard row's or the focused pane's agent's
+        // question (ADR 0190).
+        ReplyToQuestion,
         // ⌘⌥P: the project picker; New Project… and Edit Projects… open
         // Settings › Projects (projects spec §4).
         SwitchProject,
@@ -116,6 +119,14 @@ pub struct SelectTab {
     pub number: usize,
 }
 
+/// Answer the keyboard row's or the focused pane's agent's question with
+/// choice `number` (1-based; ⌃⌥1…⌃⌥6, ADR 0190).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = fleet, no_json)]
+pub struct AnswerChoice {
+    pub number: usize,
+}
+
 /// Kill an agent, after the user confirms.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = fleet, no_json)]
@@ -134,6 +145,14 @@ pub struct Restart {
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = fleet, no_json)]
 pub struct Remove {
+    pub agent_id: u64,
+}
+
+/// Dismiss a failed or unreported finish: its row folds into the
+/// Finished list (ADR 0194).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = fleet, no_json)]
+pub struct DismissFinished {
     pub agent_id: u64,
 }
 
@@ -177,6 +196,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-p", CommandPalette, None),
         KeyBinding::new("cmd-shift-m", SendToAgents, None),
         KeyBinding::new("cmd-j", NextNeedsYou, None),
+        // Before the terminal's keys: bindings match first (ADR 0190).
+        KeyBinding::new("ctrl-alt-1", AnswerChoice { number: 1 }, None),
+        KeyBinding::new("ctrl-alt-2", AnswerChoice { number: 2 }, None),
+        KeyBinding::new("ctrl-alt-3", AnswerChoice { number: 3 }, None),
+        KeyBinding::new("ctrl-alt-4", AnswerChoice { number: 4 }, None),
+        KeyBinding::new("ctrl-alt-5", AnswerChoice { number: 5 }, None),
+        KeyBinding::new("ctrl-alt-6", AnswerChoice { number: 6 }, None),
+        KeyBinding::new("ctrl-alt-enter", ReplyToQuestion, None),
         KeyBinding::new("ctrl-tab", NextAgent, None),
         KeyBinding::new("ctrl-shift-tab", PreviousAgent, None),
         KeyBinding::new("cmd-shift-enter", ToggleMaximize, None),

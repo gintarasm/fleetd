@@ -220,8 +220,8 @@ pub(super) fn parse_role(
         });
     }
     if p.spec.manages == Manages::Project {
-        // ADR 0142, as "fleet": only the user's side grants it, and never
-        // to a role anyone may start.
+        // ADR 0142, as "fleet": only the user's side grants it (a module's
+        // role too, ADR 0186), and never to a role anyone may start.
         if source == Source::Project {
             p.fail("project roles cannot set manages = \"project\"".into());
         } else if p.spec.spawnable_by == SpawnableBy::Any {
@@ -232,8 +232,12 @@ pub(super) fn parse_role(
     }
     if p.spec.manages == Manages::Fleet {
         // 0130 §4: only the user can start an agent that manages the fleet.
-        if source == Source::Project {
-            p.fail("project roles cannot set manages = \"fleet\"".into());
+        // Nor a module's (ADR 0186, the user's answer).
+        if matches!(source, Source::Project | Source::Module) {
+            p.fail(format!(
+                "{} roles cannot set manages = \"fleet\"",
+                source.as_str()
+            ));
         } else if p.spec.spawnable_by != SpawnableBy::Only(vec!["user".into()]) {
             p.fail("manages = \"fleet\" needs a user role with spawnable_by = [\"user\"]".into());
         }

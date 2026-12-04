@@ -61,6 +61,11 @@ pub enum Command {
     PreviousAgent,
     /// Next Agent That Needs You (ADR 0100).
     NextNeedsYou,
+    /// Answer the focused pane's agent's question with choice `n`
+    /// (1-based, ADR 0190).
+    AnswerChoice(usize),
+    /// Reply to it in the Answer sheet.
+    ReplyToQuestion,
     FocusFilter,
     NewTab,
     CloseTab,
@@ -153,6 +158,9 @@ pub struct PaletteState {
     /// A sidebar row is selected or the focused pane shows an agent
     /// (Peek).
     pub can_peek: bool,
+    /// The focused pane's agent asks a question with this many choices
+    /// (Answer Question…, ADR 0190).
+    pub question_choices: Option<usize>,
     /// What the sidebar groups by now (the other Group By is offered).
     pub group_by: GroupBy,
     /// The sidebar's status filter now (the others are offered).
@@ -200,6 +208,13 @@ impl Command {
         Command::NextAgent,
         Command::PreviousAgent,
         Command::NextNeedsYou,
+        Command::AnswerChoice(1),
+        Command::AnswerChoice(2),
+        Command::AnswerChoice(3),
+        Command::AnswerChoice(4),
+        Command::AnswerChoice(5),
+        Command::AnswerChoice(6),
+        Command::ReplyToQuestion,
         Command::FocusFilter,
         Command::NewTab,
         Command::CloseTab,
@@ -287,6 +302,8 @@ impl Command {
             Command::FocusPane4 => "Focus Pane 4",
             Command::NextAgent => "Switch to Next Agent…",
             Command::NextNeedsYou => "Next Agent That Needs You",
+            Command::AnswerChoice(n) => return format!("Answer Question with Choice {n}"),
+            Command::ReplyToQuestion => "Reply to Question…",
             Command::PreviousAgent => "Switch to Previous Agent…",
             Command::FocusFilter => "Filter Agents",
             Command::NewTab => "New Tab",
@@ -353,6 +370,9 @@ impl Command {
             Command::Copy | Command::Paste => "clipboard",
             Command::NextAgent | Command::PreviousAgent => "switcher recent",
             Command::NextNeedsYou => "jump waiting attention failed badge",
+            Command::AnswerChoice(_) | Command::ReplyToQuestion => {
+                "answer choose choice waiting needs you"
+            }
             Command::FocusFilter => "sidebar search",
             Command::NewTab
             | Command::CloseTab
@@ -435,6 +455,8 @@ impl Command {
             Command::NewTab => s.tabs < MAX_TABS,
             Command::CloseTab | Command::NextTab | Command::PrevTab => s.tabs > 1,
             Command::SelectTab(n) => s.tabs > 1 && n <= s.tabs,
+            Command::AnswerChoice(n) => s.question_choices.is_some_and(|c| n <= c),
+            Command::ReplyToQuestion => s.question_choices.is_some(),
             Command::ShowChanges => s.can_show_changes,
             Command::ArchiveWorktree => s.can_archive,
             Command::RunAction => s.has_actions,
@@ -806,6 +828,7 @@ mod tests {
             has_actions: true,
             has_projects: true,
             can_peek: true,
+            question_choices: Some(6),
             group_by: GroupBy::Folder,
             status_filter: StatusFilter::All,
             expanded_groups: 1,

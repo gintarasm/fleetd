@@ -12,9 +12,10 @@ use fleet_client::Connection;
 use fleet_proto::action_result::Outcome;
 use fleet_proto::param_value::Value;
 use fleet_proto::{
-    ActionSpec, InstalledModule, ListActions, ModuleAdd, ModuleDisable, ModuleEnable, ModuleList,
-    ModulePlan, ModuleReload, ModuleRemove, ModuleUpdate, ParamValue, ReadInbox, RunAction,
-    SpawnAgent, request, response, view,
+    ActionSpec, InstalledModule, ListActions, ListRoles, ModuleAdd, ModuleDisable, ModuleEnable,
+    ModuleList, ModulePlan, ModuleReload, ModuleRemove, ModuleUpdate, ParamValue, ReadInbox,
+    RoleDetail, RoleInfo, RoleSource, RunAction, ShowRole, SpawnAgent, SpawnRole, request,
+    response, show_role, view,
 };
 
 struct Daemon(Child);
@@ -748,6 +749,112 @@ fn enable_disable_update_and_reload_swap_a_wasm_module() {
         )
         .unwrap_err();
     assert!(e.contains("it broke"), "{e}");
+}
+
+/// A package for module `name` shipping role `sre`.
+fn package_with_role(dir: &Path, name: &str) {
+    std::fs::create_dir_all(dir.join("roles")).unwrap();
+    let manifest = format!(
+        "schema = 1\nname = \"{name}\"\nversion = \"0.1.0\"\napi = \"fleet:module@1\"\n\
+         roles = [\"roles/sre.toml\"]\n"
+    );
+    std::fs::write(dir.join("module.toml"), manifest).unwrap();
+    std::fs::write(
+        dir.join("roles/sre.toml"),
+        "program = [\"/bin/sh\", \"-c\", \"sleep 600\"]\ninstructions = \"sre.md\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("roles/sre.md"), "Watch the cluster.").unwrap();
+}
+
+impl Fixture {
+    fn roles(&mut self) -> (Vec<RoleInfo>, Vec<String>) {
+        let req = ListRoles {
+            from_dir: String::new(),
+        };
+        match self.call(request::Kind::ListRoles(req)).unwrap() {
+            response::Kind::RoleList(l) => (l.roles, l.errors),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn role(&mut self, name: &str) -> Result<RoleDetail, String> {
+        let req = ShowRole {
+            target: Some(show_role::Target::Name(name.into())),
+            from_dir: String::new(),
+        };
+        match self.call(request::Kind::ShowRole(Box::new(req)))? {
+            response::Kind::RoleDetail(d) => Ok(*d),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn spawn_role(&mut self, name: &str) -> Result<u64, String> {
+        let req = SpawnRole {
+            role: name.into(),
+            cwd: self.src.path().to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        match self.call(request::Kind::SpawnRole(Box::new(req)))? {
+            response::Kind::Spawned(a) => Ok(a.id),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_enabled_modules_roles_are_listed_shown_and_spawned_and_go_when_disabled() {
+    let mut f = fixture();
+    let src = f.src.path().join("k8s");
+    package_with_role(&src, "k8s");
+    f.add_approved(src.to_str().unwrap());
+
+    let d = f.role("sre").unwrap();
+    let info = d.role.unwrap();
+    assert_eq!(info.source(), RoleSource::RoleModule);
+    assert_eq!(info.module, "k8s");
+    assert_eq!(info.error, "");
+    assert_eq!(
+        Path::new(&info.path),
+        f.modules().join("k8s/roles/sre.toml")
+    );
+    assert_eq!(d.instructions, "Watch the cluster.");
+    let id = f.spawn_role("sre").unwrap();
+    let req = ShowRole {
+        target: Some(show_role::Target::AgentId(id)),
+        from_dir: String::new(),
+    };
+    let response::Kind::RoleDetail(d) = f.call(request::Kind::ShowRole(Box::new(req))).unwrap()
+    else {
+        panic!("no detail");
+    };
+    assert!(!d.changed_since);
+    assert_eq!(d.snapshot.unwrap().role.unwrap().module, "k8s");
+
+    f.enable("k8s", false).unwrap();
+    let (roles, errors) = f.roles();
+    assert!(roles.iter().all(|r| r.source() != RoleSource::RoleModule));
+    assert!(errors.is_empty(), "{errors:?}");
+    let e = f.role("sre").unwrap_err();
+    assert!(e.contains("unknown role"), "{e}");
+    assert!(f.spawn_role("sre").is_err());
+
+    f.enable("k8s", true).unwrap();
+    assert_eq!(f.role("sre").unwrap().instructions, "Watch the cluster.");
+
+    // Edited in place: nothing the user did not approve is listed or run.
+    std::fs::write(f.modules().join("k8s/roles/sre.md"), "Delete the cluster.").unwrap();
+    let (roles, errors) = f.roles();
+    assert!(roles.iter().all(|r| r.source() != RoleSource::RoleModule));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("module k8s: its files changed")),
+        "{errors:?}"
+    );
+    assert!(f.spawn_role("sre").is_err());
 }
 
 /// The subprocess host crate's test script (ADR 0184).

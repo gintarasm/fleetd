@@ -1,15 +1,16 @@
-//! Roles (ADR 0130, 0131, 0132; the M4b spec §1): reusable agent
-//! templates, read on demand from four sources and resolved by name.
+//! Roles (ADR 0130, 0131, 0132, 0186; the M4b spec §1): reusable agent
+//! templates, read on demand from five sources and resolved by name.
 //!
 //! | Source | Where |
 //! |---|---|
 //! | user | `<state_dir>/roles/*.toml` |
 //! | preset | `[[gui.presets]]` in `<state_dir>/config.toml` (0084) |
+//! | module | the `roles` of each enabled module's `module.toml` ([`modules`]) |
 //! | built-in | the program defaults found in [`program_dirs`] |
 //! | project | `<checkout>/.fleet/roles/*.toml`, `<checkout>` the nearest folder at or above the lookup dir with a `.git` entry |
 //!
-//! On a name clash user > preset > built-in > project, so a repository can
-//! only add names. A role that fails a check is listed with its load error
+//! On a name clash user > preset > module > built-in > project, so a
+//! repository can only add names. A role that fails a check is listed with its load error
 //! and cannot be spawned; a shadowed one is listed as shadowed. Nothing
 //! here runs in the background: everything is a pure function over a
 //! [`RoleFs`], which the daemon calls on a blocking thread when a request
@@ -18,6 +19,7 @@
 mod build;
 mod check;
 mod fs;
+mod modules;
 mod save;
 mod spawn;
 #[cfg(test)]
@@ -35,6 +37,7 @@ pub use build::{
 };
 pub use check::{check_role_name, slug};
 pub use fs::{FakeFs, RealFs, RoleFs};
+pub use modules::{ModuleFiles, ModuleRoles, installed_modules};
 pub use save::save_user_role;
 pub use spawn::{
     Caller, Instructions, build_argv, check_given_vars, expand_name, instructions_style, may_spawn,
@@ -83,6 +86,7 @@ pub enum Source {
     Project,
     Builtin,
     Preset,
+    Module,
 }
 
 impl Source {
@@ -91,13 +95,15 @@ impl Source {
         match self {
             Source::User => 0,
             Source::Preset => 1,
-            Source::Builtin => 2,
-            Source::Project => 3,
+            Source::Module => 2,
+            Source::Builtin => 3,
+            Source::Project => 4,
         }
     }
 
     /// The user's side: everything but a repository's files (the M4b
-    /// spec's open question 4).
+    /// spec's open question 4; a module's too, since only the user
+    /// installs one).
     pub fn is_user_side(self) -> bool {
         self != Source::Project
     }
@@ -108,6 +114,7 @@ impl Source {
             Source::Project => "project",
             Source::Builtin => "built-in",
             Source::Preset => "preset",
+            Source::Module => "module",
         }
     }
 
@@ -117,6 +124,7 @@ impl Source {
             Source::Project => RoleSource::RoleProject,
             Source::Builtin => RoleSource::RoleBuiltin,
             Source::Preset => RoleSource::RolePreset,
+            Source::Module => RoleSource::RoleModule,
         }
     }
 
@@ -127,6 +135,7 @@ impl Source {
             RoleSource::RoleProject => Some(Source::Project),
             RoleSource::RoleBuiltin => Some(Source::Builtin),
             RoleSource::RolePreset => Some(Source::Preset),
+            RoleSource::RoleModule => Some(Source::Module),
         }
     }
 }
@@ -244,6 +253,8 @@ pub fn ends_on_done(snapshot: &RoleSnapshot) -> bool {
 pub struct Role {
     pub name: String,
     pub source: Source,
+    /// For [`Source::Module`]: the module that ships it.
+    pub module: Option<String>,
     /// The role file; `None` for built-ins and presets.
     pub path: Option<PathBuf>,
     /// Partial when `error` is set.
@@ -298,6 +309,7 @@ impl Role {
             shadowed_by: self
                 .shadowed_by
                 .map_or(RoleSource::Unspecified, Source::to_proto) as i32,
+            module: self.module.clone().unwrap_or_default(),
         }
     }
 }
@@ -313,12 +325,15 @@ pub struct Context<'a> {
     pub lookup_dir: Option<&'a Path>,
     /// Where built-in programs are looked for ([`program_dirs`]).
     pub program_dirs: &'a [PathBuf],
+    /// The enabled modules, by name ([`installed_modules`]), or why the
+    /// installed ones are unknown.
+    pub modules: Result<&'a [ModuleRoles], &'a str>,
 }
 
 /// Every role from every source.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listing {
-    /// By source (user, project, built-in, preset), then name.
+    /// By source (user, project, built-in, preset, module), then name.
     pub roles: Vec<Role>,
     /// The checkout project roles were read from.
     pub checkout: Option<PathBuf>,
@@ -418,8 +433,9 @@ pub fn list(fs: &dyn RoleFs, ctx: &Context) -> Listing {
         read_builtins(fs, ctx.program_dirs, &mut out);
     }
     out.roles.extend(presets);
+    let modules_ok = modules::read(ctx.modules, &mut out);
     if let Some(checkout) = ctx.lookup_dir.and_then(|d| find_checkout(fs, d)) {
-        if user_ok {
+        if user_ok && modules_ok {
             // Confined to the checkout: `.fleet/roles` may not link out.
             read_dir_roles(
                 fs,
@@ -429,10 +445,15 @@ pub fn list(fs: &dyn RoleFs, ctx: &Context) -> Listing {
                 &mut out,
             );
         } else {
-            // Fail closed: with the user's roles unknown, a project role
-            // could take one of their names.
+            // Fail closed: with the user's or a module's roles unknown, a
+            // project role could take one of their names.
+            let what = if user_ok {
+                "a module's roles"
+            } else {
+                "the user roles folder"
+            };
             out.errors
-                .push("project roles not read: the user roles folder could not be read".into());
+                .push(format!("project roles not read: {what} could not be read"));
         }
         out.checkout = Some(checkout);
     }
@@ -517,6 +538,7 @@ fn load_file(fs: &dyn RoleFs, dir: &Path, confine: &Path, name: &str, source: So
     let mut role = Role {
         name: name.to_owned(),
         source,
+        module: None,
         path: Some(path.clone()),
         spec: Spec {
             title: name.to_owned(),
@@ -559,6 +581,7 @@ fn read_builtins(fs: &dyn RoleFs, dirs: &[PathBuf], out: &mut Listing) {
             out.roles.push(Role {
                 name: name.to_owned(),
                 source: Source::Builtin,
+                module: None,
                 path: None,
                 spec: Spec {
                     title: title.to_owned(),
@@ -624,6 +647,7 @@ fn read_presets(fs: &dyn RoleFs, state_dir: &Path, out: &mut Listing) -> Vec<Rol
         roles.push(Role {
             name,
             source: Source::Preset,
+            module: None,
             path: None,
             spec: parsed.spec,
             instructions: None,

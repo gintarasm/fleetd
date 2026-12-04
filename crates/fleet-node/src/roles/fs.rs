@@ -117,8 +117,9 @@ fn fd_path(file: &std::fs::File) -> io::Result<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-/// An in-memory filesystem for tests: files with their bytes, and the
-/// folders that hold them (added with each file) or that are empty.
+/// An in-memory filesystem, for tests and for a module's files as they
+/// were hashed (ADR 0186): files with their bytes, and the folders that
+/// hold them (added with each file) or that are empty.
 #[derive(Clone, Debug, Default)]
 pub struct FakeFs {
     files: BTreeMap<PathBuf, Vec<u8>>,

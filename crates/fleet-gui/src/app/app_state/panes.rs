@@ -13,7 +13,6 @@ use crate::core::feedback::{self};
 use crate::core::git;
 use crate::core::layout::{Axis, Dir, SplitId};
 use crate::core::pane::PaneState;
-use crate::core::question::open_question;
 use crate::core::session::PaneId;
 use crate::core::sidebar::{ended, tilde};
 use crate::core::status::{DotFill, dot_fill};
@@ -82,7 +81,10 @@ impl AppState {
                 local: self.target == Target::Local,
                 no_agents,
                 run_time: row.and_then(|r| run_time(r.info.created_unix_ms, r.info.exited_unix_ms)),
-                question: row.and_then(|r| open_question(&r.info)),
+                question: agent.and_then(|id| self.question_of(id).cloned()),
+                answer_sent: agent
+                    .zip(agent.and_then(|id| self.question_of(id)))
+                    .and_then(|(id, q)| self.answer_sent(id, q.id).cloned()),
                 show_changes: row.is_some_and(|r| can_show_changes(&r.info, &self.actions)),
             };
             if let Some(view) = self.panes.get(&pane) {
@@ -373,6 +375,34 @@ impl AppState {
             m.agent_id() == Some(agent_id)
                 && matches!(m.state(), PaneState::Live | PaneState::Exited(_))
         })
+    }
+
+    /// Closes `pane` (in whichever tab) because its agent `id` finished
+    /// cleanly (ADR 0194), detaching it as Close Pane does; ⌘⇧T reopens
+    /// it. A tab's last pane stays, empty. False for an unknown pane.
+    pub(super) fn close_pane_of_finished(
+        &mut self,
+        pane: PaneId,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(next) = self.tabs.close_pane(pane) else {
+            return false;
+        };
+        self.closed.push(id);
+        if self.diff_panes.remove(&pane).is_none() {
+            self.session.close_pane(pane);
+        }
+        self.panes.remove(&pane);
+        if self.maximized == Some(pane) {
+            self.maximized = None;
+        }
+        self.forget_pending(pane);
+        if next == pane {
+            // A tab's last pane: a fresh, empty connection in its place.
+            self.open(pane, None, cx);
+        }
+        true
     }
 
     /// Drops what was on its way into `pane`.

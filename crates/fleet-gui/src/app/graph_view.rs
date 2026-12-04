@@ -81,6 +81,8 @@ pub struct GraphView {
     app: Entity<AppState>,
     focus: FocusHandle,
     pub(super) filter: Entity<TextField>,
+    /// Each agent's children folded away as finished (ADR 0194).
+    finished: HashMap<u64, usize>,
     /// Agents whose children are hidden (for the session).
     collapsed: HashSet<u64>,
     selected: Option<u64>,
@@ -127,6 +129,7 @@ impl GraphView {
             app,
             focus: cx.focus_handle(),
             filter,
+            finished: HashMap::new(),
             collapsed: HashSet::new(),
             selected: None,
             viewport: Viewport::default(),
@@ -184,7 +187,25 @@ impl GraphView {
     fn refresh_layout(&mut self, cx: &App) {
         let app = self.app.read(cx);
         // A project's view shows its trees only (projects spec §4).
-        let rows = app.shown_agents().to_vec();
+        let mut rows = app.shown_agents().to_vec();
+        // Finished agents fold away here as in the sidebar (ADR 0194):
+        // their parent's card counts them. A typed filter shows them all,
+        // as the sidebar's does.
+        let query = self.filter.read(cx).text().to_owned();
+        let finishing = app.finishing(0);
+        let folds = if query.trim().is_empty() {
+            crate::core::finished::Folds::of(
+                finishing.all,
+                &|id| finishing.dismissed.contains(&id),
+                finishing.prefs,
+            )
+        } else {
+            crate::core::finished::Folds::with(&[], Default::default())
+        };
+        self.finished = folds.finished_children(super::workspace::now_ms());
+        if !folds.gone.is_empty() {
+            rows.retain(|r| !folds.gone.contains(&r.info.id));
+        }
         let local = *app.target() == Target::Local;
         let home = app.home.clone();
         let machine = machine_title(app.target());
@@ -207,7 +228,6 @@ impl GraphView {
             };
             projects.insert(r.info.id, title);
         }
-        let query = self.filter.read(cx).text().to_owned();
         let shown = filter_shown(
             &forest,
             &rows,
@@ -596,9 +616,14 @@ impl GraphView {
         });
         // The open question in place of the last line, and Reply… opening
         // the Answer sheet (ADR 0078): the card's size is fixed, so the
-        // choices are in the sheet.
+        // choices are in the sheet, and the whole text is its tooltip. An
+        // answer on its way shows "Sent" for Reply… (ADR 0190).
+        let sent = c
+            .question_id
+            .is_some_and(|q| self.app.read(cx).answer_sent(id, q).is_some());
         let question = (!compact).then(|| c.question.clone()).flatten().map(|q| {
             let shown = q.clone();
+            let text = SharedString::from(q);
             div()
                 .flex()
                 .flex_row()
@@ -606,16 +631,38 @@ impl GraphView {
                 .gap(size(space::XS))
                 .child(
                     div()
-                        .debug_selector(move || format!("graph-question-{id}-{shown}"))
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(cap)
-                        .line_height(cap_lh)
-                        .text_color(theme.warning)
-                        .child(SharedString::from(q)),
+                        .flex_none()
+                        .w(size(3.))
+                        .h(cap_lh)
+                        .rounded(size(2.))
+                        .bg(theme.warning),
                 )
                 .child(
+                    with_tip(
+                        div().id(("graph-question", id)),
+                        Tip::new(text.clone()),
+                        theme,
+                    )
+                    .debug_selector(move || format!("graph-question-{id}-{shown}"))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(cap)
+                    .line_height(cap_lh)
+                    .text_color(theme.text)
+                    .child(text),
+                )
+                .child(if sent {
+                    div()
+                        .id(("graph-sent", id))
+                        .debug_selector(move || format!("graph-sent-{id}"))
+                        .flex_none()
+                        .px(size(space::XS))
+                        .text_size(cap)
+                        .line_height(cap_lh)
+                        .text_color(theme.secondary)
+                        .child("✓ Sent")
+                } else {
                     div()
                         .id(("graph-reply", id))
                         .debug_selector(move || format!("graph-reply-{id}"))
@@ -635,8 +682,8 @@ impl GraphView {
                             this.selected = Some(id);
                             cx.emit(GraphEvent::Answer(id));
                             cx.stop_propagation();
-                        })),
-                )
+                        }))
+                })
         });
         let hidden = c.hidden.map(|h| {
             let tip = Tip::keyed(format!("{h} hidden"), ToggleChildren);
@@ -651,6 +698,20 @@ impl GraphView {
                 .line_height(cap_lh)
                 .text_color(theme.secondary)
                 .child(SharedString::from(format!("▸ {h}")))
+        });
+        let finished = c.finished.map(|f| {
+            div()
+                .debug_selector(move || format!("graph-card-{id}-finished"))
+                .absolute()
+                .left(size(space::SM))
+                .bottom(size(space::XS))
+                .px(size(space::XS))
+                .rounded(size(radius::SM))
+                .bg(theme.selected)
+                .text_size(cap)
+                .line_height(cap_lh)
+                .text_color(theme.tertiary)
+                .child(SharedString::from(f))
         });
         div()
             .id(("graph-card", id))
@@ -716,6 +777,7 @@ impl GraphView {
             .children(activity)
             .children(question)
             .children(hidden)
+            .children(finished)
             .into_any_element()
     }
 }
@@ -875,7 +937,7 @@ impl Render for GraphView {
             .cards_in(&view)
             .filter_map(|card| {
                 let row = rows.get(&card.id)?;
-                let content = card_content(
+                let mut content = card_content(
                     row,
                     tab_title(row, &titles_by_id),
                     self.projects.get(&card.id).cloned().unwrap_or_default(),
@@ -883,6 +945,10 @@ impl Render for GraphView {
                     card.collapsed.then_some(card.children),
                     now,
                 );
+                content.finished = self
+                    .finished
+                    .get(&card.id)
+                    .map(|n| format!("✓ {n} finished"));
                 Some((card.clone(), content))
             })
             .collect();

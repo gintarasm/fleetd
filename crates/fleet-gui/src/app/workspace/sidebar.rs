@@ -16,6 +16,7 @@ use crate::core::session::PaneId;
 use crate::core::sidebar::{
     Filter, GroupBy, SidebarGroup, StatusFilter, group_agents_by, narrow_groups,
 };
+use crate::core::sidebar_tree::Disclosure;
 
 impl Workspace {
     /// Files from Finder dropped on `agent`'s sidebar row.
@@ -122,6 +123,7 @@ impl Workspace {
             &app.statuses,
             &app.collapsed_groups(),
             app.disclosure(),
+            app.finishing(super::now_ms()),
         )
     }
 
@@ -265,10 +267,14 @@ impl Workspace {
         let from = self.row_selection.anchor().or(current);
         // From a row in a collapsed group: step from the group's place.
         let mut steps = order.clone();
-        if let Some(from) = from.filter(|f| !order.contains(f))
-            && let Some((_, above)) = self.folded_group_of(from, &groups, cx)
-        {
-            steps.insert(above, from);
+        if let Some(from) = from.filter(|f| !order.contains(f)) {
+            if let Some((_, above)) = self.folded_group_of(from, &groups, cx) {
+                steps.insert(above, from);
+            } else if let Some(at) = self.drawn_ancestor(from, &order, cx) {
+                // A finished agent folded into the list (ADR 0194): step
+                // from just under the agent that spawned it.
+                steps.insert(at + 1, from);
+            }
         }
         let Some(next) = next_row(&steps, from, delta).filter(|n| order.contains(n)) else {
             return;
@@ -279,6 +285,27 @@ impl Workspace {
             self.row_selection.move_to(next);
         }
         self.show_cursor(cx);
+    }
+
+    /// Where in `order` (the rows drawn) the nearest drawn ancestor of
+    /// `agent` is.
+    fn drawn_ancestor(&self, agent: u64, order: &[u64], cx: &App) -> Option<usize> {
+        let agents = &self.app.read(cx).agents;
+        let parent = |id: u64| {
+            agents
+                .iter()
+                .find(|r| r.info.id == id)
+                .and_then(|r| fleet_client::tree::parent_of(&r.info))
+        };
+        let mut at = agent;
+        // Bounded: a parent loop cannot hold the walk.
+        for _ in 0..agents.len() {
+            at = parent(at)?;
+            if let Some(i) = order.iter().position(|&id| id == at) {
+                return Some(i);
+            }
+        }
+        None
     }
 
     /// ← or → on the anchor row: its children, its parent or its group.
@@ -302,7 +329,7 @@ impl Workspace {
         let filtering = typed || self.status_filter != StatusFilter::All;
         match tree_arrow(left, &group.layout, at, !filtering, !typed) {
             Some(TreeStep::ToggleRow) => {
-                self.toggle_disclosure(anchor, group.layout[at].children, cx);
+                self.toggle_disclosure(anchor, group.layout[at].disclosure == Disclosure::Open, cx);
             }
             Some(TreeStep::Select(parent)) => {
                 self.row_selection.move_to(group.agents[parent].info.id);
@@ -377,9 +404,26 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn toggle_disclosure(&mut self, id: u64, children: usize, cx: &mut Context<Self>) {
+    /// Opens or folds `id`'s children; `open_now`: they are drawn.
+    /// Not while a filter holds every branch open: nothing would change
+    /// on screen, yet the fold would be saved (ADR 0172, 0192).
+    pub(crate) fn toggle_disclosure(&mut self, id: u64, open_now: bool, cx: &mut Context<Self>) {
+        let typed = !self.filter_field.read(cx).text().trim().is_empty();
+        if typed || self.status_filter != StatusFilter::All {
+            return;
+        }
         self.app
-            .update(cx, |a, cx| a.toggle_disclosure(id, children, cx));
+            .update(cx, |a, cx| a.toggle_disclosure(id, open_now, cx));
+    }
+
+    /// A group's Finished header: opens or closes its list (ADR 0194).
+    pub(crate) fn toggle_finished(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.app.update(cx, |a, cx| a.toggle_finished(title, cx));
+    }
+
+    /// The link in a finished agent's note (a PR), in the browser.
+    pub(crate) fn open_finished_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        cx.open_url(url);
     }
 
     pub(crate) fn toggle_group(&mut self, title: &str, cx: &mut Context<Self>) {
