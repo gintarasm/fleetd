@@ -83,7 +83,7 @@ message Request {
     Exec exec = 91;
     ReadFile read_file = 92;
     ListDir list_dir = 93;
-    // Workflows (ADR 0092, M4 spec §2): 95-104 (97-104 spare: M6's
+    // Module actions (ADR 0092, M4 spec §2): 95-104 (97-104 spare: M6's
     // progress events and cancel).
     ListActions list_actions = 95;
     RunAction run_action = 96;
@@ -140,7 +140,7 @@ message Response {
     ExecResult exec_result = 91;
     FileData file_data = 92;
     DirListing dir_listing = 93;
-    // Workflows (ADR 0092): 95-104.
+    // Module actions (ADR 0092): 95-104.
     ActionList action_list = 95;
     ActionResult action_result = 96;
     // Roles (ADR 0131): 115-124. SaveRole is answered with `ack`, SpawnRole
@@ -668,11 +668,11 @@ enum SpawnDecision {
 // A pending spawn is no longer pending.
 message SpawnDecided { uint64 id = 1; SpawnDecision decision = 2; }
 
-// Workflows (ADR 0092, M4 spec §2). A workflow exposes named actions
-// (`<workflow>.<action>`); every client lists them with `ListActions` and
+// Module actions (ADR 0092, M4 spec §2). A module exposes named actions
+// (`<module>.<action>`); every client lists them with `ListActions` and
 // calls one with `RunAction`, rendering a form from the action's params.
 // The daemon validates every call against the action's schema and the
-// caller's scope before the workflow sees it.
+// caller's scope before the module sees it.
 
 // Who may call an action. The default is the user only.
 enum ActionCallers {
@@ -684,7 +684,7 @@ enum ActionCallers {
 // string, text (multi-line), choice (one of `choices`), path (an absolute
 // directory on the node): `string`; bool: `bool`; int, duration
 // (milliseconds): `int`; agent: an id (`int`) or an id or name (`string`),
-// passed to the workflow as the id (`int`); argv: `list`; labels: `map`;
+// passed to the module as the id (`int`); argv: `list`; labels: `map`;
 // node (a node's name; until M6 only the controller's local node, `local`):
 // `string`.
 enum ParamKind {
@@ -720,7 +720,7 @@ message ParamSpec {
   string title = 2;
   ParamKind kind = 3;
   bool required = 4;
-  // What the workflow gets when the param is not given (unset: nothing).
+  // What the module gets when the param is not given (unset: nothing).
   ParamValue default = 5;
   // For `choice`: the allowed values.
   repeated string choices = 6;
@@ -731,7 +731,7 @@ message ParamSpec {
 }
 
 message ActionSpec {
-  // `<workflow>.<action>`, e.g. `git-worktree.new-agent`.
+  // `<module>.<action>`, e.g. `git-worktree.new-agent`.
   string name = 1;
   string title = 2;
   string description = 3;
@@ -772,7 +772,7 @@ message ActionResult {
 }
 message ActionDone { string message = 1; }
 // Structured data for clients to read (ADR 0141): a JSON document whose
-// schema the workflow defines (`projects.ls`: `{"projects":[…]}`). The CLI
+// schema the module defines (`projects.ls`: `{"projects":[…]}`). The CLI
 // pretty-prints it; clients that know the action parse it.
 message ActionData { string json = 1; }
 message ActionSpawned { AgentInfo agent = 1; string message = 2; }

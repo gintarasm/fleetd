@@ -184,7 +184,7 @@ impl SettingsWindow {
         let mut list = setting_group("projects", theme).title("Projects");
         if !app.has_projects() {
             list = list.row(dim_line(
-                "This fleetd has no projects workflow (update fleetd)",
+                "This fleetd has no projects module (update fleetd)",
                 theme,
             ));
         } else if let Some(e) = app.projects_error() {

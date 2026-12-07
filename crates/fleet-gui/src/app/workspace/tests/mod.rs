@@ -130,7 +130,7 @@ struct Fake {
     /// What the next renames, label edits and answers from a sheet
     /// answer (empty: Ok).
     edit_results: Mutex<Vec<Result<(), String>>>,
-    /// The workflow actions `ListActions` answers (empty: an old daemon).
+    /// The module actions `ListActions` answers (empty: an old daemon).
     actions: Mutex<Vec<fleet_proto::ActionSpec>>,
     /// What `RunAction` answers, by action name (unset: an error).
     action_answers: Mutex<HashMap<String, fleet_proto::ActionResult>>,

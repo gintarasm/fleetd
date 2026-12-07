@@ -116,7 +116,7 @@ fn holding<'a>(path: &str, projects: &'a [Project]) -> Option<&'a str> {
 
 /// The project of a folder (rules 2–3): the one holding `dir`, else the
 /// one holding `main_checkout` (empty: not in a repository). Used to stamp
-/// `project=` on a user's spawn; the daemon's projects workflow has the
+/// `project=` on a user's spawn; the daemon's projects module has the
 /// same rules (`fleet_module::projects::project_for_dir`, ADR 0144).
 pub fn project_for_dir<'a>(
     dir: &str,
@@ -158,7 +158,7 @@ pub fn project_of_agent<'a>(agent: &AgentInfo, projects: &'a [Project]) -> Optio
 /// repository's main checkout. The CLI and the GUI both decide with this.
 ///
 /// The clients' stamping after the spawn is the fallback for an older
-/// daemon: a daemon with the workflows' spawn hook (ADR 0144) stamps
+/// daemon: a daemon with the modules' spawn hook (ADR 0144) stamps
 /// `project` itself before the agent starts and says so in `projects.ls`
 /// ([`Listing::stamps_at_spawn`]); a client then does not stamp at all.
 /// `real_cwd` should be resolved as that daemon would: the cwd's real

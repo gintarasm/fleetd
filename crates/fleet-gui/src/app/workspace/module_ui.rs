@@ -1,4 +1,4 @@
-//! The workspace's side of workflows (ADR 0094): Show Changes, Run
+//! The workspace's side of modules (ADR 0094): Show Changes, Run
 //! Action…, Archive Worktree…, the New agent sheet's worktree spawn, and
 //! what each action result does. Kept out of `workspace/mod.rs`, which only
 //! calls in here.
@@ -14,7 +14,7 @@ use super::Workspace;
 use crate::app::action_sheet::{ActionSheet, ActionSheetEvent};
 use crate::app::keymap::{ArchiveWorktree, RunAction as RunActionCommand, ShowChanges};
 use crate::app::new_agent::NewAgentSheet;
-use crate::core::menus::{MenuEntry, PaneMenuItem, RowMenuItem, workflow_entries};
+use crate::core::menus::{MenuEntry, PaneMenuItem, RowMenuItem, module_entries};
 use crate::core::palette::{Entry, changes_items};
 use crate::core::picker::PickerItem;
 use crate::core::sidebar::display_name;
@@ -73,7 +73,7 @@ impl Workspace {
             .any(|r| r.info.id == agent_id && can_show_changes(&r.info, app.actions()))
     }
 
-    /// `agent_id` ended in a worktree the workflow made.
+    /// `agent_id` ended in a worktree the git-worktree module made.
     pub(super) fn offers_archive(&self, agent_id: u64, cx: &gpui::App) -> bool {
         let app = self.app.read(cx);
         app.agents
@@ -82,12 +82,12 @@ impl Workspace {
     }
 
     /// What a row's (and a graph card's) menu adds for `agent_id`.
-    pub(super) fn workflow_row_items(
+    pub(super) fn module_row_items(
         &self,
         agent_id: u64,
         cx: &gpui::App,
     ) -> Vec<MenuEntry<RowMenuItem>> {
-        workflow_entries(
+        module_entries(
             self.offers_changes(agent_id, cx),
             self.offers_archive(agent_id, cx),
             (RowMenuItem::ShowChanges, RowMenuItem::ArchiveWorktree),
@@ -95,13 +95,13 @@ impl Workspace {
     }
 
     /// What a pane's menu adds for its agent.
-    pub(super) fn workflow_pane_items(
+    pub(super) fn module_pane_items(
         &self,
         agent: Option<u64>,
         cx: &gpui::App,
     ) -> Vec<MenuEntry<(PaneMenuItem, bool)>> {
         let Some(id) = agent else { return Vec::new() };
-        workflow_entries(
+        module_entries(
             self.offers_changes(id, cx),
             self.offers_archive(id, cx),
             (
@@ -736,7 +736,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn workflow_items_hide_for_a_daemon_without_actions(cx: &mut TestAppContext) {
+    fn module_items_hide_for_a_daemon_without_actions(cx: &mut TestAppContext) {
         let mut s = setup(
             cx,
             vec![row(1, AgentState::Running, true)],
@@ -747,7 +747,7 @@ mod tests {
         s.cx.run_until_parked();
         assert_eq!(s.panes().len(), 1);
         let (rows, state) = s.ws.read_with(s.cx, |w, cx| {
-            (w.workflow_row_items(1, cx), w.palette_state(cx))
+            (w.module_row_items(1, cx), w.palette_state(cx))
         });
         assert!(rows.is_empty());
         assert!(!state.can_show_changes && !state.has_actions);
@@ -859,7 +859,7 @@ mod tests {
             .insert(WORKTREE_LABEL.into(), "/wt/x".into());
         let s = setup(cx, vec![ended], all_actions());
         assert_eq!(
-            s.ws.read_with(s.cx, |w, cx| w.workflow_row_items(1, cx))
+            s.ws.read_with(s.cx, |w, cx| w.module_row_items(1, cx))
                 .len(),
             3
         );

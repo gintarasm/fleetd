@@ -39,6 +39,7 @@ name = "k8s"
 version = "0.1.0"
 api = "fleet:module@1"
 description = "Kubernetes pods, logs and exec"
+roles = ["roles/sre.toml"]
 
 [core]
 wasm = "core.wasm"                 # or: command = ["./k8s-core"]  (subprocess)
@@ -83,8 +84,6 @@ run = "view:pods"
 [[ui.palette]]
 title = "k8s: restart deployment"
 run = "action:k8s.restart"
-
-roles = ["roles/sre.toml"]
 ```
 
 Everything is optional except the header. Settings use 0092's `ParamSpec` kinds; values live in `~/.fleet/config.toml` under `[modules.<name>]` and in GUI Settings, and the core part reads them through the host.

@@ -400,7 +400,7 @@ pub fn run(client: &mut Connection, args: Args) -> Result<u8> {
         Ok(_) => return Err(Error::Protocol("unexpected reply to run action".into())),
         Err(e) if e.is_forbidden() => return Err(e),
         Err(Error::Server(m)) if m == "empty request" => {
-            eprintln!("fleet: the daemon is too old for workflow actions");
+            eprintln!("fleet: the daemon is too old for module actions");
             return Ok(2);
         }
         Err(Error::Server(m)) => {

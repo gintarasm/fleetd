@@ -134,10 +134,10 @@ pub fn row_menu(can_split: bool, ended: bool, in_selection: bool) -> Vec<MenuEnt
     out
 }
 
-/// What an agent's menu adds for workflows (ADR 0094): Show Changes for
+/// What an agent's menu adds for modules (ADR 0094): Show Changes for
 /// an agent in a git checkout, Archive Worktree… for an ended one in a
-/// workflow worktree; nothing when neither applies.
-pub fn workflow_entries<T: Copy>(
+/// worktree the git-worktree module made; nothing when neither applies.
+pub fn module_entries<T: Copy>(
     show_changes: bool,
     archive: bool,
     items: (T, T),
@@ -400,19 +400,19 @@ pub fn pane_menu(s: PaneMenuState) -> Vec<MenuEntry<(PaneMenuItem, bool)>> {
 mod tests {
 
     #[test]
-    fn workflow_entries_follow_what_applies() {
-        use super::{MenuEntry, RowMenuItem, workflow_entries};
+    fn module_entries_follow_what_applies() {
+        use super::{MenuEntry, RowMenuItem, module_entries};
         let items = (RowMenuItem::ShowChanges, RowMenuItem::ArchiveWorktree);
-        assert!(workflow_entries(false, false, items).is_empty());
+        assert!(module_entries(false, false, items).is_empty());
         assert_eq!(
-            workflow_entries(true, false, items),
+            module_entries(true, false, items),
             [
                 MenuEntry::Separator,
                 MenuEntry::Item(RowMenuItem::ShowChanges)
             ]
         );
         assert_eq!(
-            workflow_entries(true, true, items),
+            module_entries(true, true, items),
             [
                 MenuEntry::Separator,
                 MenuEntry::Item(RowMenuItem::ShowChanges),
